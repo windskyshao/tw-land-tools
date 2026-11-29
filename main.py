@@ -99,8 +99,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9s"
-BUILD_DATE = "2026-11-27"
+VERSION = "1.1.9t"
+BUILD_DATE = "2026-11-29"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -9306,6 +9306,9 @@ def _finish_multi_update(updates, download_results, temp_dir, exe_dir, current_e
                 'timeout /t 2 /nobreak > nul',
                 f'if exist "{rt_old}" rmdir /S /Q "{rt_old}"',
                 'set RT_OK=0',
+                # ★2026-11-28 家裡電腦直接複製主程式(沒有舊 python_embedded)→「舊→_old」那步必失敗,
+                #   被誤報「舊環境被占用」、新環境永遠裝不上 → 本來就沒有舊環境就直接放新的
+                f'if not exist "{rt}" set RT_OK=1',
                 'for /L %%i in (1,1,10) do (',
                 '    if "!RT_OK!"=="0" (',
                 f'        move "{rt}" "{rt_old}" >nul 2>&1 && set RT_OK=1',

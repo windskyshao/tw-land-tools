@@ -23,7 +23,11 @@ echo  [1/2] PyInstaller 打包中...
 echo ============================================================
 echo.
 
-pyinstaller "地籍資料查詢系統.spec" -y
+rem 2026-11-29 固定用 ww 環境打包(兩台都一樣)。不能只打 pyinstaller:家裡會跑到 Python311 那套;
+rem  ww 的 Library\bin 也要在 PATH 最前面,不然 libssl-3-x64.dll 收不進去 → 檢查更新出現「DLL load failed _ssl」
+set "WW=C:\ProgramData\anaconda3\envs\ww"
+set "PATH=%WW%;%WW%\Library\mingw-w64\bin;%WW%\Library\usr\bin;%WW%\Library\bin;%WW%\Scripts;%WW%\bin;%PATH%"
+"%WW%\python.exe" -m PyInstaller "地籍資料查詢系統.spec" -y
 if errorlevel 1 (
     echo.
     echo ============================================================
