@@ -689,7 +689,18 @@ def _text_w(s, size):
     return sum(size * (0.5 if ord(ch) < 128 else 1.0) for ch in s)
 
 
+def clear_unused_parking(v):
+    """16 選「無車位」→ 車位個數、計價方式、車位租金、23 車位清冊整欄清空(回傳新的 dict，不改原本的)。
+    12-02 回報：16 改成無車位，23 還留著物件資料帶進來的車位類別/租金/面積，PDF 兩邊同時出現"""
+    if v.get("車位") == "有":
+        return v
+    v = dict(v)
+    v["車位個數"], v["車位計價"], v["車位租金總額"], v["車位清冊"] = "", "", "", []
+    return v
+
+
 def build_pdf(v, template_path, out_path):
+    v = clear_unused_parking(v)
     doc = fitz.open(template_path)
     fields = []     # (pno, rect, value, size, align)
 

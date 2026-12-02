@@ -219,6 +219,24 @@ def scan(case, stage="委託", running=None, account=None):
     steps[-1]["help"] = (f"在物件編輯器補上{'租金' if rent else '售價'}、格局、車位，做好物調表、簡報"
                          + ("、業績分配表這步就完成（業績分配表呈報公司時要附）。" if not dev else "這步就完成。"))
 
+    # 🎞 行銷簡報(2026-12-02，不算進度)：使用者——做好後要重做還得進物件編輯器那一步，體驗不好 → 外面直接有按鈕；
+    # 👥 分享給同事：複製個人版、把姓名電話換成同事的(deck_share.py)
+    my_deck = [p for p in _glob(f, "7.行銷簡報/*不動產行銷報告*.pptx", "7.行銷簡報/個人版/*不動產行銷報告*.pptx",
+                                "7.行銷簡報/正式版/*不動產行銷報告*.pptx", "*不動產行銷報告*.pptx")   # 正式版\=12-01 試做過的位置
+               if "-分享版" not in os.path.basename(p) and "-給" not in os.path.basename(p)]
+    DECK_TIP = ("挑照片、選版型，做成不動產行銷報告（PPT＋PDF＋每頁圖），\n"
+                "同時做一份不放姓名電話的「分享版」。重做時上一版會移到「舊版」。")
+    SHARE_TIP = ("選一位同事（跟物件編輯器的承辦人同一份通訊錄），\n"
+                 "把你個人版簡報裡的姓名電話換成他的，另存到「7.行銷簡報\\分享給同事\\他的名字」，\n"
+                 "PPT、PDF、每頁圖都有，直接用 LINE 傳給他。")
+    add("deck", "做", "行銷簡報", "extra",
+        ("已做好，可以重做或分享給同事" if my_deck else "物件資料存好就能做") if fin else "先在物件編輯器存好資料",
+        [("🎞 重做行銷簡報" if my_deck else "🎞 做行銷簡報", "doc_deck", bool(fin), DECK_TIP),
+         ("👥 分享給同事", "deck_share", bool(my_deck), SHARE_TIP if my_deck else SHARE_TIP + "\n（先做好行銷簡報）",
+          "要先做好行銷簡報（個人版），才能分享給同事。\n請先按「🎞 做行銷簡報」。")],
+        tip=DECK_TIP)
+    steps[-1]["icon"] = "🎞"
+
     # 📤 刊登 591(2026-12-01，不算進度)：委託的售件；物件資料存好才能按。代填完停在「保存資料」前，不會自動刊登
     if not dev and not rent:
         P591_TIP = ("把物件資料、廣告照片、格局圖自動填進 591「刊登出售」，\n"
@@ -804,7 +822,11 @@ class CaseFlow(tk.Frame):
         acts.pack(side=tk.RIGHT, padx=M.px(6))
         for a in s["actions"]:
             label, key, primary = a[:3]
-            p = Pill(acts, label, (lambda k=key: self.on_action(k)), primary=primary and st == "next", dim=dim)
+            go = (lambda k=key: self.on_action(k))
+            if st == "extra" and not primary and s["key"] in GUIDE_EXTRAS:   # 額外功能還不能用：只說為什麼(阿生地圖的 False 是「不是主要」，照常可按)
+                why = a[4] if len(a) > 4 else f"「{s['title']}」還不能用：{s['detail']}"
+                go = (lambda w=why: self.on_action("say:" + w))
+            p = Pill(acts, label, go, primary=primary and st == "next", dim=dim)
             p.pack(side=tk.LEFT, padx=(M.px(4), 0))
             if len(a) > 3 and a[3]:
                 Tip(p, a[3])
@@ -1167,7 +1189,7 @@ STAGE_HELP = {                             # 「這件是：已委託／開發�
     "開發": "開發中：還在爭取屋主簽委託。先做免費的查詢，看值不值得再花錢調謄本；照片、物調表等簽了委託再做。"
             "最後做一份行情資料拿給屋主看，說服他委託。",
 }
-GUIDE_EXTRAS = ("post591", "fbpost")   # 帶路畫面清單下面要放按鈕的額外功能(📤 刊登到 591、📣 PO 到公司社團)
+GUIDE_EXTRAS = ("deck", "post591", "fbpost")   # 帶路畫面清單下面要放按鈕的額外功能(📤 刊登到 591、📣 PO 到公司社團)
 
 GUIDE_HELP = {
     "case": "在最下面的輸入框打地址、門牌或「地段 地號」，按 Enter 就會建好案件資料夾。",
@@ -1469,6 +1491,10 @@ class Guide(tk.Frame):
             Tip(row, "已匯出，這步沒做也算完成；要補做點這一行" if s.get("after_export") else
                 {"done": "做好了", "skipped": "設成不用做", "skip": "委託後再做", "lock": "還不能做：" + s["detail"]}.get(st, "還沒做"))
 
+    def _say_why(self, s, why=""):
+        """額外功能的按鈕還不能用：交給主程式用大字說明要先做什麼(動作 "say:<文字>")"""
+        self.on_action("say:" + (why or f"「{s['title']}」還不能用：{s['detail']}"))
+
     def _draw_extras(self):
         """不算步驟的額外按鈕(📤 刊登到 591)：帶路畫面的清單只列步驟，不放這裡就找不到(使用者 12-01)"""
         ex = [s for s in self.steps if s["state"] == "extra" and s["key"] in GUIDE_EXTRAS]
@@ -1477,16 +1503,23 @@ class Guide(tk.Frame):
         row = tk.Frame(self.lst, bg="#FFFFFF")
         row.pack(fill=tk.X, padx=M.px(4), pady=(M.px(2), M.px(4)))
         try:                                # 按鈕前面放阿生(使用者 12-01：591 是阿生幫你填的)
-            Asheng(row, self.img_path, size=M.px(34)).grid(row=0, column=0, padx=(0, M.px(4)))
+            Asheng(row, self.img_path, size=M.px(34)).grid(row=0, column=0, rowspan=9, padx=(0, M.px(4)))
         except Exception:
             pass
         # 幾顆按鈕平分寬度(12-01 截圖：pack 並排時第一顆把寬度吃掉，第二顆只剩一條)；width=1 讓按鈕不要自己撐寬
+        # 12-02 多了 🎞 行銷簡報(重做／分享給同事) → 一排兩顆，排成幾排(一排四顆字會被切)
         acts = [(s, a) for s in ex for a in s["actions"]]
-        for j, (s, a) in enumerate(acts, 1):
-            row.columnconfigure(j, weight=1, uniform="ex")
-            b = BigButton(row, a[0], (lambda k=a[1]: self.on_action(k)), height=M.px(38), size=13, width=1,
+        per = 2
+        for c in range(1, per + 1):
+            row.columnconfigure(c, weight=1, uniform="ex")
+        for j, (s, a) in enumerate(acts):
+            r, c = divmod(j, per)
+            # 灰色(還不能用)的按了不執行，只說為什麼(12-02：分享給同事灰色還是開了選人視窗)
+            go = (lambda k=a[1]: self.on_action(k)) if a[2] else (lambda s=s, a=a: self._say_why(s, a[4] if len(a) > 4 else ""))
+            b = BigButton(row, a[0], go, height=M.px(38), size=13, width=1,
                           color="#A8DCC6" if a[2] else "#E9E2D8", fg=INK)
-            b.grid(row=0, column=j, sticky="ew", padx=(0, M.px(6) if j < len(acts) else 0))
+            b.grid(row=r, column=c + 1, sticky="ew", padx=(0, M.px(6) if c < per - 1 else 0),
+                   pady=(0 if r == 0 else M.px(4), 0))
             Tip(b, (a[3] if len(a) > 3 and a[3] else s["tip"]) + ("" if a[2] else f"\n（{s['detail']}）"))
 
     def _draw_foot(self, stage=True):

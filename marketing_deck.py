@@ -383,7 +383,7 @@ def archive_old_deck(deck_dir):
     import shutil
     dst_root = os.path.join(deck_dir, DECK_OLD, datetime.now().strftime("%m%d_%H%M%S"))
     moved = 0
-    jobs = [(os.path.join(deck_dir, sub), sub) for sub in (DECK_PERSONAL, DECK_SHARE, "正式版")]
+    jobs = [(os.path.join(deck_dir, sub), sub) for sub in (DECK_PERSONAL, DECK_SHARE, "正式版", "分享給同事")]   # 給同事的(deck_share.py)也是舊的了
     jobs.append((deck_dir, ""))
     for src, sub in jobs:
         if not os.path.isdir(src):

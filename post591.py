@@ -21,6 +21,9 @@ import subprocess
 import sys
 import time
 
+# 打包版的 python_embedded 有 ._pth，不會自動把本資料夾加進 sys.path(12-02：No module named 'marketing_deck')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 PORT = 9333
 PROFILE = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "landreg_591_profile")
 LOGIN_URL = "https://user.591.com.tw/login"

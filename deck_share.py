@@ -1,0 +1,233 @@
+"""👥 行銷簡報分享給同事(2026-12-02)：複製「個人版」行銷簡報，把裡面你的姓名電話換成同事的，
+另存 PPT＋PDF＋每頁 PNG 到 7.行銷簡報\\分享給同事\\<同事姓名>\\，讓同事直接拿去給客戶看。
+
+做法：不重新產生簡報(照片、版面、你在 PowerPoint 自己改過的地方都保留)，只在每一頁的文字裡
+把承辦人(data_final.json 的承辦人列表)的姓名、電話換掉：第一位換成同事，其他位拿掉。
+
+用法：python deck_share.py <案件資料夾> --name 王小明 --phone 0912345678 --base-dir <主程式資料夾>
+輸出：一般訊息直接印；給主程式的 DIR:<資料夾> OK:/WARN:/FAIL: 開頭
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+
+# 打包版的 python_embedded 有 ._pth，不會自動把本資料夾加進 sys.path(12-02：No module named 'marketing_deck')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+SHARE_SUB = "分享給同事"
+_SEP = " 　\t"          # 姓名電話之間、幾位承辦人之間用的空白(半形、全形)
+
+
+BR = " ⏎ "            # 多行的 FAIL/WARN 換行改成這個(主程式一行一行讀，換回換行再顯示)
+
+
+def say(t):
+    if t[:5] in ("FAIL:", "WARN:"):
+        t = t.replace("\n", BR)
+    print(t, flush=True)
+
+
+def fmt_phone(ph):
+    """跟簡報裡一樣的寫法：0912345678 → 0912-345-678(其他照原樣)"""
+    ph = str(ph or "").strip().split(".")[0]
+    digits = re.sub(r"\D", "", ph)
+    if digits.isdigit() and digits and not digits.startswith("0") and len(digits) == 9:
+        digits = "0" + digits
+    if len(digits) == 10 and digits.startswith("09"):
+        return f"{digits[:4]}-{digits[4:7]}-{digits[7:]}"
+    return ph
+
+
+def safe_name(s):
+    return re.sub(r'[\\/:*?"<>|\s]', "", str(s or "")) or "同事"
+
+
+def personal_decks(folder):
+    """案件資料夾裡的個人版簡報(7.行銷簡報 本層；舊案件可能直接放案件資料夾)。不含分享版、給同事的、舊版"""
+    out = []
+    deck = os.path.join(folder, "7.行銷簡報")
+    # 12-02 實測：12-01 中途試做的版本放在 7.行銷簡報\正式版\(後來才改成放本層) → 也要找，不然說找不到個人版
+    for d in (deck, os.path.join(deck, "個人版"), os.path.join(deck, "正式版"), folder):
+        for p in glob.glob(os.path.join(glob.escape(d), "*不動產行銷報告*.pptx")):
+            b = os.path.basename(p)
+            if b.startswith("~$") or "-分享版" in b or "-給" in b:
+                continue
+            out.append(p)
+    return out
+
+
+def find_personal_deck(folder, base_dir=""):
+    """最新的個人版：案件資料夾、匯出資料夾都找(以前簡報可能存在匯出資料夾)"""
+    roots = [folder]
+    try:
+        import marketing_deck as MD
+        exp = MD.find_export_dir(folder, base_dir or os.path.dirname(folder))
+        if exp and os.path.normcase(os.path.abspath(exp)) != os.path.normcase(os.path.abspath(folder)):
+            roots.append(exp)
+    except Exception:
+        pass
+    cands = [p for r in roots for p in personal_decks(r)]
+    return max(cands, key=os.path.getmtime) if cands else None
+
+
+def _tidy(t):
+    """換掉姓名電話後收尾：多出來的空白併成一個、頭尾空白去掉；整行只剩空白就清空"""
+    lines = []
+    for ln in t.split("\n"):
+        ln = re.sub("[ 　]{2,}", lambda m: "　" if "　" in m.group(0) else " ", ln).strip(_SEP)
+        lines.append(ln)
+    while len(lines) > 1 and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def replace_text(t, olds, new):
+    """olds＝[(姓名, 電話)…](簡報裡原本的承辦人)；new＝(同事姓名, 電話)。第一位換成同事，其他位拿掉。
+    回傳 (新文字, 換了幾處)"""
+    pairs = []
+    for i, (nm, ph) in enumerate(olds):
+        if ph:
+            pairs.append((ph, new[1] if i == 0 else ""))
+        if nm:
+            pairs.append((nm, new[0] if i == 0 else ""))
+    # 長的先換(電話 → 姓名)，避免短字串吃掉長字串的一部分；用佔位字，換成的同事名字不會再被換
+    pairs.sort(key=lambda x: -len(x[0]))
+    n = 0
+    marks = {}
+    for j, (old, rep) in enumerate(pairs):
+        if old in t:
+            k = f"\x00{j}\x00"
+            n += t.count(old)
+            t = t.replace(old, k)
+            marks[k] = rep
+    if not n:
+        return t, 0
+    for k, rep in marks.items():
+        t = t.replace(k, rep)
+    return _tidy(t), n
+
+
+def _text_frames(shapes):
+    for sh in shapes:
+        if getattr(sh, "shape_type", None) == 6 and hasattr(sh, "shapes"):     # 群組
+            yield from _text_frames(sh.shapes)
+            continue
+        if getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+            yield sh.text_frame
+        if getattr(sh, "has_table", False) and sh.has_table:
+            for row in sh.table.rows:
+                for cell in row.cells:
+                    yield cell.text_frame
+
+
+def replace_in_pptx(src, dst, olds, new):
+    """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處"""
+    from pptx import Presentation
+    prs = Presentation(src)
+    total = 0
+    for slide in prs.slides:
+        for tf in _text_frames(slide.shapes):
+            for para in tf.paragraphs:
+                runs = para.runs
+                if not runs:
+                    continue
+                old = "".join(r.text for r in runs)
+                t, n = replace_text(old, olds, new)
+                if not n:
+                    continue
+                total += n
+                runs[0].text = t
+                for r in runs[1:]:
+                    r.text = ""
+    prs.save(dst)
+    return total
+
+
+def out_dir_for(folder, name):
+    return os.path.join(folder, "7.行銷簡報", SHARE_SUB, safe_name(name))
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("folder")
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--phone", default="")
+    ap.add_argument("--base-dir", default="")
+    ap.add_argument("--no-pdf", action="store_true", help="不轉 PDF/PNG(測試用)")
+    a = ap.parse_args(argv)
+    try:
+        with open(os.path.join(a.folder, "4.其他相關", "data_final.json"), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        say("FAIL:這個案件還沒有物件資料（請先在物件編輯器填好、存檔）")
+        return 1
+    src = find_personal_deck(a.folder, a.base_dir)
+    if not src:
+        say("FAIL:找不到個人版行銷簡報。\n請先按「🎞 行銷簡報」做一份（要勾「放業務人員」），再按分享給同事。")
+        return 1
+    names = [x for x in (d.get("承辦人列表") or []) if x][:3]
+    if not names:
+        say("FAIL:物件資料沒有承辦人，不知道簡報裡要換掉誰的姓名電話。\n請在物件編輯器選好承辦人、存檔，重做一次行銷簡報。")
+        return 1
+    try:
+        import marketing_deck as MD
+        phones = MD.lookup_phones(names, a.base_dir or os.path.dirname(a.folder))
+    except Exception:
+        phones = {}
+    olds = [(nm, phones.get(nm, "")) for nm in names]
+    new = (a.name.strip(), fmt_phone(a.phone))
+    out_dir = out_dir_for(a.folder, new[0])
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    stem = re.sub(r"_\d{4}_\d{4}$", "", stem)            # 舊檔被開著時加過的時間
+    dst = os.path.join(out_dir, f"{stem}-給{safe_name(new[0])}.pptx")
+    try:
+        n = replace_in_pptx(src, dst, olds, new)
+    except PermissionError:
+        say(f"FAIL:{os.path.basename(dst)} 正被 PowerPoint 打開，請先關掉再按一次")
+        return 1
+    if not n:
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        say("FAIL:個人版簡報裡找不到你的姓名電話（做簡報時可能沒勾「放業務人員」），沒辦法換成同事的。\n"
+            "請重做行銷簡報、勾「放業務人員」，再按分享給同事。")
+        return 1
+    say(f"已把 {'、'.join(names)} 換成 {new[0]} {new[1]}（{n} 處）：{os.path.basename(dst)}")
+    if not new[1]:
+        say("WARN:通訊錄沒有這位同事的電話，簡報裡只放了姓名")
+    if not a.no_pdf:
+        try:
+            import marketing_deck as MD
+            pdf = MD.export_pdf(dst)
+        except Exception as e:
+            pdf = None
+            say(f"WARN:轉 PDF 失敗（{e}）")
+        if pdf:
+            try:
+                pngs = MD.export_png(pdf, out_dir=out_dir)
+                say(f"PDF 和每頁圖 {len(pngs)} 張都好了")
+            except Exception as e:
+                say(f"WARN:每頁圖沒轉成功（{e}）")
+        else:
+            say("WARN:這台電腦沒有 PowerPoint 或轉檔失敗，只有 PPT 檔")
+    say(f"DIR:{os.path.normpath(out_dir)}")
+    say(f"OK:給 {new[0]} 的行銷簡報做好了")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        say(f"FAIL:{e}")
+        sys.exit(1)

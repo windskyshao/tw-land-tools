@@ -99,7 +99,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9v"
+VERSION = "1.1.9w"
 BUILD_DATE = "2026-12-02"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -11592,7 +11592,7 @@ def _cf_fbpost():
             p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             for b in iter(p.stdout.readline, b""):
-                t = b.decode("utf-8", "replace").strip()
+                t = b.decode("utf-8", "replace").strip().replace(" ⏎ ", "\n")   # fb_post/deck_share 多行訊息
                 if t.startswith("TEXT:"):
                     text_path = t[5:]
                 elif t.startswith("DIR:"):
@@ -11613,6 +11613,149 @@ def _cf_fbpost():
             return
         if text_path and pic_dir:
             root.after(0, lambda: done(text_path, pic_dir, warns))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _ask_colleague():
+    """👥 分享給同事：大字選同事(店別 → 姓名，跟物件編輯器「承辦人」同一份通訊錄)。回 (姓名, 電話)；取消回 None"""
+    import tkinter as tk
+    from tkinter import ttk
+    try:
+        cd = data_editor._fallback_load_contacts_from_excel('通訊錄.xlsx') or {}
+    except Exception as e:
+        show_large_message("分享給同事", f"讀不到通訊錄：{e}")
+        return None
+    stores = [s for s in (cd.get("stores") or []) if (cd.get("contacts_by_store") or {}).get(s)]
+    by = cd.get("contacts_by_store") or {}
+    if not stores:
+        show_large_message("分享給同事", "這台電腦還沒有通訊錄。\n請到物件編輯器「承辦人」下面按「🔄 更新通訊錄」下載一次。")
+        return None
+    cfg = load_config() or {}
+    last = cfg.get("deck_share_last_store") or ""
+    res = [None]
+    d = tk.Toplevel(root)
+    d.title("分享給同事")
+    d.transient(root)
+    d.configure(bg="white")
+    F = ("Microsoft JhengHei", 16)
+    tk.Label(d, text="要分享給哪位同事？\n簡報裡你的姓名電話會換成他的。", font=F, bg="white",
+             justify="left").grid(row=0, column=0, columnspan=2, padx=24, pady=(20, 12), sticky="w")
+    d.option_add("*TCombobox*Listbox.font", F)
+    tk.Label(d, text="店別", font=F, bg="white").grid(row=1, column=0, padx=(24, 8), pady=6, sticky="e")
+    sv = tk.StringVar(value=last if last in stores else stores[0])
+    sc = ttk.Combobox(d, textvariable=sv, values=stores, state="readonly", font=F, width=16)
+    sc.grid(row=1, column=1, padx=(0, 24), pady=6, sticky="w")
+    tk.Label(d, text="姓名", font=F, bg="white").grid(row=2, column=0, padx=(24, 8), pady=6, sticky="e")
+    nv = tk.StringVar()
+    nc = ttk.Combobox(d, textvariable=nv, state="readonly", font=F, width=16)
+    nc.grid(row=2, column=1, padx=(0, 24), pady=6, sticky="w")
+    tk.Label(d, text="電話", font=F, bg="white").grid(row=3, column=0, padx=(24, 8), pady=6, sticky="e")
+    pv = tk.StringVar()
+    tk.Entry(d, textvariable=pv, font=F, width=17).grid(row=3, column=1, padx=(0, 24), pady=6, sticky="w")
+
+    def fill_names(_=None):
+        names = [c["name"] for c in by.get(sv.get(), [])]
+        nc["values"] = names
+        nv.set(names[0] if names else "")
+        fill_phone()
+
+    def fill_phone(_=None):
+        c = next((c for c in by.get(sv.get(), []) if c["name"] == nv.get()), None)
+        pv.set((c or {}).get("phone", ""))
+    sc.bind("<<ComboboxSelected>>", fill_names)
+    nc.bind("<<ComboboxSelected>>", fill_phone)
+    fill_names()
+
+    def ok(_=None):
+        if not nv.get().strip():
+            return
+        res[0] = (nv.get().strip(), pv.get().strip())
+        try:
+            c2 = load_config() or {}
+            c2["deck_share_last_store"] = sv.get()
+            save_config(c2, show_message=False)
+        except Exception:
+            pass
+        d.destroy()
+    bf = tk.Frame(d, bg="white")
+    bf.grid(row=4, column=0, columnspan=2, pady=(14, 20))
+    tk.Button(bf, text="做給他", font=F, bg="#4CAF50", fg="white", width=8, command=ok).pack(side="left", padx=10)
+    tk.Button(bf, text="取消", font=F, bg="#9E9E9E", fg="white", width=8, command=d.destroy).pack(side="left", padx=10)
+    d.bind("<Return>", ok)
+    d.bind("<Escape>", lambda _=None: d.destroy())
+    d.update_idletasks()
+    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_width()) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - d.winfo_height()) // 3
+    d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    d.grab_set()
+    d.wait_window()
+    return res[0]
+
+
+_deck_share_busy = [False]
+
+
+def _cf_deck_share():
+    """👥 行銷簡報分享給同事(2026-12-02)：選同事 → deck_share.py 複製個人版、把姓名電話換成同事的，
+    存 7.行銷簡報\\分享給同事\\<姓名>\\(PPT、PDF、每頁圖)，做好打開那個資料夾"""
+    import subprocess
+    import threading
+    case = _cf_case()
+    if not case:
+        show_large_message("分享給同事", "請先建立或選擇案件。")
+        return
+    if _deck_share_busy[0]:
+        update_message("👥 上一份還在做，請稍等…")
+        return
+    who = _ask_colleague()
+    if not who:
+        return
+    import case_attach as CA
+    from base_dir_helper import get_base_dir
+    exe_dir, internal, py, env = CA._paths()
+    args = [py, "-u", os.path.join(internal, "deck_share.py"), case["folder"], "--name", who[0], "--phone", who[1],
+            "--base-dir", get_base_dir()]
+    update_message(f"👥 做一份給 {who[0]} 的行銷簡報（換姓名電話、轉 PDF 和每頁圖，約半分鐘）…")
+    _deck_share_busy[0] = True
+
+    def done(out_dir, warns):
+        try:
+            os.startfile(out_dir)
+        except Exception:
+            pass
+        warn = "\n".join("⚠ " + m for m in warns)
+        show_large_message("分享給同事",
+                           f"給 {who[0]} 的行銷簡報做好了，資料夾已經打開：\n\n"
+                           "PPT、PDF、每頁圖片都在裡面，\n用 LINE 傳 PDF（或圖片）給他就可以了。"
+                           + (f"\n\n{warn}" if warn else ""))
+
+    def work():
+        out_dir = None
+        warns = []
+        try:
+            p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            for b in iter(p.stdout.readline, b""):
+                t = b.decode("utf-8", "replace").strip().replace(" ⏎ ", "\n")   # fb_post/deck_share 多行訊息
+                if t.startswith("DIR:"):
+                    out_dir = t[4:]
+                elif t.startswith("WARN:"):
+                    warns.append(t[5:])
+                    root.after(0, lambda m=t[5:]: update_message("⚠ " + m))
+                elif t.startswith("FAIL:"):
+                    root.after(0, lambda m=t[5:]: (update_message("❌ " + m.splitlines()[0]),
+                                                   show_large_message("分享給同事", m)))
+                elif t.startswith("OK:"):
+                    root.after(0, lambda m=t[3:]: update_message("✅ " + m))
+                elif t:
+                    root.after(0, lambda m=t: update_message("👥 " + m))
+            p.wait(timeout=600)
+        except Exception as e:
+            root.after(0, lambda: update_message(f"❌ 分享給同事失敗：{e}"))
+        finally:
+            _deck_share_busy[0] = False
+        if out_dir:
+            root.after(0, lambda: (done(out_dir, warns), _cf_refresh()))
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -11648,6 +11791,7 @@ _CF_FN = {
     "doc_rent": lambda: data_editor.open_rent_report(),
     "post591": _cf_post591,
     "fbpost": _cf_fbpost,
+    "deck_share": _cf_deck_share,
     "merge": lambda: _cf_open_attach(lambda w: w._merge()),
     "owner_pack": lambda: (update_message("📑 給屋主的行情資料：目前先用合併列印，勾 3.行情 和要給屋主看的基本資料"),
                            _cf_open_attach(lambda w: w._merge())),
@@ -11675,6 +11819,9 @@ _CF_FN = {
 
 
 def _cf_action(key):
+    if key.startswith("say:"):              # 灰色(還不能用)的按鈕：只用大字說明為什麼，不執行
+        show_large_message("還不能用", key[4:])
+        return
     if key not in ("quick", "quick_new"):   # 新版大按鈕沒經過 ON_PRESS：一樣要收掉萬用查詢面板與箭頭
         _close_quick_panel()
     btn = _CF_BTN.get(key)

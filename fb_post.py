@@ -16,11 +16,19 @@ import re
 import shutil
 import sys
 
+# 打包版的 python_embedded 有 ._pth，不會自動把本資料夾加進 sys.path(12-02：No module named 'marketing_deck')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 MAX_PICS = 30
 INDENT = "　　　"           # 「說明：」第二行起對齊(全形空白)
 
 
+BR = " ⏎ "            # 多行的 FAIL/WARN 換行改成這個(主程式一行一行讀，換回換行再顯示)
+
+
 def say(t):
+    if t[:5] in ("FAIL:", "WARN:"):
+        t = t.replace("\n", BR)
     print(t, flush=True)
 
 
@@ -153,23 +161,35 @@ def share_dir(folder):
     return os.path.join(folder, "7.行銷簡報", "分享版")
 
 
-def latest_share_pdf(folder, convert=True):
-    """最新的分享版 PDF：先找 7.行銷簡報\\分享版，再找以前直接放在 7.行銷簡報 的(舊版資料夾不算)。
-    只有 PPT 沒有 PDF → 用 PowerPoint 轉一份 PDF(convert=False 不轉)。都沒有回 None"""
-    # 12-01 定案：分享版 PDF 放 7.行銷簡報 本層(圖在 分享版\)；中間試過放 分享版\ 的也找。兩邊取最新
+def _share_files(folder, ext):
+    """7.行銷簡報 本層和 分享版\\ 裡的分享版檔(舊版資料夾不算；~$ 是 PowerPoint 開著的暫存檔)"""
     deck = os.path.join(folder, "7.行銷簡報")
-    pdfs = [p for d in (deck, share_dir(folder)) for p in glob.glob(os.path.join(glob.escape(d), "*-分享版.pdf"))]
-    if pdfs:
-        return max(pdfs, key=os.path.getmtime)
-    for d in (share_dir(folder), deck) if convert else ():
-        ppts = [p for p in glob.glob(os.path.join(glob.escape(d), "*-分享版.pptx")) if not os.path.basename(p).startswith("~$")]
-        if ppts:
-            say("分享版只有 PPT，先轉成 PDF…")
-            try:
-                import marketing_deck as MD
-                return MD.export_pdf(max(ppts, key=os.path.getmtime))
-            except Exception as e:
-                say(f"WARN:分享版 PPT 轉 PDF 失敗（{e}）")
+    return [p for d in (deck, share_dir(folder)) for p in glob.glob(os.path.join(glob.escape(d), "*-分享版." + ext))
+            if not os.path.basename(p).startswith("~$")]
+
+
+def share_mtime(folder):
+    """這個資料夾分享版(PPT 或 PDF)最新的時間；沒有回 -1"""
+    fs = _share_files(folder, "pdf") + _share_files(folder, "pptx")
+    return max((os.path.getmtime(p) for p in fs), default=-1)
+
+
+def latest_share_pdf(folder, convert=True):
+    """最新的分享版 PDF。PPT 比 PDF 新(剛重做、PDF 還沒轉或轉失敗)或只有 PPT → 用 PowerPoint 轉一份
+    (convert=False 不轉，回 None)。★12-02 回報：只剩新 PPT 時不能拿舊 PDF 的圖。都沒有回 None"""
+    pdfs, ppts = _share_files(folder, "pdf"), _share_files(folder, "pptx")
+    pdf = max(pdfs, key=os.path.getmtime) if pdfs else None
+    ppt = max(ppts, key=os.path.getmtime) if ppts else None
+    if pdf and not (ppt and os.path.getmtime(ppt) > os.path.getmtime(pdf) + 60):
+        return pdf
+    if not ppt or not convert:
+        return None
+    say("分享版 PPT 比 PDF 新（或還沒有 PDF），先轉成 PDF…")
+    try:
+        import marketing_deck as MD
+        return MD.export_pdf(ppt)
+    except Exception as e:
+        say(f"WARN:分享版 PPT 轉 PDF 失敗（{e}），請用 PowerPoint 打開分享版 PPT 另存 PDF")
     return None
 
 
@@ -212,12 +232,12 @@ def deck_roots(folder, base_dir=""):
 
 
 def pick_root(roots):
-    """哪個資料夾的分享版 PDF 最新就用哪個(都沒有回第一個)"""
+    """哪個資料夾的分享版最新就用哪個(PPT 也算：工作資料夾剛重做只有 PPT，不能跑去用匯出資料夾的舊 PDF)；都沒有回第一個"""
     best, best_t = roots[0], -1
     for r in roots:
-        pdf = latest_share_pdf(r, convert=False)
-        if pdf and os.path.getmtime(pdf) > best_t:
-            best, best_t = r, os.path.getmtime(pdf)
+        t = share_mtime(r)
+        if t > best_t:
+            best, best_t = r, t
     return best
 
 
