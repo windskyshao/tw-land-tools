@@ -361,6 +361,52 @@ def colleague_copy_path(out):
     return f"{stem}-分享版{ext or '.pptx'}"
 
 
+# 使用者 12-01 定的 7.行銷簡報 結構：
+#   個人版 PPT/PDF(有自己的姓名電話)、分享版 PPT/PDF(給同事) 直接放 7.行銷簡報；
+#   每頁 PNG 才分到子資料夾「個人版」「分享版」；重做時上一版整組搬到「舊版\<月日_時分秒>」(不刪)
+DECK_PERSONAL, DECK_SHARE, DECK_OLD = "個人版", "分享版", "舊版"
+
+
+def png_dir_for(pdf_path):
+    """這份 PDF 的每頁圖要放哪：分享版 → 7.行銷簡報\\分享版；個人版 → 7.行銷簡報\\個人版(只有放在 7.行銷簡報 的才分)"""
+    d = os.path.dirname(os.path.abspath(pdf_path))
+    if os.path.basename(d) != "7.行銷簡報":
+        return None
+    share = os.path.splitext(pdf_path)[0].endswith("-分享版")
+    return os.path.join(d, DECK_SHARE if share else DECK_PERSONAL)
+
+
+def archive_old_deck(deck_dir):
+    """重做簡報前：7.行銷簡報 裡上一版(本層的簡報檔、個人版\\、分享版\\，還有前一版試做的 正式版\\)
+    搬到 7.行銷簡報\\舊版\\<月日_時分秒>\\，讓最新的只有一份(PO FB 選圖才不會選到舊的)。
+    使用者 12-01：舊版移到舊版資料夾(不刪)。回傳搬了幾個檔；檔案被 PowerPoint 開著搬不動的會留在原地"""
+    import shutil
+    dst_root = os.path.join(deck_dir, DECK_OLD, datetime.now().strftime("%m%d_%H%M%S"))
+    moved = 0
+    jobs = [(os.path.join(deck_dir, sub), sub) for sub in (DECK_PERSONAL, DECK_SHARE, "正式版")]
+    jobs.append((deck_dir, ""))
+    for src, sub in jobs:
+        if not os.path.isdir(src):
+            continue
+        for root, dirs, files in os.walk(src):
+            if sub == "":                       # 7.行銷簡報 本層：只搬簡報產生的檔，子資料夾不動
+                dirs[:] = []
+                files = [x for x in files if "不動產行銷報告" in x]
+            for fn in files:
+                if fn.startswith("~$"):
+                    continue
+                p = os.path.join(root, fn)
+                rel = os.path.relpath(p, deck_dir)
+                q = os.path.join(dst_root, rel)
+                try:
+                    os.makedirs(os.path.dirname(q), exist_ok=True)
+                    shutil.move(p, q)
+                    moved += 1
+                except OSError as e:
+                    log(f"（{fn} 搬不到舊版：{e}，可能正被打開）")
+    return moved
+
+
 SETTINGS_NAME = "行銷簡報設定.json"
 
 
@@ -682,7 +728,9 @@ def _facts_dict(d, door, door_short, floor, total_fl, age, layout, park_txt, poi
         "park_ping": ((d.get("車位") or {}).get("坪數", "") if isinstance(d.get("車位"), dict) and park_txt else ""),
         "struct": d.get("建築結構", ""), "facing": d.get("座向", ""),
         "fee": f"{_fmt_money_wan(d.get('管理費'))} 元/月" if d.get("管理費") else "",
-        "zone": d.get("都市土地使用分區", "") or d.get("非都市土地使用分區", ""), "farm": is_farm(d),
+        # ★12-01：物件資料存的是「非都市土地使用地類別」＝「山坡地保育區 / 丙種建築用地」(沒有「非都市土地使用分區」這欄)，
+        # 以前找錯欄位 → 使用分區頁顯示「—」。拆成分區、使用地類別兩項
+        "zone": zone_split(d)[0], "landcat": zone_split(d)[1], "farm": is_farm(d),
         "elev": elev, "school": d.get("鄰近學校", ""), "district": d.get("所在商圈", ""),
         "points": points, "type": d.get("型式", ""), "use": d.get("用途", ""), "agents": d.get("承辦人列表") or [],
         "lots": re.sub(r"^(臺|台)?..[市縣]", "", _fw2hw(d.get("土地標示", ""))).strip(),
@@ -1820,7 +1868,8 @@ def slide_cadastral(deck, pdf):
     picture(s, png, x + Inches(0.1), y + Inches(0.1), w - Inches(0.2), h - Inches(0.2), deck.tmp, mode="contain", lossless=True)
     rx, rw = Inches(9.1), Inches(3.75)
     text(s, rx, Inches(1.2), rw, Inches(0.45), "土地資料", 17, True, SKY_DK)
-    rows = [("地段地號", f.get("lots") or ""), ("使用分區", f["zone"]),
+    zc = "　".join(x for x in (f["zone"], f.get("landcat") or "") if x)     # 12-01：分區、使用地類別同一格
+    rows = [("地段地號", f.get("lots") or ""), ("使用分區／使用地類別" if f.get("landcat") else "使用分區", zc),
             ("建蔽／容積", f.get("bcr_far") or ""), ("土地持分", f"{f['land']} 坪" if f["land"] else ""),
             ("面寬／深度" + ("" if f.get("dims") else "（量測參考）"), f.get("dims") or f.get("dims_cad", "")),
             ("臨路", f.get("roads_show", "")),
@@ -2515,10 +2564,14 @@ def export_pdf(pptx_path):
         shutil.rmtree(tmpd, ignore_errors=True)
 
 
-def export_png(pdf_path, width=1920):
-    """PDF 每頁另存一張 PNG(貼 LINE、FB、591 用)，存在簡報旁邊：<檔名>_第01頁.png…；同名舊圖先清掉(頁數變少時不留殘頁)"""
+def export_png(pdf_path, width=1920, out_dir=None):
+    """PDF 每頁另存一張 PNG(貼 LINE、FB、591 用)：<檔名>_第01頁.png…，預設存在簡報旁邊(out_dir 有給就存那裡)；
+    同名舊圖先清掉(頁數變少時不留殘頁)"""
     import fitz
     base = os.path.splitext(pdf_path)[0]
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        base = os.path.join(out_dir, os.path.basename(base))
     for old in glob.glob(glob.escape(base) + "_第*頁.png"):
         try:
             os.remove(old)
@@ -2534,16 +2587,30 @@ def export_png(pdf_path, width=1920):
     return out
 
 
+def zone_split(d):
+    """(使用分區, 使用地類別)。都市土地只有分區；非都市「山坡地保育區 / 丙種建築用地」拆兩項("(空白)" 當沒有)"""
+    u = str(d.get("都市土地使用分區") or "").strip()
+    if u:
+        return u, ""
+    nu = str(d.get("非都市土地使用地類別") or d.get("非都市土地使用分區") or "").replace("(空白)", "").strip()
+    parts = [x.strip() for x in re.split(r"[/／]", nu) if x.strip()]
+    zone = next((x for x in parts if x.endswith("區")), "")
+    cat = next((x for x in parts if x.endswith("用地")), "")
+    if not zone and not cat and parts:
+        zone = parts[0]
+    return zone, cat
+
+
 def default_out_path(case_dir, exp, d):
-    """存到案件資料夾的「7.行銷簡報」(PPTX、PDF、每頁 PNG 放一起)"""
+    """存到案件資料夾的「7.行銷簡報」：個人版、分享版的 PPTX/PDF 放這層，每頁 PNG 放「個人版」「分享版」子資料夾。
+    上一版在產生時搬到「舊版」(archive_old_deck)，所以檔名固定不加時間"""
     f = facts(d, case_dir)
-    folder = os.path.join(exp or case_dir, "7.行銷簡報")
+    # 12-01 使用者：一律存「工作資料夾」(跟謄本、附件放一起，「打開案件資料夾」看得到)；要更新 Dropbox 再按一次匯出。
+    # 以前匯出過就改存匯出資料夾，使用者找不到 → exp 只拿來找照片，不再當存檔位置
+    folder = os.path.join(case_dir, "7.行銷簡報")          # 個人版 PPT 直接放這裡(PNG 才放「個人版」子資料夾)
     os.makedirs(folder, exist_ok=True)
     name = re.sub(r'[\\/:*?"<>|]', "", f["door"] or os.path.basename(case_dir))
-    p = os.path.join(folder, f"{name}_不動產行銷報告.pptx")
-    if os.path.exists(p):
-        p = os.path.join(folder, f"{name}_不動產行銷報告_{datetime.now():%m%d_%H%M}.pptx")
-    return p
+    return os.path.join(folder, f"{name}_不動產行銷報告.pptx")
 
 
 def main():
@@ -2587,6 +2654,12 @@ def main():
         set_theme(theme)
         log(f"版型：{TEMPLATES.get(template, TEMPLATES['building'])[1]}　版面：{PAGES[page][0]}　色系：{THEMES[THEME]['name']}")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    if os.path.basename(os.path.dirname(os.path.abspath(out))) == "7.行銷簡報":
+        mv = archive_old_deck(os.path.dirname(os.path.abspath(out)))
+        if mv:
+            log(f"上一版簡報（{mv} 個檔）已移到「7.行銷簡報\\舊版」")
+        if os.path.exists(out):                 # 舊檔正被 PowerPoint 開著搬不走 → 新的加時間，不覆蓋
+            out = f"{os.path.splitext(out)[0]}_{datetime.now():%m%d_%H%M}.pptx"
     n = build(a.case_dir, a.base_dir, d, exp, chosen, out, show_agents if not a.auto else True,
               back_cover if not a.auto else False, template if not a.auto else a.template, None if a.auto else sel)
     log(f"✓ 行銷簡報完成（{n} 頁）：{out}")
@@ -2595,8 +2668,8 @@ def main():
     if pdf:
         log(f"✓ PDF：{pdf}")
         try:
-            pngs = export_png(pdf)
-            log(f"✓ 每頁圖檔 PNG：{len(pngs)} 張（{os.path.dirname(pdf)}）")
+            pngs = export_png(pdf, out_dir=png_dir_for(pdf))     # 7.行銷簡報\個人版
+            log(f"✓ 每頁圖檔 PNG：{len(pngs)} 張（{os.path.dirname(pngs[0]) if pngs else os.path.dirname(pdf)}）")
         except Exception as e:
             log(f"（另存 PNG 失敗：{e}）")
     else:
@@ -2612,6 +2685,12 @@ def main():
             pdf2 = export_pdf(out2)
             if pdf2:
                 log(f"✓ 分享版 PDF：{pdf2}")
+                # 12-01 使用者：PO 公司 FB 社團要用分享版的圖(同事會拿去給客戶看，自己加姓名電話)
+                try:
+                    pngs2 = export_png(pdf2, out_dir=png_dir_for(pdf2))     # 7.行銷簡報\分享版(PO FB 開這個資料夾)
+                    log(f"✓ 分享版每頁圖檔 PNG：{len(pngs2)} 張")
+                except Exception as e:
+                    log(f"（分享版另存 PNG 失敗：{e}）")
         except Exception as e:
             log(f"（分享版沒做成功：{e}）")
     if not a.no_open:

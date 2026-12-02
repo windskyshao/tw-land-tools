@@ -1,4 +1,4 @@
-"""開始卡：主程式一開先問「今天要做哪一件？」——接著做上次的案件／切到最近的案件／建立新案件。
+"""開始面板：主程式一開先問「今天要做哪一件？」——接著做上次的案件／切到最近的案件／建立新案件。
 勾「啟動時不用問我」就直接接著上次的案件(記在 ui_tips.json)，工具箱「說明」裡可以再叫出來。
 本檔只負責畫卡片、列最近案件；真正切換案件、建立新案件由主程式傳函式進來。"""
 import os
@@ -51,7 +51,7 @@ def is_open():
 
 
 def when_closed(fn):
-    """開始卡開著 → 等它關掉再跑；沒開 → 馬上跑"""
+    """開始面板開著 → 等它關掉再跑；沒開 → 馬上跑"""
     if is_open():
         _STATE["queue"].append(fn)
     else:
@@ -64,7 +64,7 @@ def _flush():
         try:
             fn()
         except Exception as e:
-            print(f"[開始卡] 關閉後的工作失敗：{e}")
+            print(f"[開始面板] 關閉後的工作失敗：{e}")
 
 
 # ───────────────────────── 最近案件 ─────────────────────────
@@ -135,7 +135,7 @@ def _dim(root):
     ov.overrideredirect(True)
     ov.configure(bg="#1C1C1E", cursor="arrow")
     ov.transient(root)
-    ov.attributes("-topmost", True)     # ★實測主程式還是會壓在它上面(transient 擋不住)→ 跟開始卡一樣設最上層，卡片關掉就一起消失
+    ov.attributes("-topmost", True)     # ★實測主程式還是會壓在它上面(transient 擋不住)→ 跟開始面板一樣設最上層，卡片關掉就一起消失
     try:
         ov.attributes("-alpha", 0.35)   # 淡一點：進度還看得清楚
     except tk.TclError:
@@ -166,7 +166,7 @@ def _dim(root):
                 ov.lift()
                 bn.lift()
                 if c is not None:
-                    c.attributes("-topmost", True)       # 開始卡放回最上面
+                    c.attributes("-topmost", True)       # 開始面板放回最上面
                 bn.update_idletasks()
             w, h, x, y = root.winfo_width(), root.winfo_height(), root.winfo_rootx(), root.winfo_rooty()
             bw = max(M.px(200), w - M.px(40))            # 提示條固定比主程式窄一點，字太長就換行(不會超出螢幕)
@@ -255,7 +255,7 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
             try:
                 then()
             except Exception as e:
-                print(f"[開始卡] {e}")
+                print(f"[開始面板] {e}")
         root.after(200, _flush)
 
     # 標題列：阿生＋問句＋今天日期(拖這裡可以移動)
@@ -281,7 +281,7 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
     xb.bind("<Leave>", lambda e: xb.configure(bg=BLUE))
     xb.bind("<Button-1>", lambda e: close(on_cancel))
     Tip(xb, "先不選，關掉這張卡片（Esc 也可以）。\n" + ("會留在上次的案件：" + current["name"] if current else "")
-        + "\n之後要換案件：按主程式「🔍 新案件」，或「🧰 其他功能」→ 開始卡。")
+        + "\n之後要換案件：按主程式「🔍 新案件」，或「🧰 其他功能」→ 開始面板。")
 
     drag = {}
 
@@ -386,7 +386,7 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
         deal_ui.big_check(fr, off).pack(side=tk.LEFT, padx=(0, M.px(8)))
     except Exception:
         tk.Checkbutton(fr, variable=off, bg="#F4F6F9", activebackground="#F4F6F9").pack(side=tk.LEFT)
-    cb = tk.Label(fr, text="啟動時不用問我（直接接著上次的案件）\n想再打開：🧰 其他功能 →「說明」→ 開始卡",
+    cb = tk.Label(fr, text="啟動時不用問我（直接接著上次的案件）\n想再打開：🧰 其他功能 →「說明」→ 開始面板",
                   font=(FAM, 13), bg="#F4F6F9", fg=INK, cursor="hand2", justify="left", anchor="w")
     cb.pack(side=tk.LEFT)
     cb.bind("<Button-1>", lambda e: off.set(not off.get()))

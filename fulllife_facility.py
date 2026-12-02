@@ -354,7 +354,8 @@ def main():
     except Exception:
         account = pwd = None
     if not account or not pwd:
-        print("\033[91m還沒設定富住通帳密：請到主程式「修改帳密」→「富住通」填好再查。\033[0m", flush=True)
+        print("\033[91m還沒設定富住通帳密：請到主程式「修改帳密」→「富住通」填好再查。"
+              "（這一項只有富住通同事看得到：要先在主程式登入阿生地圖，且在公司名冊裡）\033[0m", flush=True)
         return 2
     try:
         with open(get_data_json_path(), "r", encoding="utf-8") as f:

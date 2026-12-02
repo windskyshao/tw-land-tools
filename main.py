@@ -99,8 +99,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9t"
-BUILD_DATE = "2026-11-29"
+VERSION = "1.1.9v"
+BUILD_DATE = "2026-12-02"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -3596,7 +3596,7 @@ def _swap_back_aside(data_json_path):
 
 def _load_case_data_json(data_json_path, show_dialog=True):
     """把某個案件的 4.其他相關/data.json 載入成目前案件(並連動找它的謄本結構化 JSON)。
-    「載入案件 data.json」和開始卡「切到最近的案件」共用；回傳 True＝載入成功"""
+    「載入案件 data.json」和開始面板「切到最近的案件」共用；回傳 True＝載入成功"""
     global json_status_label, selected_json_path
     import glob
     try:
@@ -8473,7 +8473,7 @@ def _case_info():
 
 def show_quick_intro(force=False, intent=None):
     """萬用查詢面板(啟動時自動跳；勾「啟動時不要自動跳出」後只在打「說明」時跳)。
-    intent="new"：開始卡／新案件鈕進來，這次要建新案件(目前案件淡掉、建立新案件最醒目)"""
+    intent="new"：開始面板／新案件鈕進來，這次要建新案件(目前案件淡掉、建立新案件最醒目)"""
     if is_running and not force:
         return
     try:
@@ -9824,7 +9824,7 @@ def check_for_update(silent=True):
             # 🔥 啟動時就主動跳出下載對話框，明顯告知使用者；沒新版則不打擾
             #    對話框是 tkinter 元件，需排回主執行緒執行（本函式在背景執行緒）
             try:
-                root.after(0, lambda u=updates: _after_start_card(lambda: _prompt_updates(u)))   # 開始卡開著就等它關
+                root.after(0, lambda u=updates: _after_start_card(lambda: _prompt_updates(u)))   # 開始面板開著就等它關
             except Exception:
                 pass
         return
@@ -10217,7 +10217,7 @@ def _reveal_main():
     except Exception:
         pass
     if _cfw["on"]:
-        # 新版：開始卡取代「重要提醒」長串說明＋萬用查詢面板自動跳出(建立新案件會打開面板)
+        # 新版：開始面板取代「重要提醒」長串說明＋萬用查詢面板自動跳出(建立新案件會打開面板)
         root.after(300, _startup_guide)
     elif not _ui_pref().get("new_ui_told"):
         root.after(300, _announce_new_ui)   # 更新後第一次開：告訴大家有新版介面可以試
@@ -10825,9 +10825,9 @@ def _solo_struct_build(st):
     while True:
         ans = show_large_choice("謄本結構化完成",
                                 msg + f"\n\n你目前開著「{cur_name}」，要切到這件嗎？\n"
-                                      "（不切也沒關係，資料已經存好，之後從開始卡就能切過去）", opts)
+                                      "（不切也沒關係，資料已經存好，之後從開始面板就能切過去）", opts)
         if ans is None:
-            update_message(f"📂 留在目前案件：{cur_name}（{name} 已存好，開始卡可以切過去）")
+            update_message(f"📂 留在目前案件：{cur_name}（{name} 已存好，開始面板可以切過去）")
             return
         label = opts[ans][0]
         if "資料夾" in label:
@@ -11162,7 +11162,7 @@ def _ui_pref(key=None, value=None):
 
 
 def _cf_blank_on():
-    """按了「新案件」：右邊、標題、訊息框都像全新的(舊案件資料不動，開始卡/最近的案件找得到)；
+    """按了「新案件」：右邊、標題、訊息框都像全新的(舊案件資料不動，開始面板/最近的案件找得到)；
     建好新案件或切回別的案件就恢復"""
     folder = _current_case_folder()[0] or ""
     if _cfw.get("blank") == folder:
@@ -11419,6 +11419,203 @@ def _cf_editor_then(msg):
     update_message(msg)
 
 
+_post591_busy = [False]
+
+
+def _cf_post591():
+    """📤 刊登到 591(2026-12-01)：post591.py 用專用 Chrome 代填 591 刊登出售表單，停在「保存資料，下一步」前。
+    不按保存、不選方案(錢的事使用者自己來)。"""
+    import subprocess
+    import threading
+    case = _cf_case()
+    if not case:
+        show_large_message("刊登到 591", "請先建立或選擇案件。")
+        return
+    if not os.path.exists(os.path.join(case["folder"], "4.其他相關", "data_final.json")):
+        show_large_message("刊登到 591", "這個案件還沒有物件資料。\n請先在物件編輯器填好售價、格局等並存檔，再按一次。")
+        return
+    if _post591_busy[0]:
+        update_message("📤 591 還在填，請稍等")
+        return
+    _post591_busy[0] = True
+    import case_attach as CA
+    exe_dir, internal, py, env = CA._paths()
+    args = [py, "-u", os.path.join(internal, "post591.py"), case["folder"], "--city", case["city"], "--area", case["area"],
+            "--section", case.get("section", ""), "--lot", case.get("lot", "")]
+    update_message("📤 刊登到 591：開 Chrome 代填中，填完會停在「保存資料」前面讓你檢查（不會自動刊登）")
+
+    def say(t):
+        root.after(0, lambda: update_message(t))
+
+    def work():
+        try:
+            p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            for b in iter(p.stdout.readline, b""):
+                t = b.decode("utf-8", "replace").strip()
+                if not t:
+                    continue
+                if t.startswith("OK:"):
+                    say("✅ 591 填好了：" + t[3:])
+                elif t.startswith("WARN:"):
+                    say("⚠ " + t[5:])
+                elif t.startswith("FAIL:"):
+                    say("❌ 591：" + t[5:])
+                    root.after(0, lambda m=t[5:]: show_large_message("刊登到 591", m))
+                else:
+                    say("📤 " + t)
+            p.wait(timeout=900)
+        except Exception as e:
+            say(f"❌ 591 代填失敗：{e}")
+        finally:
+            _post591_busy[0] = False
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _fb_group_url(ask=True):
+    """公司 FB 社團網址(12-02 使用者：不要寫在程式裡) → 存在自己電腦的 config.json「fb_group_url」(不進版控、不公開)。
+    第一次用才請使用者貼上一次；不存臉書帳密(用電腦預設瀏覽器，已登入就直接進社團，沒登入臉書自己會要求登入)。"""
+    cfg = load_config() or {}
+    url = (cfg.get("fb_group_url") or "").strip()
+    if url or not ask:
+        return url
+    url = _ask_fb_group_url()
+    if url:
+        cfg = load_config() or {}
+        cfg["fb_group_url"] = url
+        save_config(cfg, show_message=False)
+    return url
+
+
+def _fb_url_ok(url):
+    return bool(re.match(r"^https?://(www\.|m\.|web\.)?facebook\.com/groups/[^/\s]+", (url or "").strip()))
+
+
+def _ask_fb_group_url():
+    """大字輸入框：貼上社團網址。回網址；取消回空字串"""
+    import tkinter as tk
+    res = [""]
+    d = tk.Toplevel(root)
+    d.title("公司社團網址（只要設一次）")
+    d.transient(root)
+    d.configure(bg="white")
+    tk.Label(d, text="第一次使用，請貼上公司 FB 社團的網址：\n"
+                     "（在瀏覽器打開社團，複製上面網址列，按 Ctrl+V 貼到下面）\n"
+                     "只存在你自己的電腦，以後不會再問。",
+             font=("Microsoft JhengHei", 16), bg="white", justify="left").pack(padx=24, pady=(20, 10), anchor="w")
+    e = tk.Entry(d, font=("Microsoft JhengHei", 16), width=46)
+    e.pack(padx=24, pady=6)
+    tip = tk.Label(d, text="", font=("Microsoft JhengHei", 14), fg="#C62828", bg="white")
+    tip.pack(padx=24, anchor="w")
+
+    def ok(_=None):
+        u = e.get().strip()
+        if not _fb_url_ok(u):
+            tip.config(text="這看起來不是臉書社團網址（要有 facebook.com/groups/）")
+            return
+        res[0] = u
+        d.destroy()
+    bf = tk.Frame(d, bg="white")
+    bf.pack(pady=(10, 20))
+    tk.Button(bf, text="確定", font=("Microsoft JhengHei", 16), bg="#4CAF50", fg="white", width=8,
+              command=ok).pack(side="left", padx=10)
+    tk.Button(bf, text="取消", font=("Microsoft JhengHei", 16), bg="#9E9E9E", fg="white", width=8,
+              command=d.destroy).pack(side="left", padx=10)
+    d.bind("<Return>", ok)
+    d.bind("<Escape>", lambda _=None: d.destroy())
+    d.update_idletasks()
+    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_width()) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - d.winfo_height()) // 3
+    d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    d.grab_set()
+    e.focus_set()
+    d.wait_window()
+    return res[0]
+
+
+def _cf_fbpost():
+    """📣 PO 到公司 FB 社團(2026-12-01)：fb_post.py 整理貼文文字＋行銷簡報分享版的圖；
+    這裡把文字放剪貼簿、打開圖片資料夾、打開社團。不操作臉書(使用者自己貼上、自己按發佈)。"""
+    import subprocess
+    import threading
+    case = _cf_case()
+    if not case:
+        show_large_message("PO 到公司社團", "請先建立或選擇案件。")
+        return
+    import case_attach as CA
+    from base_dir_helper import get_base_dir
+    exe_dir, internal, py, env = CA._paths()
+    args = [py, "-u", os.path.join(internal, "fb_post.py"), case["folder"], "--area", case["area"],
+            "--base-dir", get_base_dir()]
+    group_url = _fb_group_url()             # 第一次會請使用者貼上(不寫在程式裡)
+    update_message("📣 PO 到公司社團：整理貼文文字和行銷簡報圖…")
+
+    def done(text_path, pic_dir, msgs):
+        try:
+            with open(text_path, encoding="utf-8") as f:
+                txt = f.read()
+            root.clipboard_clear()
+            root.clipboard_append(txt)
+            root.update()                   # 讓剪貼簿真的收到
+        except Exception as e:
+            show_large_message("PO 到公司社團", f"貼文文字複製失敗：{e}")
+            return
+        # 打開 7.行銷簡報\分享版，讓使用者自己選圖、複製或拖進臉書(使用者 12-01：不要搞複雜)
+        try:
+            os.startfile(pic_dir)
+        except Exception:
+            pass
+        # ★12-01 雷：main.py 沒有在最上面 import webbrowser → NameError，社團沒開、說明也沒跳(只開了資料夾)
+        import webbrowser
+        opened = False
+        if group_url:
+            try:
+                webbrowser.open(group_url)
+                opened = True
+            except Exception as e:
+                update_message(f"⚠ 社團沒打開（{e}），請自己開：{group_url}")
+        warn = "\n".join("⚠ " + m for m in msgs)
+        show_large_message("PO 到公司社團",
+                           ("貼文文字已經複製好了，社團和「分享版」資料夾也打開了：\n\n" if opened else
+                            "貼文文字已經複製好了，「分享版」資料夾也打開了（社團請自己打開）：\n\n")
+                           + "1. 在社團按「留個言吧」，按 Ctrl+V 貼上文字\n"
+                           "2. 到「分享版」資料夾選簡報圖（PNG），拖進貼文框\n"
+                           "3. 檢查沒問題，自己按「發佈」\n\n"
+                           "（用電腦平常的瀏覽器開：臉書已經登入就直接進社團；沒登入時臉書會請你登入，"
+                           "帳號密碼是你在臉書自己輸入，本程式不存）"
+                           + (f"\n\n{warn}" if warn else ""))
+
+    def work():
+        text_path = pic_dir = None
+        warns = []
+        try:
+            p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            for b in iter(p.stdout.readline, b""):
+                t = b.decode("utf-8", "replace").strip()
+                if t.startswith("TEXT:"):
+                    text_path = t[5:]
+                elif t.startswith("DIR:"):
+                    pic_dir = t[4:]
+                elif t.startswith("WARN:"):
+                    warns.append(t[5:])
+                    root.after(0, lambda m=t[5:]: update_message("⚠ " + m))
+                elif t.startswith("FAIL:"):
+                    root.after(0, lambda m=t[5:]: (update_message("❌ " + m.splitlines()[0]),
+                                                   show_large_message("PO 到公司社團", m)))
+                elif t.startswith("OK:"):
+                    root.after(0, lambda m=t[3:]: update_message("✅ " + m))
+                elif t:
+                    root.after(0, lambda m=t: update_message("📣 " + m))
+            p.wait(timeout=300)
+        except Exception as e:
+            root.after(0, lambda: update_message(f"❌ PO 到公司社團失敗：{e}"))
+            return
+        if text_path and pic_dir:
+            root.after(0, lambda: done(text_path, pic_dir, warns))
+    threading.Thread(target=work, daemon=True).start()
+
+
 # 動作 → 舊版同一顆按鈕(會跑子程式的，跟按舊版按鈕完全一樣) 或函式
 _CF_BTN = {
     "epaper": hinet_button, "telereport": qpt_hinet_button,
@@ -11438,7 +11635,7 @@ _CF_FN = {
     "query_list": lambda: _cf_open_attach(),
     "struct": lambda: _offer_structuring("把謄本轉成資料（面積、持分、前次移轉現值…）"),
     "cadastral": launch_cadastral_map_tool,
-    # 單項工具(不用先建案件)：工具箱、第 1 步卡片、開始卡都接這幾個
+    # 單項工具(不用先建案件)：工具箱、第 1 步卡片、開始面板都接這幾個
     "solo_cadastral": launch_cadastral_map_tool,
     "solo_struct": lambda: solo_structuring(),
     "solo_tax": lambda: solo_tax("fin"),
@@ -11449,6 +11646,8 @@ _CF_FN = {
     "doc_deck": lambda: data_editor.open_marketing_deck(),
     "doc_perf": lambda: data_editor.open_perf_report(),
     "doc_rent": lambda: data_editor.open_rent_report(),
+    "post591": _cf_post591,
+    "fbpost": _cf_fbpost,
     "merge": lambda: _cf_open_attach(lambda w: w._merge()),
     "owner_pack": lambda: (update_message("📑 給屋主的行情資料：目前先用合併列印，勾 3.行情 和要給屋主看的基本資料"),
                            _cf_open_attach(lambda w: w._merge())),
@@ -11505,9 +11704,9 @@ def _cf_toolbox():
     CF.open_toolbox(root, _cf_action, root.winfo_rootx() + M.px(40), root.winfo_rooty() + M.px(120), account=_cfw["acct"])
 
 
-# ===================== 開始卡(今天要做哪一件？)＋功能提示 =====================
+# ===================== 開始面板(今天要做哪一件？)＋功能提示 =====================
 def _after_start_card(fn):
-    """開始卡、功能提示開著 → 都看完再做(更新通知不要疊在它們上面)"""
+    """開始面板、功能提示開著 → 都看完再做(更新通知不要疊在它們上面)"""
     try:
         import start_card
         import feature_tips
@@ -11517,7 +11716,7 @@ def _after_start_card(fn):
 
 
 def _start_progress(folder, data_json):
-    """開始卡用：這個案件做到第幾步(新版介面的進度算法)"""
+    """開始面板用：這個案件做到第幾步(新版介面的進度算法)"""
     import case_flow as CF
     try:
         with open(data_json, encoding="utf-8") as f:
@@ -11562,7 +11761,7 @@ def show_start_card():
     try:
         import start_card
     except Exception as e:
-        update_message(f"[開始卡] 無法顯示：{e}")
+        update_message(f"[開始面板] 無法顯示：{e}")
         return
     folder, name = _current_case_folder()
     cur = dict(name=name, folder=folder) if folder and os.path.isdir(folder) else None
@@ -11579,8 +11778,8 @@ def _solo_tool_list():
 
 
 def _start_tool(key):
-    """開始卡選「只用工具」：不切換案件，直接開那個工具。
-    11-17：開始卡一關，功能提示(最上層)同時跳出來蓋住「要轉哪一種謄本？」→ 工具的對話框問完前先擋住提示"""
+    """開始面板選「只用工具」：不切換案件，直接開那個工具。
+    11-17：開始面板一關，功能提示(最上層)同時跳出來蓋住「要轉哪一種謄本？」→ 工具的對話框問完前先擋住提示"""
     _cfw["tips_hold"] = True
     try:
         _cf_blank_off()
@@ -11591,12 +11790,12 @@ def _start_tool(key):
 
 
 def _start_cancel():
-    """開始卡按 ✕／Esc：不切換，留在上次的案件(沒有就停在「第 1 步 建立案件」)，訊息框告訴他之後怎麼換"""
+    """開始面板按 ✕／Esc：不切換，留在上次的案件(沒有就停在「第 1 步 建立案件」)，訊息框告訴他之後怎麼換"""
     folder, name = _current_case_folder()
     if folder and os.path.isdir(folder):
-        update_message(f"📂 先停在上次的案件：{name}（要換案件：按「🔍 新案件」，或「🧰 其他功能」→ 開始卡）")
+        update_message(f"📂 先停在上次的案件：{name}（要換案件：按「🔍 新案件」，或「🧰 其他功能」→ 開始面板）")
     else:
-        update_message("還沒選案件：在最下面輸入框打地址或地號建立新案件，或按「🧰 其他功能」→ 開始卡")
+        update_message("還沒選案件：在最下面輸入框打地址或地號建立新案件，或按「🧰 其他功能」→ 開始面板")
     _cf_refresh(force=True)
 
 
@@ -11609,20 +11808,20 @@ def _tip_target(name):
 
 
 def _show_new_tips(startup=True):
-    """用到才講：開始卡選完跳一次(startup)，之後畫面每次更新再看有沒有剛出現的新功能"""
+    """用到才講：開始面板選完跳一次(startup)，之後畫面每次更新再看有沒有剛出現的新功能"""
     try:
         import start_card
         import feature_tips
         if start_card.is_open() or not _cfw.get("on"):
             return
-        # 工具的對話框還開著(選謄本種類、選檔)或程式在跑 → 提示會蓋住它們；開始卡那一輪晚點再試，不要搶
+        # 工具的對話框還開著(選謄本種類、選檔)或程式在跑 → 提示會蓋住它們；開始面板那一輪晚點再試，不要搶
         busy = is_running or _cfw.get("tips_hold") or root.grab_current() is not None
         if busy:
             if startup:
                 root.after(3000, lambda: _show_new_tips(startup=True))
             return
         if not startup and not _cfw.get("tips_boot"):
-            return                              # 開始卡那一輪還沒跑，先別搶
+            return                              # 開始面板那一輪還沒跑，先別搶
         _cfw["tips_boot"] = True
         feature_tips.show_ready(root, PROGRAM_DIR, VERSION, _tip_target, startup=startup)
     except Exception as e:
@@ -11662,7 +11861,7 @@ def _announce_new_ui():
 
 
 def _startup_guide():
-    """啟動時(新版介面)：開始卡 → 新功能提示；開始卡設成不問就直接接著上次的案件"""
+    """啟動時(新版介面)：開始面板 → 新功能提示；開始面板設成不問就直接接著上次的案件"""
     import start_card
     if start_card.disabled(PROGRAM_DIR):
         _start_continue()

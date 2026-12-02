@@ -1,0 +1,1264 @@
+"""📤 刊登到 591：把案件資料夾的資料代填進 591「刊登出售」表單，停在「保存資料，下一步」前面讓使用者自己看、自己按。
+
+2026-12-01 使用者要求：
+- 591 沒有仲介上架 API → 用一個專用 Chrome(遠端偵錯埠 9333、獨立設定檔，保持登入 7 天)代填。
+- ★一律勾「隱藏門號」(將來刊土地也一律隱藏地號)。
+- 專任/一般看契約編號字首(鳳山店：售專任 FSC、售一般 FPSC、租專任 FRC、租一般 FPRC)；認不出就不選、提醒使用者。
+- 專任約時描述最後加「本案為專任約，歡迎同業先進聯賣，共創業績」。
+- 描述用 HTML 貼上：小標 24px 粗體深藍、內文 20px 粗體、專任句 22px 粗體紅。
+- 沒有格局圖 → 用 0.謄本 的建物測量成果圖，裁出中間平面圖(去左右文字、上下空白)。
+- 不碰付款：不按保存、不選方案。
+
+用法(主程式用 python_embedded 跑)：python post591.py <案件資料夾> --city 高雄市 --area 仁武區
+輸出：一般訊息一行一行印；OK:/WARN:/FAIL: 開頭的給主程式判斷。
+"""
+import glob
+import html as _html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+PORT = 9333
+PROFILE = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "landreg_591_profile")
+LOGIN_URL = "https://user.591.com.tw/login"
+POST_URL = "https://user.591.com.tw/post/first?type=sale&kind=9&purpose=3"
+CRED_KEY = "591"
+
+# 契約編號字首 → (租/售, 專任?)。長的字首要先比(FPSC 也是 F 開頭)。目前只知道鳳山店的。
+CONTRACT_PREFIX = [("FPSC", "售", False), ("FPRC", "租", False), ("FSC", "售", True), ("FRC", "租", True)]
+
+# 物件編輯器「型式」→ 591 房屋型態
+SHAPE_MAP = {"透天": "透天厝", "透天厝": "透天厝", "別墅": "別墅", "公寓": "公寓", "華廈": "華廈",
+             "大樓": "電梯大樓", "電梯大樓": "電梯大樓"}
+WHOLE_BUILDING = ("透天厝", "別墅")      # 出售樓層填 0(整棟)
+
+# 照片排序(行銷簡報設定的分類)：封面第一
+PHOTO_ORDER = ["封面", "標的外觀", "庭院", "陽台景觀", "客廳", "廳堂", "餐廳廚房", "臥室", "和室", "書房",
+               "頂樓露台", "儲藏室", "車庫", "周邊街景"]
+MAX_PHOTOS = 30
+
+EXCLUSIVE_LINE = "★ 本案為專任約，歡迎同業先進聯賣，共創業績 ★"
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+# ───────────────────────── 資料整理(純函式，有測試) ─────────────────────────
+
+def contract_kind(no):
+    """契約編號 → (租/售, 專任 True/False)；認不出回 None"""
+    s = (no or "").strip().upper()
+    for p, deal, excl in CONTRACT_PREFIX:
+        if s.startswith(p):
+            return deal, excl
+    return None
+
+
+def to_half(s):
+    """全形數字/符號轉半形(門牌常是「４３之１號」)"""
+    return "".join(chr(ord(c) - 0xFEE0) if "！" <= c <= "～" else c for c in str(s or ""))
+
+
+def parse_door(door, city, area):
+    """門牌 → dict(street, lane, alley, no, no2)。縣市、區由呼叫端給(不用正則切縣市區)。"""
+    s = to_half(door).replace(" ", "")
+    for p in (city or "", area or ""):
+        if p and s.startswith(p):
+            s = s[len(p):]
+    out = dict(street="", lane="", alley="", no="", no2="")
+    m = re.match(r"^(.*?)(?:(\d+)巷)?(?:(\d+)弄)?(\d+)(?:之(\d+))?號", s)
+    if not m:
+        out["street"] = s
+        return out
+    out.update(street=m.group(1), lane=m.group(2) or "", alley=m.group(3) or "",
+               no=m.group(4) or "", no2=m.group(5) or "")
+    # 「43號之1」寫法
+    m2 = re.search(r"號之(\d+)", s)
+    if m2 and not out["no2"]:
+        out["no2"] = m2.group(1)
+    return out
+
+
+def roc_date(s):
+    """「民國066年01月19日」→ ('66','1','19')；看不懂回 None"""
+    m = re.search(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", to_half(s))
+    if not m:
+        return None
+    return tuple(str(int(x)) for x in m.groups())
+
+
+def facing(s):
+    """「座東北朝西南」→ 591 的「坐東北朝西南」"""
+    s = (s or "").strip().replace("座", "坐")
+    return s if s.startswith("坐") and "朝" in s else ""
+
+
+def num(s):
+    """'61.64' / '16,000' → '61.64' / '16000'；空的回 ''"""
+    s = to_half(s).replace(",", "").strip()
+    return s if re.fullmatch(r"\d+(\.\d+)?", s or "") else ""
+
+
+def fit_len(val, maxlen):
+    """數字太長塞不進欄位(maxlength)：四捨五入少一位小數，例 1743.69 放 6 字 → 1743.7"""
+    if not maxlen or maxlen <= 0 or len(val) <= maxlen:
+        return val
+    if re.fullmatch(r"\d+\.\d+", val):
+        whole, dec = val.split(".")
+        keep = maxlen - len(whole) - 1
+        if keep >= 1:
+            return f"{float(val):.{keep}f}"
+        return str(round(float(val)))
+    return val[:maxlen]
+
+
+PHOTO_MAX_SIDE = 4096          # 591 會不吭聲地丟掉太大的照片(空拍 5472×3648 傳不上去，iPhone 4032 可以)
+PHOTO_RESIZE_TO = 2560
+
+
+def prep_photos(paths, out_dir=None):
+    """太大的照片縮到長邊 2560 存到暫存資料夾(原檔不動)；其他照原檔。回傳要上傳的路徑"""
+    from PIL import Image, ImageOps
+    out_dir = out_dir or os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "landreg_591_photos")
+    res = []
+    for pth in paths:
+        try:
+            with Image.open(pth) as im:
+                big = max(im.size) > PHOTO_MAX_SIDE or os.path.getsize(pth) > 20 * 1024 * 1024
+                if not big:
+                    res.append(pth)
+                    continue
+                os.makedirs(out_dir, exist_ok=True)
+                im2 = ImageOps.exif_transpose(im).convert("RGB")
+                im2.thumbnail((PHOTO_RESIZE_TO, PHOTO_RESIZE_TO), Image.LANCZOS)
+                dst = os.path.join(out_dir, os.path.splitext(os.path.basename(pth))[0] + "_591.jpg")
+                im2.save(dst, quality=90)
+                res.append(dst)
+        except Exception:
+            res.append(pth)
+    return res
+
+
+def order_photos(names, cats):
+    """names＝照片檔名；cats＝{小寫檔名: 分類}。照 PHOTO_ORDER 排，「不使用」的拿掉，最多 30 張"""
+    def rank(f):
+        c = cats.get(f.lower())
+        return (PHOTO_ORDER.index(c) if c in PHOTO_ORDER else len(PHOTO_ORDER), f.lower())
+    keep = [f for f in names if cats.get(f.lower()) != "不使用"]
+    return sorted(keep, key=rank)[:MAX_PHOTOS]
+
+
+def build_desc_html(d, exclusive):
+    """特色描述 HTML：訴求重點＋物件資料(＋專任句)"""
+    esc = _html.escape
+    T = lambda s: '<p><span style="font-size:24px;color:#1E317E"><strong>%s</strong></span></p>' % esc(s)
+    B = lambda s: '<p><span style="font-size:20px;color:#222222"><strong>%s</strong></span></p>' % esc(s)
+    R = lambda s: '<p><span style="font-size:22px;color:#C8102E"><strong>%s</strong></span></p>' % esc(s)
+    E = "<p></p>"
+    pts = [p.strip() for p in str(d.get("訴求重點") or "").split("\n") if p.strip()]
+    info = desc_info_lines(d)
+    parts = []
+    if pts:
+        parts += [T("【物件特色】")] + [B(x) for x in pts]
+    if info:
+        parts += ([E] if parts else []) + [T("【物件資料】")] + [B(x) for x in info]
+    if exclusive:
+        parts += ([E] if parts else []) + [R(EXCLUSIVE_LINE)]
+    return "".join(parts)
+
+
+def desc_info_lines(d):
+    g = lambda k: str(d.get(k) or "").strip()
+    lay = d.get("格局") or {}
+    car = d.get("車位") or {}
+    out = []
+    shape = g("型式")
+    floors = g("地上層數")
+    room = "".join(f"{lay.get(k)}{k}" for k in ("房", "廳", "衛") if str(lay.get(k) or "").strip())
+    carx = ""
+    if str(car.get("有無") or "").startswith("有"):
+        carx = (car.get("型式") or "") + "車位" + (str(car.get("有無"))[2:].replace("X", "×") if "X" in str(car.get("有無")) else "")
+    bits = [f"{floors}層{shape}" if floors and shape else shape, room, carx]
+    if any(bits):
+        out.append("型態：" + "，".join(b for b in bits if b))
+    main = d.get("主建物") or {}
+    if num(g("總建坪")):
+        per = "、".join(f"{k}{v}坪" for k, v in main.items() if num(v)) if isinstance(main, dict) else ""
+        out.append(f"建坪：{g('總建坪')}坪" + (f"（{per}）" if per else ""))
+    if num(g("總地坪")):
+        out.append(f"地坪：{g('總地坪')}坪")
+    wid = [x for x in (f"面寬約{g('面寬')}米" if num(g("面寬")) else "", f"深約{g('深度')}米" if num(g("深度")) else "",
+                       f"臨路約{g('面臨道路')}米" if num(g("面臨道路")) else "") if x]
+    if wid:
+        out.append("，".join(wid))
+    dt = roc_date(g("竣工日期"))
+    misc = [x for x in (g("座向"), f"民國{dt[0]}年完工" if dt else "", g("建築結構")) if x]
+    if misc:
+        out.append("，".join(misc))
+    zone = g("非都市土地使用地類別") or g("都市計畫使用分區") or g("使用分區")
+    if zone:
+        bc = [x for x in (f"建蔽率{g('建蔽率')}%" if num(g("建蔽率")) else "", f"容積率{g('容積率')}%" if num(g("容積率")) else "") if x]
+        out.append("土地使用：" + zone + (f"（{'、'.join(bc)}）" if bc else ""))
+    if g("鄰近學校"):
+        out.append("學區：" + g("鄰近學校"))
+    return out
+
+
+def find_floorplan(folder):
+    """案件裡已有的格局圖(檔名含「格局圖」)"""
+    for pat in ("2.照片/*格局圖*", "4.其他相關/*格局圖*", "*格局圖*"):
+        for p in glob.glob(os.path.join(folder, pat)):
+            if p.lower().endswith((".jpg", ".jpeg", ".png")) and "591格局圖" not in os.path.basename(p):
+                return p
+    return None
+
+
+def crop_floorplan(pdf_path, out_png):
+    """建物測量成果圖 → 裁出中間的平面圖(含面積算式)，去掉左右文字、印章框、上下空白、紅色浮水印。
+    成功回 out_png，失敗回 None。掃描檔用原解析度(不降清晰度)。"""
+    import fitz
+    import numpy as np
+    from PIL import Image
+    doc = fitz.open(pdf_path)
+    page = doc[0]
+    best = None
+    for info in page.get_images(full=True):
+        pix = fitz.Pixmap(doc, info[0])
+        if best is None or pix.width * pix.height > best.width * best.height:
+            best = pix
+    if best is None or best.width < 800:                    # 不是掃描檔：整頁轉 300dpi
+        best = page.get_pixmap(dpi=300)
+    if best.n - best.alpha > 3:
+        best = fitz.Pixmap(fitz.csRGB, best)
+    img = Image.frombytes("RGB" if best.n - best.alpha == 3 else "L", (best.width, best.height), best.samples).convert("RGB")
+    a = np.asarray(img).astype(np.int16)
+    H, W = a.shape[:2]
+    dark = (a[..., 0] < 140) & (a[..., 1] < 140) & (a[..., 2] < 140)    # 黑線(不含紅色浮水印)
+    # 1) 長直線＝表格框線；平面圖在「最寬的兩條框線之間」(左邊是表格、右邊是印章欄)
+    col = dark[int(H * .1):int(H * .92)].sum(0)
+    # 框線要夠長：至少是最長那條的 35%(平面圖本身的牆線比框線短很多，不能被當成框線切開)
+    lines = [x for x in range(W) if col[x] > max(H * .17, col.max() * .35)]
+    groups = []
+    for x in lines:
+        if groups and x - groups[-1][-1] <= 12:
+            groups[-1].append(x)
+        else:
+            groups.append([x])
+    xs = [int(sum(g) / len(g)) for g in groups]
+    gaps = [(xs[i + 1] - xs[i], xs[i], xs[i + 1]) for i in range(len(xs) - 1)]
+    gaps = [g for g in gaps if g[0] > W * .15]
+    if not gaps:
+        return None
+
+    def rules(g):           # 這格裡「橫跨大半格寬的橫線」有幾列：表格很多，平面圖那格幾乎沒有
+        seg = dark[:, g[1] + 15:g[2] - 15]
+        return int((seg.sum(1) > (g[2] - g[1]) * .6).sum())
+    _, x0, x1 = min(gaps, key=lambda g: (rules(g), -g[0]))
+    x0, x1 = x0 + 15, x1 - 2          # 右邊算式常常貼著印章框線，只退一點，框線最後再塗白
+    # 也要排除中間格裡面右側的直式印章框(另一條長直線，已在 lines 裡則上面就被切開了)
+    sub = dark[:, x0:x1]
+    # 2) 一列一列看有沒有墨水(去雜點：一列至少 6 點)，分成一塊一塊
+    rows = sub.sum(1) > 6
+    blocks, start, gap = [], None, 0
+    for y in range(H):
+        if rows[y]:
+            if start is None:
+                start = y
+            gap = 0
+        elif start is not None:
+            gap += 1
+            if gap > 30:               # 面積算式和下面的小貼條只隔約 45px，門檻要比它小
+                blocks.append((start, y - gap))
+                start, gap = None, 0
+    if start is not None:
+        blocks.append((start, H - 1))
+    if not blocks:
+        return None
+    # 平面圖＝最高的一塊；往下接寬度夠的(面積算式)，碰到窄的小貼條或大空白就停
+    mi = max(range(len(blocks)), key=lambda i: blocks[i][1] - blocks[i][0])
+    y0, y1 = blocks[mi]
+    pw = x1 - x0
+
+    def width(b):
+        cs = np.where(sub[b[0]:b[1] + 1].sum(0) > 2)[0]
+        return (cs.max() - cs.min()) if len(cs) else 0
+    for b in blocks[mi + 1:]:
+        if b[0] - y1 > (y1 - y0) * .5 or width(b) < pw * .5:
+            break
+        y1 = b[1]
+    cs = np.where(sub[y0:y1 + 1].sum(0) > 2)[0]
+    if not len(cs):
+        return None
+    m = 30
+    box = (x0 + max(cs.min() - m, 0), max(y0 - m, 0), x0 + min(cs.max() + m, pw), min(y1 + m, H))
+    out = np.asarray(img.crop(box)).copy()
+    o = out.astype(np.int16)
+    red = (o[..., 0] > 150) & (o[..., 0] - o[..., 1] > 40) & (o[..., 0] - o[..., 2] > 40)
+    out[red] = 255
+    o = out.astype(np.int16)
+    for xx in range(out.shape[1] - 1, max(out.shape[1] - 25, 0), -1):      # 右邊殘留的直框線塗白
+        if ((o[:, xx, 0] < 140) & (o[:, xx, 1] < 140)).mean() > .5:
+            out[:, max(xx - 3, 0):] = 255
+            break
+    Image.fromarray(out).save(out_png)
+    return out_png
+
+
+def community_aliases(name):
+    """591 名單比對用：「XX社區」和「XX」算同一個；原名排第一"""
+    name = (name or "").strip()
+    out = [name]
+    if name.endswith("社區") and len(name) > 2:
+        out.append(name[:-2])
+    elif name and name != "無":
+        out.append(name + "社區")
+    return out
+
+
+def landmap_community(folder, city):
+    """社區名稱問阿生地圖(依歷年實價登錄比對)。回傳 (社區名或"", 查到/查無/連不上)。
+    使用者 12-01：阿生地圖有就填那個名字，沒有就填「無」"""
+    try:
+        with open(os.path.join(folder, "4.其他相關", "data.json"), encoding="utf-8") as f:
+            e = json.load(f)
+        e = e[0] if isinstance(e, list) else e
+    except Exception:
+        return "", "連不上"
+    if e.get("community"):
+        return str(e["community"]).strip(), "查到"
+    try:
+        import landmap_api as L
+        lat, lng = (x.strip() for x in str(e.get("coordinates", "")).split(",")[:2])
+        code = L.CITY_CODES.get(L.norm_city(e.get("city") or city), "")
+        if not code:
+            return "", "連不上"
+        j = L._get("/api/lvr_communityat", city=code, lat=lat, lng=lng, sect=e.get("section", ""),
+                   no=e.get("lot_number", ""), door=e.get("door", "") or "")
+    except Exception:
+        return "", "連不上"
+    com = str(j.get("com") or "").strip()
+    return (com, "查到") if com else ("", "查無")
+
+
+def load_case(folder):
+    with open(os.path.join(folder, "4.其他相關", "data_final.json"), encoding="utf-8") as f:
+        d = json.load(f)
+    cats = {}
+    try:
+        with open(os.path.join(folder, "4.其他相關", "行銷簡報設定.json"), encoding="utf-8") as f:
+            cats = {k.lower(): (v or {}).get("cat") for k, v in (json.load(f).get("photos") or {}).items()}
+    except Exception:
+        pass
+    adv = os.path.join(folder, "2.照片", "廣告")
+    pdir = adv if os.path.isdir(adv) else os.path.join(folder, "2.照片")
+    names = [f for f in os.listdir(pdir) if f.lower().endswith((".jpg", ".jpeg", ".png"))] if os.path.isdir(pdir) else []
+    photos = [os.path.join(pdir, f) for f in order_photos(names, cats)]
+    return d, photos
+
+
+# ───────────────────────── Chrome / CDP ─────────────────────────
+
+def _chrome_exe():
+    for p in (os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+              os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+              os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _tabs():
+    import urllib.request
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json", timeout=3) as r:
+        return [t for t in json.load(r) if t.get("type") == "page"]
+
+
+def ensure_chrome():
+    """開(或接上)專用 Chrome，回傳一個分頁的 websocket 網址"""
+    try:
+        tabs = _tabs()
+    except Exception:
+        exe = _chrome_exe()
+        if not exe:
+            raise RuntimeError("找不到 Chrome，請先安裝 Google Chrome")
+        os.makedirs(PROFILE, exist_ok=True)
+        # 視窗被別的視窗蓋住時 Chrome 會停止畫面更新，拖曳會卡住 → 關掉背景節流
+        subprocess.Popen([exe, f"--remote-debugging-port={PORT}", f"--user-data-dir={PROFILE}", "--no-first-run",
+                          "--disable-features=PasswordManagerOnboarding,CalculateNativeWinOcclusion",
+                          "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                          "--disable-background-timer-throttling", POST_URL])
+        for _ in range(40):
+            time.sleep(.5)
+            try:
+                tabs = _tabs()
+                if tabs:
+                    break
+            except Exception:
+                pass
+        else:
+            raise RuntimeError("Chrome 開不起來")
+    t = next((t for t in tabs if "591" in t.get("url", "")), tabs[0])
+    if _alive(t["webSocketDebuggerUrl"]):
+        return t["webSocketDebuggerUrl"]
+    # 分頁卡住(上次中斷、開著 DevTools 停在中斷點…)：開新分頁、關掉卡住的
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/json/new?about:blank", method="PUT")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        nt = json.load(r)
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json/close/{t['id']}", timeout=5).read()
+    except Exception:
+        pass
+    return nt["webSocketDebuggerUrl"]
+
+
+def _alive(ws_url):
+    try:
+        import websocket
+        ws = websocket.create_connection(ws_url, suppress_origin=True, timeout=5)
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "1", "returnByValue": True}}))
+        while True:
+            if json.loads(ws.recv()).get("id") == 1:
+                ws.close()
+                return True
+    except Exception:
+        return False
+
+
+class CDP:
+    def __init__(self, ws_url):
+        import websocket
+        self.ws = websocket.create_connection(ws_url, suppress_origin=True, timeout=60)
+        self.i = 0
+
+    def call(self, method, **params):
+        self.i += 1
+        self.ws.send(json.dumps({"id": self.i, "method": method, "params": params}))
+        while True:
+            r = json.loads(self.ws.recv())
+            if r.get("method") == "Page.javascriptDialogOpening":
+                # 換頁時「確定要離開嗎？」(上一次填到一半的草稿)：按離開。只丟掉沒保存的草稿，不會刊登
+                self.ws.send(json.dumps({"id": 0, "method": "Page.handleJavaScriptDialog", "params": {"accept": True}}))
+                continue
+            if r.get("id") == self.i:
+                if "error" in r:
+                    raise RuntimeError(r["error"])
+                return r.get("result", {})
+
+    def js(self, expr):
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in r:
+            raise RuntimeError(str(r["exceptionDetails"])[:300])
+        return r["result"].get("value")
+
+    def obj(self, expr):
+        return self.call("Runtime.evaluate", expression=expr)["result"].get("objectId")
+
+    def key(self, k, code, vk, mod=0):
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent", type=t, key=k, code=code, windowsVirtualKeyCode=vk, modifiers=mod)
+
+    def click(self, x, y):
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
+
+    def text(self, s):
+        self.call("Input.insertText", text=str(s))
+
+    def wait(self, expr, sec=20):
+        end = time.time() + sec
+        while time.time() < end:
+            try:
+                if self.js(expr):
+                    return True
+            except Exception:
+                pass
+            time.sleep(.4)
+        return False
+
+
+HELPERS = r"""
+window.__it=(lab)=>[...document.querySelectorAll('.ant-form-item')].filter(e=>e.offsetParent).find(f=>{const l=f.querySelector('.ant-form-item-label');return l&&l.innerText.trim().split('\n')[0].replace(/^\*\s*/,'')==lab});
+window.__inp=(lab,k)=>{const f=__it(lab);return f&&[...f.querySelectorAll('input[type=text],input:not([type]),input.ant-input-number-input')].filter(e=>e.offsetParent&&e.type!='search')[k||0]};
+window.__sel=(lab,k)=>{const f=__it(lab);return f&&[...f.querySelectorAll('.ant-select')][k||0]};
+window.__lab=(lab,txt)=>{const f=__it(lab);if(!f)return null;const ls=[...f.querySelectorAll('label')];return ls.find(l=>l.innerText.trim()==txt)||ls.find(l=>l.innerText.trim().startsWith(txt+' ')||l.innerText.trim().startsWith(txt+'('))};
+window.__xy=(e)=>{if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]};
+window.__leaf=(root,txt)=>[...root.querySelectorAll('*')].filter(x=>x.offsetParent&&x.children.length==0&&x.textContent.trim()==txt&&x.tagName!='INPUT');
+true"""
+
+
+_CAT_URI = []
+
+
+def cat_data_uri(size=52):
+    """阿生的頭像(landmap_cat.png，跟 post591.py 放一起) → data: 網址，給 591 頁面的橫幅用；找不到回 "" """
+    if _CAT_URI:
+        return _CAT_URI[0]
+    uri = ""
+    try:
+        import base64
+        import io
+        from PIL import Image
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "landmap_cat.png")
+        with Image.open(p) as im:
+            im = im.convert("RGBA")
+            im.thumbnail((size * 2, size * 2), Image.LANCZOS)     # 兩倍大，高解析螢幕也清楚
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+        uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        pass
+    _CAT_URI.append(uri)
+    return uri
+
+
+def banner(c, text, done=False):
+    """591 頁面最上面蓋一條橫幅：填寫中(橘)／填好了(綠)，左邊放阿生頭像。
+    使用者 12-01：上傳照片時看起來像在等人按送出，要講清楚；訊息是阿生在做事 → 放阿生的圖"""
+    try:
+        c.js("""(()=>{let b=document.getElementById('__lr591');if(!b){b=document.createElement('div');b.id='__lr591';document.body.appendChild(b)}
+b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:2147483647;padding:10px 20px;font:bold 22px/1.4 "Microsoft JhengHei",sans-serif;'
++'color:#fff;display:flex;align-items:center;justify-content:center;gap:14px;box-shadow:0 2px 10px rgba(0,0,0,.3);background:%s;pointer-events:%s;cursor:%s';
+b.textContent='';const u=%s;if(u){const i=document.createElement('img');i.src=u;
+i.style.cssText='width:52px;height:52px;border-radius:50%%;background:#fff;border:3px solid #fff;flex:none;object-fit:cover';b.appendChild(i)}
+const s=document.createElement('span');s.textContent=%s;b.appendChild(s);%s})()""" % (
+            "#2E8B57" if done else "#E07A1F", "auto" if done else "none", "pointer" if done else "default",
+            json.dumps(cat_data_uri()), json.dumps(text), "b.onclick=()=>b.remove();" if done else ""))
+    except Exception:
+        pass
+
+
+WORKING = "阿生正在幫你填 591，請先不要動這個視窗…"
+
+
+class Form:
+    def __init__(self, c):
+        self.c = c
+        self.miss = []          # 沒填成功的欄位(最後告訴使用者)
+        self.notes = []         # 填了但要提醒的
+
+    def helpers(self):
+        self.c.js(HELPERS)
+
+    def xy(self, expr):
+        return self.c.js(f"__xy({expr})")
+
+    def typ(self, lab, k, val):
+        if val in (None, ""):
+            return
+        p = self.xy(f"__inp({json.dumps(lab)},{k})")
+        if not p:
+            self.miss.append(lab)
+            return
+        self.c.click(*p)
+        time.sleep(.15)
+        ml = self.c.js(f"(()=>{{const e=__inp({json.dumps(lab)},{k});e.select();return e.maxLength}})()") or -1
+        val = fit_len(str(val), ml)
+        self.c.text(val)
+        time.sleep(.25)
+
+    def radio(self, lab, txt):
+        p = self.xy(f"__lab({json.dumps(lab)},{json.dumps(txt)})")
+        if not p:
+            self.miss.append(f"{lab}（{txt}）")
+            return False
+        chk = f"(()=>{{const l=__lab({json.dumps(lab)},{json.dumps(txt)});return !!(l&&(l.className.includes('checked')||(l.querySelector('input')||{{}}).checked))}})()"
+        for _ in range(3):                      # 點完要真的勾起來(頁面還在動時第一下可能點空)
+            if self.c.js(chk):
+                return True
+            p = self.xy(f"__lab({json.dumps(lab)},{json.dumps(txt)})") or p
+            self.c.click(*p)
+            time.sleep(.4)
+        if self.c.js(chk):
+            return True
+        self.c.js(f"__lab({json.dumps(lab)},{json.dumps(txt)}).click()")
+        time.sleep(.3)
+        if self.c.js(chk):
+            return True
+        self.miss.append(f"{lab}（{txt}）")
+        return False
+
+    def pick(self, lab, k, val):
+        """antd 下拉：點開 → 在清單裡找文字一樣的選項點下去(清單會捲動)"""
+        p = self.xy(f"__sel({json.dumps(lab)},{k}) && __sel({json.dumps(lab)},{k}).querySelector('.ant-select-selector')")
+        if not p:
+            self.miss.append(lab)
+            return False
+        self.c.click(*p)
+        time.sleep(.7)
+        for _ in range(80):
+            r = self.c.js("(()=>{const v=%s;const dd=[...document.querySelectorAll('.ant-select-dropdown')].filter(d=>d.offsetParent&&!d.classList.contains('ant-select-dropdown-hidden')).pop();"
+                          "if(!dd)return {err:1};const os=[...dd.querySelectorAll('.ant-select-item-option')];const hit=os.find(o=>o.innerText.trim()==v);"
+                          "if(hit){hit.scrollIntoView({block:'center'});const b=hit.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}}"
+                          "const h=dd.querySelector('.rc-virtual-list-holder')||dd;const s=h.scrollTop;h.scrollTop+=160;return {end:h.scrollTop==s}})()" % json.dumps(val))
+            if r.get("x"):
+                time.sleep(.2)
+                self.c.click(r["x"], r["y"])
+                time.sleep(.6)
+                return True
+            if r.get("err") or r.get("end"):
+                break
+            time.sleep(.12)
+        self.c.key("Escape", "Escape", 27)
+        self.miss.append(f"{lab}（{val}）")
+        return False
+
+    def street(self, name):
+        """街道：點開會跳出自訂面板(搜尋框＋放大鏡＋顯示所有街道)，搜尋後點結果"""
+        return self.panel("出售地址", 2, "請輸入街道名稱", [name], "街道")
+
+    def panel(self, lab, k, placeholder, names, what):
+        """591 的「街道」「段名」不是一般下拉：點開跳出自訂面板(搜尋框＋放大鏡＋顯示所有…)，
+        搜尋後在面板裡點結果。names＝候選名字(依序試，例：段名「華山」「華山段」)"""
+        names = [n for n in names if n]
+        if not names:
+            return False
+        for name in names:
+            p = self.xy(f"__sel({json.dumps(lab)},{k}) && __sel({json.dumps(lab)},{k}).querySelector('.ant-select-selector')")
+            if not p:
+                self.miss.append(what)
+                return False
+            self.c.click(*p)
+            time.sleep(1.2)
+            # 面板有時一半在畫面外，按鈕改用 JS 點；搜尋結果在整個下拉面板裡，不在搜尋框旁邊
+            ok = self.c.js("(()=>{const i=[...document.querySelectorAll('input')].find(e=>e.offsetParent&&e.placeholder==%s);"
+                           "if(!i)return false;const p=i.closest('.ant-dropdown,.ant-select-dropdown,.ant-popover');if(!p)return false;"
+                           "window.__sin=i;window.__sbox=p;i.focus();i.select();return true})()" % json.dumps(placeholder))
+            if not ok:
+                self.c.key("Escape", "Escape", 27)
+                continue
+            self.c.text(name)
+            time.sleep(.4)
+            self.c.js("(()=>{const b=__sbox.querySelector('.ant-input-search-button');if(b)b.click()})()")
+            hit = None
+            for _ in range(8):
+                time.sleep(.5)
+                hit = self.c.js("(()=>{const e=__leaf(__sbox,%s).pop();if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();"
+                                "return [r.x+r.width/2,r.y+r.height/2,innerWidth,innerHeight]})()" % json.dumps(name))
+                if hit:
+                    break
+            if not hit:
+                self.c.key("Escape", "Escape", 27)
+                time.sleep(.4)
+                continue
+            if 0 < hit[0] < hit[2] and 0 < hit[1] < hit[3]:
+                self.c.click(hit[0], hit[1])
+            else:
+                self.c.js("__leaf(__sbox,%s).pop().click()" % json.dumps(name))
+            time.sleep(1)
+            got = self.c.js(f"[...__sel({json.dumps(lab)},{k}).querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('')")
+            if got and (got == name or got.startswith(name)):
+                return True
+        self.miss.append(f"{what}（591 清單裡找不到「{names[0]}」，請自己選）")
+        return False
+
+    def community(self, name):
+        """社區名稱(使用者 12-01)：名字來自阿生地圖，查不到填「無」。
+        591 名單裡已經有這個社區 → 點選既有的；名單沒有 → 「找不到社區？手動填寫」新建。回傳 "選既有"/"新建"/"" """
+        if not name:
+            return ""
+        # 591 的社區欄：打字 → 下面跳出社區清單(.select-drop-item：名字＋地址)，最上面是「找不到社區？手動填寫」。
+        # ★12-01 雷：打「無」清單第一個是「無雙(三民區)」，以前補打字＋按 Tab 就把它選進去了 → 不按 Tab、不補打字
+        self.typ("社區名稱", 0, name)
+        time.sleep(2.5)
+        r = self.c.js("(()=>{const vs=%s;const dd=[...document.querySelectorAll('.ant-dropdown')].filter(d=>d.offsetParent);"
+                      "for(const d of dd){for(const it of d.querySelectorAll('.select-drop-item')){const s=it.querySelector('span');"
+                      "if(s&&vs.includes(s.innerText.trim()))return __xy(it)}}return null})()" % json.dumps(community_aliases(name)))
+        how = "選既有"
+        if not (r and r[0] > 0):
+            how = "新建"
+            r = self.c.js("__xy([...document.querySelectorAll('.ant-dropdown a')].find(x=>x.offsetParent&&x.textContent.trim()=='找不到社區？手動填寫'))")
+        if r and r[0] > 0:
+            self.c.click(*r)                    # 要滑鼠點(JS click 不一定有用)
+            time.sleep(1.2)
+        got = self.c.js("(()=>{const v=__it('社區名稱').querySelector('.select-value');return v?v.firstChild.textContent.trim():''})()") or ""
+        if got not in community_aliases(name):
+            self.c.key("Escape", "Escape", 27)
+            self.miss.append(f"社區名稱（應該是「{name}」，591 現在是「{got or '空白'}」）")
+            return ""
+        return how
+
+    def paste_html(self, html, plain):
+        p = self.xy("document.getElementById('are-wrapper')")
+        if not p:
+            self.miss.append("特色描述")
+            return
+        self.c.click(*p)
+        time.sleep(.2)
+        self.c.key("a", "KeyA", 65, mod=2)      # Ctrl+A 清掉舊的
+        self.c.key("Delete", "Delete", 46)
+        time.sleep(.3)
+        self.c.js("(()=>{const ed=document.getElementById('are-wrapper');ed.focus();const dt=new DataTransfer();dt.setData('text/html',%s);dt.setData('text/plain',%s);"
+                  "ed.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}))})()" % (json.dumps(html), json.dumps(plain)))
+        time.sleep(.8)
+
+    def upload(self, lab, files):
+        if not files:
+            return
+        files = prep_photos(files)
+        n_in = self.c.js(f"(__it({json.dumps(lab)})||document.createElement('i')).querySelectorAll('input[type=file]').length") or 0
+        cnt = f"(__it({json.dumps(lab)})||document.createElement('i')).querySelectorAll('img').length"
+        base = self.c.js(cnt) or 0
+        # ★12-01 雷：只等 8 秒，591 慢的時候以為沒傳上去，又把同一批丟給第二個上傳欄 → 照片重複(54 張)。
+        # 每個欄位等久一點，而且換下一個欄位前再看一次有沒有開始出現縮圖
+        for k in range(max(n_in, 1)):
+            if (self.c.js(cnt) or 0) > base:
+                return
+            oid = self.c.obj(f"__it({json.dumps(lab)}) && __it({json.dumps(lab)}).querySelectorAll('input[type=file]')[{k}]")
+            if not oid:
+                break
+            self.c.call("DOM.setFileInputFiles", files=files, objectId=oid)
+            for _ in range(30):                 # 有開始出現縮圖就算成功
+                time.sleep(1)
+                if (self.c.js(cnt) or 0) > base:
+                    return
+        self.miss.append(f"{lab}（上傳沒成功）")
+
+
+# ───────────────────────── 流程 ─────────────────────────
+
+def login_if_needed(c):
+    url = c.js("location.href") or ""
+    if "/login" not in url:
+        return True
+    say("591 還沒登入，用帳密管理裡的 591 帳密自動登入…")
+    import credential_helper as ch
+    cr = ch.get_credentials(CRED_KEY)
+    if not (cr and cr[0] and cr[1]):
+        r = ch.prompt_credentials("591房屋交易（刊登用）")
+        if not r or not r[0] or not r[1]:
+            return False
+        ch.save_credentials(CRED_KEY, r[0], r[1])
+        cr = r
+    u, pw = cr[0], cr[1]
+    c.js("(()=>{const e=[...document.querySelectorAll('*')].find(x=>x.children.length==0&&x.textContent.trim()=='密碼登入');if(e)e.click()})()")
+    c.wait("[...document.querySelectorAll('input[type=password]')].some(e=>e.offsetParent)", 10)
+    c.js("""(()=>{const set=(el,v)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))};
+const v=[...document.querySelectorAll('input')].filter(e=>e.offsetParent);set(v.find(e=>e.type=='text'),%s);set(v.find(e=>e.type=='password'),%s);
+v.filter(e=>e.type=='checkbox'&&!e.checked).forEach(cb=>cb.click())})()""" % (json.dumps(u), json.dumps(pw)))
+    time.sleep(1)
+    c.js("(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.offsetParent&&b.innerText.trim()=='登入');if(b)b.click()})()")
+    return c.wait("!location.href.includes('/login')", 20)
+
+
+def _click_option(c, text):
+    """第 1 步「選擇廣告類型」的選項是 <li>：找畫面上文字一樣的、用滑鼠點"""
+    p = c.js("(()=>{const e=[...document.querySelectorAll('li,label')].filter(x=>x.offsetParent&&x.innerText&&x.innerText.trim()==%s).pop();"
+             "if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()" % json.dumps(text))
+    if p:
+        c.click(*p)
+    return bool(p)
+
+
+def open_form(c, options):
+    """options＝第 1 步依序要點的選項，例：("出售","住家用","住宅","透天厝") 或 ("出售","農業用","土地")"""
+    try:
+        c.call("Page.bringToFront")             # 分頁要在前面、畫面才會更新(拖曳圖釘要用)
+        wid = c.call("Browser.getWindowForTarget").get("windowId")
+        if wid:
+            c.call("Browser.setWindowBounds", windowId=wid, bounds={"windowState": "normal"})
+            c.call("Browser.setWindowBounds", windowId=wid, bounds={"windowState": "maximized"})
+    except Exception:
+        pass
+    c.call("Page.navigate", url=POST_URL)
+    time.sleep(3)
+    if not login_if_needed(c):
+        raise RuntimeError("591 登入失敗，請在 Chrome 視窗自己登入後再按一次")
+    if "post/first" not in (c.js("location.href") or ""):
+        c.call("Page.navigate", url=POST_URL)
+        time.sleep(3)
+    c.wait("document.body.innerText.includes('房屋法定用途')", 20)
+    for t in options:
+        if "post/two" in (c.js("location.href") or ""):
+            break
+        for _ in range(10):                     # 等選項出現(點了上一個才會長出下一排)
+            if _click_option(c, t):
+                break
+            time.sleep(.5)
+        time.sleep(1.2)
+    if not c.wait("location.href.includes('post/two')", 15):
+        raise RuntimeError("沒有進到 591 填寫資料頁")
+    c.wait("document.getElementById('are-wrapper')&&document.querySelectorAll('.ant-form-item').length>20", 25)
+    time.sleep(1.5)
+
+
+def fill(c, d, photos, city, area, floorplan, kind):
+    f = Form(c)
+    f.helpers()
+    banner(c, WORKING + "（填寫地址、坪數、價格）")
+    g = lambda k: str(d.get(k) or "").strip()
+    shape = SHAPE_MAP.get(g("型式"), "")
+    # 地址
+    door = parse_door(g("建物門牌"), city, area)
+    f.pick("出售地址", 0, city)
+    time.sleep(1.2)
+    f.pick("出售地址", 1, area)
+    time.sleep(1.5)
+    f.street(door["street"])
+    f.typ("出售地址", 0, door["lane"])
+    f.typ("出售地址", 1, door["alley"])
+    f.typ("出售地址", 2, door["no"])
+    f.typ("出售地址", 3, door["no2"])
+    f.radio("出售地址", "隱藏門號")              # ★一律隱藏門號
+    # 樓層
+    if shape in WHOLE_BUILDING:
+        c.js("window.__it2=()=>{const a=[...document.querySelectorAll('.ant-form-item')].filter(e=>e.offsetParent);return a[a.indexOf(__it('出售地址'))+1]};true")
+        p = f.xy("[...__it2().querySelectorAll('input[type=text]')].filter(e=>e.offsetParent)[0]")
+        if p:
+            c.click(*p)
+            time.sleep(.15)
+            c.text("0")
+    else:
+        f.miss.append("出售樓層（不是整棟，請自己填）")
+    f.typ("出售總樓層", 0, num(g("地上層數")))
+    # ★社區名稱一律照阿生地圖(main 先查好放 d["_社區"])；查不到填「無」。不要拿街道名(例：○○新村)當社區名
+    com = d.get("_社區") or "無"
+    how = f.community(com)
+    if com != "無":
+        say(f"社區名稱：{com}（{'591 已有這個社區，選既有的' if how == '選既有' else '591 名單沒有，新建社區'}）")
+    lay = d.get("格局") or {}
+    for i, k in enumerate(("房", "廳", "衛")):
+        f.typ("格局", i, num(lay.get(k)))
+    dt = roc_date(g("竣工日期"))
+    if dt:
+        f.radio("建築完工時間", "成屋")
+        for i, v in enumerate(dt):
+            f.typ("建築完工時間", i, v)
+    else:
+        f.miss.append("建築完工時間")
+    fc = facing(g("座向"))
+    if fc:
+        f.pick("朝向", 0, fc)
+    # 坪數
+    f.typ("權狀坪數", 0, num(g("產權建坪")) or num(g("總建坪")))
+    f.radio("權狀坪數", "含車位面積")
+    f.typ("主建物", 0, num(g("主建物坪數")))
+    f.typ("附屬建物", 0, num(g("附屬建物坪數")) or "0")
+    f.typ("共有部分", 0, num(g("公共設施坪數")) or "0")
+    f.typ("土地坪數", 0, num(g("總地坪")))
+    # 價格
+    f.typ("售價", 0, num(g("總價")))
+    has_car = str((d.get("車位") or {}).get("有無") or "").startswith("有")
+    f.radio("售價", "含車位價格" if has_car else "不含車位價格")
+    fee = num(g("管理費"))
+    if fee and float(fee) > 0:
+        f.radio("管理費", "有")
+        f.typ("管理費", 0, fee)
+    else:
+        f.radio("管理費", "無")
+    f.radio("帶租約", "是" if "出租" in g("現況") or "租約" in g("現況") else "否")
+    if g("鄰近學校"):
+        f.radio("生活機能", "近學校")
+    f.typ("廣告標題", 0, g("案名"))
+    # 描述
+    exclusive = bool(kind and kind[1])
+    html = build_desc_html(d, exclusive)
+    f.paste_html(html, "\n".join(desc_info_lines(d)))
+    # 委託書
+    if kind:
+        f.radio("委託書", "有簽訂專任約" if kind[1] else "有簽訂")
+    else:
+        f.miss.append(f"委託書（契約編號「{g('契約編號')}」認不出專任或一般）")
+    f.radio("服務費", "收取服務費")
+    # 照片、格局圖
+    banner(c, WORKING + f"（上傳照片 {len(photos)} 張，要一點時間）")
+    n0 = _photo_count(c, "房屋照片", f)
+    f.upload("房屋照片", photos)
+    if floorplan:
+        f.upload("格局圖", [floorplan])
+    last, same = -1, 0
+    for _ in range(60):                         # 等照片縮圖數量穩定(上傳要一點時間)
+        time.sleep(1)
+        n = c.js("(__it('房屋照片')||document).querySelectorAll('img').length") - n0
+        banner(c, WORKING + f"（上傳照片 {n}/{len(photos)}）")
+        same = same + 1 if n == last else 0
+        last = n
+        if n >= len(photos) or same >= 5:
+            break
+    return f
+
+
+def _photo_count(c, lab, f):
+    """上傳前表單裡已經有幾張照片。12-01 實測有一次跑出 54 張(27 張重複)：591 可能留著上次沒送出的照片 → 有就提醒"""
+    n0 = c.js(f"(__it({json.dumps(lab)})||document).querySelectorAll('img').length") or 0
+    if n0:
+        f.notes.append(f"上傳前 591 表單裡已經有 {n0} 張照片（可能是上次沒送出留下的），請檢查照片有沒有重複")
+    return n0
+
+
+def verify(c):
+    """填完再讀回來核對最重要的幾項"""
+    return c.js(r"""(()=>{const V=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('input[type=text],input:not([type])')].filter(e=>e.offsetParent).map(e=>e.value).filter(Boolean).join(' '):''};
+const ck=(l,t)=>{const x=__lab(l,t);return !!(x&&(x.className.includes('checked')||(x.querySelector('input')||{}).checked))};   /* 委託書和服務費共用 name，底層勾選會互相取消，看畫面上的 checked 樣式 */
+const S=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('/'):''};
+return {地址:S('出售地址')+' '+V('出售地址'),隱藏門號:ck('出售地址','隱藏門號'),售價:V('售價'),單價:V('單價'),
+專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('房屋照片')||document).querySelectorAll('img').length,
+格局圖:(__it('格局圖')||document).querySelectorAll('img').length,描述字數:(document.getElementById('are-wrapper')||{innerText:''}).innerText.length}})()""")
+
+
+
+# ───────────────────────── 地理位置(座標) ─────────────────────────
+# 使用者 12-01：座標直接填進「地理位置」欄就好；591 會自己定位(可能偏一兩百公尺)，只提醒、不去拖圖釘，
+# 要調整由使用者自己按「修改座標」。(打開地圖拖過圖釘，欄位會被換成附近別人的門牌地址 → 不要開地圖)
+
+def set_location(c, lat, lng):
+    """把座標打進「地理位置」欄。回傳 True＝591 有吃進去(按鈕變成「修改座標」)"""
+    f = Form(c)
+    f.typ("地理位置", 0, f"{lat:.6f},{lng:.6f}")
+    time.sleep(1.5)
+    c.key("Tab", "Tab", 9)
+    for _ in range(10):
+        time.sleep(.5)
+        if c.js("(()=>{const f=__it('地理位置');return !!(f&&[...f.querySelectorAll('button')].some(b=>b.innerText.includes('修改座標')))})()"):
+            return True
+    return False
+
+
+# ───────────────────────── 土地 ─────────────────────────
+
+LAND_MAX_PHOTOS = 15
+
+
+# 非都市使用地類別 → 591 土地類型(使用者 12-01：不只農地，其他類別也要選對)
+CAT_TYPE = [("丁種建築", "工業用地"), ("丁種工業", "工業用地"), ("甲種建築", "建地"), ("乙種建築", "建地"),
+            ("丙種建築", "建地"), ("鄉村建築", "建地"), ("農牧", "農地"), ("養殖", "農地"), ("林業", "林地"),
+            ("交通", "道路用地")]
+URBAN_TYPE = [("住", "住宅用地"), ("商", "商業用地"), ("工業", "工業用地"), ("農業", "農地"), ("道路", "道路用地")]
+
+
+def land_types(d):
+    """591「土地類型」(可以複選)：照使用地類別/都市分區對；山坡地保育區再加「山坡地」"""
+    out = []
+    kind_u, zone, cat = land_zone(d)
+    if kind_u == "非都市土地":
+        out += [v for k, v in CAT_TYPE if k in cat][:1]
+        if "山坡地" in zone:
+            out.append("山坡地")
+    elif kind_u == "都市土地":
+        u = str(d.get("都市計畫使用分區") or d.get("使用分區") or "")
+        out += [v for k, v in URBAN_TYPE if k in u][:1]
+    if not out or out == ["山坡地"]:        # 沒分區資料：看物件編輯器的「用途」
+        use = str(d.get("用途") or "")
+        hit = [v for k, v in (("農", "農地"), ("林", "林地"), ("工", "工業用地"), ("商", "商業用地"),
+                              ("建", "建地"), ("住", "住宅用地"), ("道路", "道路用地")) if k in use][:1]
+        out = hit + [x for x in out if x not in hit]
+    return out or ["其他"]
+
+
+def land_type(d):
+    return land_types(d)[0]
+
+
+def land_use_option(d):
+    """第 1 步「法定用途」：照主要土地類型"""
+    return {"農地": "農業用", "林地": "農業用", "工業用地": "工業用", "商業用地": "商業用",
+            "住宅用地": "住家用", "建地": "住家用"}.get(land_type(d), "其他")
+
+
+URBAN_ZONES = ["住宅區", "住一", "商業區", "商一", "工業區", "特種工業區", "行政區", "文教區", "體育運動區", "風景區",
+               "保存區", "保護區", "農業區", "其他使用區", "特定專用區"]
+
+
+def land_zone(d):
+    """(都市/非都市, 使用分區, 使用地類別)。非都市「一般農業區 / 農牧用地」拆兩項；都市只有分區。
+    使用者 12-01：非都市計畫的有使用分區和使用地類別，都市計畫的有使用分區。"""
+    nu = str(d.get("非都市土地使用地類別") or "").strip()
+    if nu:
+        parts = [x.strip() for x in re.split(r"[/／、]", nu) if x.strip()]
+        zone = next((x for x in parts if x.endswith("區")), "")
+        cat = next((x for x in parts if x.endswith("用地")), "")
+        return "非都市土地", zone, cat
+    u = str(d.get("都市計畫使用分區") or d.get("使用分區") or "").strip()
+    if u:
+        hit = next((z for z in URBAN_ZONES if u.startswith(z)), "")
+        if not hit:
+            hit = next((z for z in ("住宅區", "商業區", "工業區", "農業區", "保護區", "風景區", "文教區") if z[:2] in u), "其他使用區")
+        return "都市土地", hit, ""
+    return "", "", ""
+
+
+def lot_main(lot):
+    """'0666-0000' / '666' → '666'；'12-3' → '12-3'"""
+    s = to_half(lot).strip()
+    m = re.match(r"^0*(\d+)(?:-0*(\d+))?", s)
+    if not m:
+        return s
+    return m.group(1) + (f"-{m.group(2)}" if m.group(2) and int(m.group(2)) else "")
+
+
+def spread(items, n):
+    """平均挑 n 張(沒有挑選設定時，空拍照前後都有)"""
+    if len(items) <= n:
+        return list(items)
+    return [items[round(i * (len(items) - 1) / (n - 1))] for i in range(n)]
+
+
+def land_info_lines(d):
+    g = lambda k: str(d.get(k) or "").strip()
+    out = []
+    if num(g("總地坪")):
+        out.append(f"土地面積：約{g('總地坪')}坪" + (f"（權利範圍{g('權利範圍')}）" if g("權利範圍") and "1分之1" not in g("權利範圍") else ""))
+    wid = [x for x in (f"面寬約{g('面寬')}米" if num(g("面寬")) else "", f"深約{g('深度')}米" if num(g("深度")) else "",
+                       f"臨路約{g('面臨道路')}米" if num(g("面臨道路")) else "") if x]
+    if wid:
+        out.append("，".join(wid))
+    zone = g("非都市土地使用地類別") or g("都市計畫使用分區") or g("使用分區")
+    if zone:
+        out.append("使用分區：" + zone)
+    if g("座向"):
+        out.append("座向：" + g("座向"))
+    if g("現況"):
+        out.append("現況：" + g("現況"))
+    return out
+
+
+def build_land_desc_html(d, exclusive):
+    """土地描述：訴求重點＋土地資料(★不寫地號)"""
+    esc = _html.escape
+    T = lambda s: '<p><span style="font-size:24px;color:#1E317E"><strong>%s</strong></span></p>' % esc(s)
+    B = lambda s: '<p><span style="font-size:20px;color:#222222"><strong>%s</strong></span></p>' % esc(s)
+    R = lambda s: '<p><span style="font-size:22px;color:#C8102E"><strong>%s</strong></span></p>' % esc(s)
+    E = "<p></p>"
+    pts = [p.strip() for p in str(d.get("訴求重點") or "").split("\n") if p.strip()]
+    info = land_info_lines(d)
+    parts = []
+    if pts:
+        parts += [T("【物件特色】")] + [B(x) for x in pts]
+    if info:
+        parts += ([E] if parts else []) + [T("【土地資料】")] + [B(x) for x in info]
+    if exclusive:
+        parts += ([E] if parts else []) + [R(EXCLUSIVE_LINE)]
+    return "".join(parts)
+
+
+def load_land_photos(folder):
+    d = os.path.join(folder, "2.照片", "廣告")
+    if not os.path.isdir(d):
+        d = os.path.join(folder, "2.照片")
+    if not os.path.isdir(d):
+        return []
+    cats = {}
+    try:
+        with open(os.path.join(folder, "4.其他相關", "行銷簡報設定.json"), encoding="utf-8") as f:
+            cats = {k.lower(): (v or {}).get("cat") for k, v in (json.load(f).get("photos") or {}).items()}
+    except Exception:
+        pass
+    names = sorted(f for f in os.listdir(d) if f.lower().endswith((".jpg", ".jpeg", ".png")))
+    if cats:
+        names = order_photos(names, cats)
+    else:                                       # 同一張的修圖版(DJI_0768-1.jpg)只留一張
+        base = {}
+        for n in names:
+            base.setdefault(re.sub(r"-\d+(?=\.)", "", n.lower()), n)
+        names = sorted(base.values())
+    return [os.path.join(d, n) for n in spread(names, LAND_MAX_PHOTOS)]
+
+
+def fill_land(c, d, photos, city, area, section, lot, kind):
+    f = Form(c)
+    f.helpers()
+    banner(c, WORKING + "（填寫地段、面積、價格）")
+    g = lambda k: str(d.get(k) or "").strip()
+    f.pick("地段", 0, city)
+    time.sleep(1.2)
+    f.pick("地段", 1, area)
+    time.sleep(1.5)
+    sec = section[:-1] if section.endswith("段") else section
+    f.panel("地段", 2, "請輸入段名稱", [sec, section], "地段")
+    time.sleep(.8)
+    f.typ("地號", 0, lot_main(lot))
+    f.radio("地號", "隱藏地號")                  # ★土地一律隱藏地號
+    f.radio("地址", "隱藏門號")                  # ★地址那列也有隱藏門號(591 會自己帶段名進來)，一樣勾
+    lat, lng = num(g("緯度")), num(g("經度"))
+    if lat and lng:
+        if set_location(c, float(lat), float(lng)):
+            f.notes.append("座標已填入；591 會自己定位，可能偏一兩百公尺，要調整請按「修改座標」自己拖")
+        else:
+            f.miss.append("地理位置（座標沒填進去，請按「標記座標」）")
+    else:
+        f.miss.append("地理位置（物件資料沒有經緯度）")
+    f.typ("土地面積", 0, num(g("總地坪")))
+    for t in land_types(d):
+        f.radio("土地類型", t)
+    kind_u, zone, cat = land_zone(d)
+    if kind_u:
+        f.radio("使用分區", kind_u)
+        time.sleep(.6)
+        if zone:
+            f.radio("使用分區", zone)
+        if cat:
+            f.radio("使用地類別", cat)
+    else:
+        f.miss.append("使用分區（物件資料沒有分區）")
+    if "農地" in land_types(d):
+        f.radio("適合用途", "農作")
+    f.radio("所有權", "民有土地")
+    f.typ("臨路路寬", 0, num(g("面臨道路")))
+    f.typ("面寬", 0, num(g("面寬")))
+    f.typ("縱深", 0, num(g("深度")))
+    fc = facing(g("座向"))
+    if fc:
+        f.pick("朝向", 0, fc)
+    if g("現況") == "空地":
+        f.radio("土地現況", "空地")
+    f.typ("售價", 0, num(g("總價")))
+    f.typ("廣告標題", 0, g("案名"))
+    exclusive = bool(kind and kind[1])
+    f.paste_html(build_land_desc_html(d, exclusive), "\n".join(land_info_lines(d)))
+    if kind:
+        f.radio("委託書", "有簽訂專任約" if kind[1] else "有簽訂")
+    else:
+        f.miss.append(f"委託書（契約編號「{g('契約編號')}」認不出專任或一般）")
+    f.radio("服務費", "收取服務費")
+    banner(c, WORKING + f"（上傳照片 {len(photos)} 張，要一點時間）")
+    n0 = _photo_count(c, "土地照片", f)
+    f.upload("土地照片", photos)
+    last, same = -1, 0
+    for _ in range(90):
+        time.sleep(1)
+        n = c.js("(__it('土地照片')||document).querySelectorAll('img').length") - n0
+        banner(c, WORKING + f"（上傳照片 {n}/{len(photos)}）")
+        same = same + 1 if n == last else 0
+        last = n
+        if n >= len(photos) or same >= 6:
+            break
+    return f
+
+
+def verify_land(c):
+    return c.js(r"""(()=>{const V=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('input[type=text],input:not([type])')].filter(e=>e.offsetParent).map(e=>e.value).filter(Boolean).join(' '):''};
+const ck=(l,t)=>{const x=__lab(l,t);return !!(x&&(x.className.includes('checked')||(x.querySelector('input')||{}).checked))};
+const S=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('/'):''};
+return {地段:S('地段'),地號:V('地號'),隱藏地號:ck('地號','隱藏地號'),隱藏門號:ck('地址','隱藏門號'),面積:V('土地面積'),售價:V('售價'),
+專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('土地照片')||document).querySelectorAll('img').length}})()""")
+
+
+def main_land(c, d, folder, a, kind):
+    photos = load_land_photos(folder)
+    say(f"開 591 土地（照片 {len(photos)} 張，591 土地最多 15 張）…")
+    open_form(c, ("出售", land_use_option(d), "土地"))
+    say("填寫中，請不要動那個 Chrome 視窗…")
+    f = fill_land(c, d, photos, a.city, a.area, a.section, a.lot, kind)
+    v = verify_land(c) or {}
+    if not v.get("隱藏地號"):
+        f.radio("地號", "隱藏地號")
+        v = verify_land(c) or {}
+    if not v.get("隱藏門號"):
+        f.radio("地址", "隱藏門號")
+        v = verify_land(c) or {}
+    say(f"OK:地段 {v.get('地段', '')} 地號 {v.get('地號', '')}｜隱藏地號 {'✓' if v.get('隱藏地號') else '✗'}｜"
+        f"隱藏門號 {'✓' if v.get('隱藏門號') else '✗'}｜"
+        f"面積 {v.get('面積', '')} 坪｜售價 {v.get('售價', '')} 萬｜"
+        f"{'專任' if v.get('專任') else ('一般' if v.get('一般') else '委託書未選')}｜照片 {v.get('照片', 0)} 張")
+    if not v.get("隱藏地號"):
+        say("WARN:隱藏地號沒勾到，請自己勾！")
+    if not v.get("隱藏門號"):
+        say("WARN:地址的隱藏門號沒勾到，請自己勾！")
+    perm = str(d.get("權利範圍") or "")
+    if perm and "1分之1" not in perm:
+        say(f"WARN:權利範圍 {perm}（持分）：土地面積填的是物件資料的 {d.get('總地坪')} 坪，請確認是持分面積")
+    for m in f.miss:
+        say(f"WARN:請自己補：{m}")
+    for m in f.notes:
+        say(f"WARN:{m}")
+    banner(c, "✅ 填好了！請往下檢查，沒問題再自己按「保存資料，下一步」（阿生不會幫你送出）　點這條可關掉", done=True)
+    say("WARN:地形圖、公告現值、基礎設施沒自動填（地籍圖會露出地號，先不放），需要的話自己補")
+    say("填好了：請在 Chrome 檢查，沒問題再自己按「保存資料，下一步」選套餐刊登")
+    return 0
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("folder")
+    ap.add_argument("--city", default="")
+    ap.add_argument("--area", default="")
+    ap.add_argument("--section", default="")
+    ap.add_argument("--lot", default="")
+    ap.add_argument("--base-dir", default="")
+    a = ap.parse_args(argv)
+    folder = a.folder
+    try:
+        d, photos = load_case(folder)
+    except FileNotFoundError:
+        say("FAIL:這個案件還沒有物件資料（請先在物件編輯器填好、存檔）")
+        return 1
+    g = lambda k: str(d.get(k) or "").strip()
+    if "租" in g("交易類型"):
+        say("FAIL:租件的 591 表單不一樣，目前先做售件")
+        return 1
+    is_land = g("型式") == "土地"
+    shape = SHAPE_MAP.get(g("型式"))
+    if not shape and not is_land:
+        say(f"FAIL:型式「{g('型式')}」目前還不支援（先做透天、別墅、公寓、華廈、大樓、土地）")
+        return 1
+    city, area = a.city, a.area
+    if not (city and area):
+        say("FAIL:不知道這件的縣市、區")
+        return 1
+    kind = contract_kind(g("契約編號"))
+    if kind is None:
+        say(f"WARN:契約編號「{g('契約編號')}」認不出專任或一般，委託書請自己選")
+    if is_land:
+        if not (a.section and a.lot):
+            say("FAIL:不知道這件的地段、地號")
+            return 1
+        c = CDP(ensure_chrome())
+        c.call("Page.enable")
+        return main_land(c, d, folder, a, kind)
+    fp = find_floorplan(folder)
+    if not fp:
+        sv = sorted(glob.glob(os.path.join(folder, "0.謄本", "建物測量成果圖*.pdf")))
+        if sv:
+            try:
+                fp = crop_floorplan(sv[0], os.path.join(folder, "4.其他相關", "591格局圖.png"))
+                if fp:
+                    say("格局圖：用建物測量成果圖裁出平面圖 → 4.其他相關\\591格局圖.png")
+            except Exception as e:
+                say(f"WARN:建物測量成果圖裁不出格局圖（{e}），格局圖先不放")
+    com, how = landmap_community(folder, city)
+    d["_社區"] = com or "無"
+    if how == "查到":
+        say(f"阿生地圖查到社區：{com}")
+    elif how == "查無":
+        say("阿生地圖查無社區 → 社區名稱填「無」")
+    else:
+        say("WARN:連不上阿生地圖，社區名稱先填「無」，有社區請自己改")
+    say(f"開 591（照片 {len(photos)} 張）…")
+    c = CDP(ensure_chrome())
+    c.call("Page.enable")
+    open_form(c, ("出售", "住家用", "住宅", shape))
+    say("填寫中，請不要動那個 Chrome 視窗…")
+    f = fill(c, d, photos, city, area, fp, kind)
+    v = verify(c) or {}
+    if not v.get("隱藏門號"):
+        f.radio("出售地址", "隱藏門號")
+        v = verify(c) or {}
+    say(f"OK:地址 {v.get('地址', '')}｜隱藏門號 {'✓' if v.get('隱藏門號') else '✗'}｜售價 {v.get('售價', '')} 萬｜"
+        f"{'專任' if v.get('專任') else ('一般' if v.get('一般') else '委託書未選')}｜照片 {v.get('照片', 0)} 張｜格局圖 {'有' if v.get('格局圖') else '無'}")
+    if not v.get("隱藏門號"):
+        say("WARN:隱藏門號沒勾到，請自己勾！")
+    for m in f.miss:
+        say(f"WARN:請自己補：{m}")
+    for m in f.notes:
+        say(f"WARN:{m}")
+    banner(c, "✅ 填好了！請往下檢查，沒問題再自己按「保存資料，下一步」（阿生不會幫你送出）　點這條可關掉", done=True)
+    say("WARN:裝潢程度 591 預設「簡易裝潢」，請確認")
+    say("填好了：請在 Chrome 檢查，沒問題再自己按「保存資料，下一步」選套餐刊登")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        say(f"FAIL:{e}")
+        sys.exit(1)

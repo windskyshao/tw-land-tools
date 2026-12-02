@@ -122,6 +122,19 @@ def _tree(root):
     return out
 
 
+NO_PULL = ("7.行銷簡報",)
+
+
+def _work_only(rel):
+    """以工作資料夾為準、不從匯出那份拿回來的資料夾(12-01 使用者：行銷簡報重做時上一版會搬進「舊版」，
+    匯出那份還留著舊的 → 不擋的話「拿回來」會把刪掉/搬走的舊簡報又複製回來)"""
+    return _top(rel) in NO_PULL
+
+
+def _top(rel):
+    return rel.replace("/", "\\").split("\\", 1)[0]
+
+
 def compare(work, exp, cache_sec=0):
     """回 (push, pull)：push＝工作資料夾比較新或匯出那邊沒有的檔案；pull＝反過來(例：同事加的照片)"""
     key = (os.path.normcase(work), os.path.normcase(exp))
@@ -130,7 +143,9 @@ def compare(work, exp, cache_sec=0):
         return hit[1]
     W, E = _tree(work), _tree(exp)
     push = sorted(r for r, t in W.items() if r not in E or t > E[r] + 2)
-    pull = sorted(r for r, t in E.items() if r not in W or t > W[r] + 2)
+    # 工作資料夾已經有行銷簡報 → 以這邊為準不拿回來；這邊完全沒有(換電腦、新開的工作區)才拿回來
+    has = {_top(r) for r in W}
+    pull = sorted(r for r, t in E.items() if (r not in W or t > W[r] + 2) and not (_work_only(r) and _top(r) in has))
     _cache[key] = (time.time(), (push, pull))
     return push, pull
 

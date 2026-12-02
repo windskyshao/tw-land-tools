@@ -167,7 +167,55 @@ KNOWN_SERVICES = [
     ("hinet", "全國地政電子謄本／全功能查詢"),
     ("hinet_cert", "↳ 自然人憑證（上列帳號共用）"),
     ("fulllife", "富住通（公司系統：重要設施）"),   # 2026-11-27 台灣地圖網重要設施掛了 → 改抓公司富住通
+    ("591", "591房屋交易（📤 刊登到 591）"),   # 2026-12-01 案件「刊登到 591」代填用
 ]
+
+# 只給富住通同事看的項目(2026-11-30 使用者:要是富住通通訊錄名單裡的人才看得到)。
+# 判斷交給阿生地圖 /api/auth/company(登入的 Google 帳號 → 公司員工名冊比對，跟通訊錄下載同一套)。
+STAFF_ONLY_SERVICES = {"fulllife"}
+_STAFF_CACHE_DAYS = 7      # 連不上阿生地圖時，7 天內確認過是同事的照樣顯示
+
+
+def is_fzt_staff(timeout=8):
+    """True＝阿生地圖確認目前登入的人是富住通同事(名冊有他)。
+    沒登入阿生地圖、不在名冊、被停用 → False。連不上 → 用 7 天內上次「是同事」的確認，沒有就 False。"""
+    import time
+    try:
+        from config_manager import load_config, save_config
+    except Exception:
+        load_config = save_config = None
+    cfg = {}
+    try:
+        cfg = (load_config() if load_config else {}) or {}
+    except Exception:
+        cfg = {}
+    try:
+        import landmap_login
+        tok = landmap_login.token()
+        if not tok:
+            return False
+        j = landmap_login._req("/api/auth/company", tok, timeout=timeout) or {}
+    except Exception:
+        j = None
+    if not j or (j.get("status") not in ("OK", "LOGIN_REQUIRED")):   # 連不上 / 主機錯誤
+        try:
+            return time.time() - float(cfg.get("fzt_staff_ok_at") or 0) < _STAFF_CACHE_DAYS * 86400
+        except Exception:
+            return False
+    ok = bool(j.get("ok"))
+    try:
+        if save_config and (ok or cfg.get("fzt_staff_ok_at")):
+            cfg["fzt_staff_ok_at"] = time.time() if ok else 0
+            save_config(cfg, show_message=False)
+    except Exception:
+        pass
+    return ok
+
+
+def visible_services(staff, has_saved=lambda svc: False):
+    """帳密管理要列出的項目。同事限定的項目只給同事看；不是同事但這台已存過帳密的照樣列出(才清得掉)。"""
+    return [(s, l) for s, l in KNOWN_SERVICES
+            if s not in STAFF_ONLY_SERVICES or staff or has_saved(s)]
 
 
 def open_credential_manager(parent=None):
@@ -274,8 +322,35 @@ def open_credential_manager(parent=None):
         rows[svc] = widgets
 
     # 初始化所有行（從 row=1 開始，row=0 是表頭）
-    for i, (svc, label) in enumerate(KNOWN_SERVICES, start=1):
+    # 同事限定的項目(富住通)先不列；背景向阿生地圖確認是同事後再補上，不讓視窗卡著等網路
+    def _saved(s):
+        try:
+            return bool(get_credentials(s)[0])
+        except Exception:
+            return False
+    shown = visible_services(False, _saved)
+    for i, (svc, label) in enumerate(shown, start=1):
         refresh_row(svc, label, i)
+    pending = [x for x in KNOWN_SERVICES if x not in shown]
+    if pending:
+        import threading
+
+        def _add_staff_rows():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except Exception:
+                return
+            for j, (svc, label) in enumerate(pending, start=len(shown) + 1):
+                refresh_row(svc, label, j)
+
+        def _check():
+            if is_fzt_staff():
+                try:
+                    dlg.after(0, _add_staff_rows)
+                except Exception:
+                    pass
+        threading.Thread(target=_check, daemon=True).start()
 
     tk.Button(dlg, text="關閉", font=("Microsoft JhengHei", 11),
               width=10, command=dlg.destroy).pack(pady=10)

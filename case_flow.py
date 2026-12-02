@@ -195,7 +195,9 @@ def scan(case, stage="委託", running=None, account=None):
     # 物件資料(data_final.json)是物調表的內容來源，不另列一格；沒存過就由「物件編輯器」大按鈕帶去填
     docs = [("物調表", bool(_glob(f, "物件個案調查表*.docx", "物件個案調查表*.pdf")), "doc_survey"),
             ("簡報", bool(_glob(f, "*不動產行銷報告*.pptx", "*不動產行銷報告*.pdf", "7.行銷簡報/*不動產行銷報告*.pptx",
-                                   "7.行銷簡報/*不動產行銷報告*.pdf")), "doc_deck")]
+                                   "7.行銷簡報/*不動產行銷報告*.pdf",
+                                   "7.行銷簡報/正式版/*不動產行銷報告*.pptx", "7.行銷簡報/正式版/*不動產行銷報告*.pdf")),  # 12-01 試做過放正式版\
+             "doc_deck")]
     # 業績分配表：呈報公司時就要附(使用者 11-10)→ 委託時算進這步要做的；開發階段先不用
     perf = ("業績分配表", bool(_glob(f, "**/業績分配表_*.pdf")), "doc_perf")
     if not dev:
@@ -216,6 +218,26 @@ def scan(case, stage="委託", running=None, account=None):
     # 大卡片的說明：租件要說「租金」不是「售價」(使用者 11-11)
     steps[-1]["help"] = (f"在物件編輯器補上{'租金' if rent else '售價'}、格局、車位，做好物調表、簡報"
                          + ("、業績分配表這步就完成（業績分配表呈報公司時要附）。" if not dev else "這步就完成。"))
+
+    # 📤 刊登 591(2026-12-01，不算進度)：委託的售件；物件資料存好才能按。代填完停在「保存資料」前，不會自動刊登
+    if not dev and not rent:
+        P591_TIP = ("把物件資料、廣告照片、格局圖自動填進 591「刊登出售」，\n"
+                    "門號一律隱藏；專任約會加「歡迎同業聯賣」。\n"
+                    "填完停在「保存資料，下一步」前面，你檢查後自己按、選套餐（不會自動刊登、不會扣錢）。")
+        add("post591", "交", "刊登 591", "extra", "物件資料存好就能刊" if fin else "先在物件編輯器存好資料",
+            [("📤 刊登到 591", "post591", bool(fin), P591_TIP)], tip=P591_TIP)
+        steps[-1]["icon"] = "📤"
+
+    # 📣 PO 到公司 FB 社團(2026-12-01，不算進度)：售件、租件都有；用行銷簡報分享版的圖。不操作臉書，使用者自己貼上、按發佈
+    if not dev:
+        FB_TIP = ("貼文文字（類別、產品、區域、說明、店別、承辦人電話）會複製好，\n"
+                  "行銷簡報「分享版」的每頁圖整理到一個資料夾，再打開公司社團。\n"
+                  "你在社團按「留個言吧」→ Ctrl+V 貼上 → 把圖全選拖進去 → 自己按發佈。")
+        # 簡報可能存在匯出資料夾(案件匯出過)，這裡看不到 → 不用「有沒有分享版」決定能不能按；沒有的話 fb_post 會說
+        add("fbpost", "交", "PO 到公司社團", "extra",
+            "行銷簡報做好就能 PO" if fin else "先在物件編輯器存好資料、做行銷簡報",
+            [("📣 PO 到公司社團", "fbpost", bool(fin), FB_TIP)], tip=FB_TIP)
+        steps[-1]["icon"] = "📣"
 
     # ⑩ 交件
     merged = _glob(f, "1.基本資料/00_合併列印_*.pdf")
@@ -252,12 +274,22 @@ def scan(case, stage="委託", running=None, account=None):
         if os.path.isdir(ex["path"]):
             push, pull = CE.compare(f, ex["path"], cache_sec=20)
             acts, bits = [], []
+            def _few(rels):                         # 滑鼠說明列出前幾個檔名，看得出是哪些
+                names = [r.replace("\\", "／") for r in rels[:6]]
+                return "\n".join("・" + n for n in names) + (f"\n…等共 {len(rels)} 個" if len(rels) > 6 else "")
             if push:
                 bits.append(f"這裡有 {len(push)} 個新檔案還沒匯出")
-                acts.append(("📤 更新匯出", "export_push", True))
+                acts.append(("📤 更新匯出", "export_push", True,
+                             f"把工作資料夾裡比較新的、或匯出那份還沒有的 {len(push)} 個檔案，\n"
+                             f"複製到匯出的資料夾「{where}」。\n不會刪掉任何檔案。\n\n" + _few(push)))
             if pull:
                 bits.append(f"匯出的資料夾有 {len(pull)} 個新檔案")
-                acts.append(("📥 拿回來", "export_pull", True))
+                # 12-01 使用者：「拿回來」看不懂 → 滑鼠說明講清楚是哪一邊到哪一邊、為什麼會有
+                acts.append(("📥 拿回來", "export_pull", True,
+                             f"匯出的資料夾「{where}」裡有 {len(pull)} 個檔案，\n"
+                             "是工作資料夾沒有、或比較新的（例如同事在那邊補了照片）。\n"
+                             "按一下就複製回工作資料夾；不會刪掉任何檔案。\n"
+                             "（行銷簡報不會拿回來，一律以工作資料夾的為準）\n\n" + _few(pull)))
             acts.append(("📂", "export_open", False))
             acts.append(("換地方匯出", "export_new", False,
                          "重新選匯出格式和位置（以前在物件編輯器按住 Shift 點「匯出封存」）"))
@@ -315,7 +347,7 @@ def cat_line(steps, stage):
 
 
 def progress_text(steps, skipped=()):
-    """開始卡用：「做到第 8 步 物件資料與文件・已做好 7/9」；全部做好回「全部做好了」"""
+    """開始面板用：「做到第 8 步 物件資料與文件・已做好 7/9」；全部做好回「全部做好了」"""
     main = [s for s in steps if s["state"] != "extra"]
     done = [s for s in main if s["state"] == "done"]
     nxt = next((s for s in main if s["state"] in ("todo", "next", "run", "wait") and s["key"] not in skipped), None)
@@ -758,7 +790,7 @@ class CaseFlow(tk.Frame):
         bg = ORANGE_BG if hi else "#FFFFFF"
         row = tk.Frame(self.body, bg=bg)
         row.pack(fill=tk.X, pady=M.px(2))
-        num = "🗺" if st == "extra" else str(sum(1 for x in self.steps[:i + 1] if x["state"] != "extra"))
+        num = s.get("icon", "🗺") if st == "extra" else str(sum(1 for x in self.steps[:i + 1] if x["state"] != "extra"))
         StatusDot(row, st, num).pack(side=tk.LEFT, padx=(M.px(6), M.px(8)), pady=M.px(6))
         dim = st in ("skip", "lock")
         txt = tk.Frame(row, bg=bg)
@@ -831,7 +863,7 @@ class BigButton(tk.Canvas):
         tick(0)
 
 
-# 單項工具：不用先建案件也能用(2026-11-17 同事只想用地籍圖處理工具卻找不到)。工具箱、第 1 步卡片、開始卡共用
+# 單項工具：不用先建案件也能用(2026-11-17 同事只想用地籍圖處理工具卻找不到)。工具箱、第 1 步卡片、開始面板共用
 SOLO_TOOLS = [
     ("🗺", "地籍圖處理工具", "標邊長、路名路寬、多頁接圖", "solo_cadastral"),
     ("📥", "調謄本", "自己打地號調，調完自動建資料夾", "solo_fetch"),
@@ -861,7 +893,7 @@ TOOLBOX = [   # 只放「步驟」裡沒有的：各項查詢在第 2 步「清�
     ("設定與說明", "#5B6472", [
         ("🔑", "修改帳密", "各網站的帳號密碼", "cred"),
         ("🔍", "Chrome 縮放", "網頁太大太小時調", "zoom"),
-        ("📋", "開始卡", "選要做哪一件", "start_card"),
+        ("📋", "開始面板", "選要做哪一件", "start_card"),
         ("💡", "功能提示", "新功能介紹，可重看", "tips")]),
 ]
 TOOLBOX_COL = [0, 1, 0, 1, 1]      # 每個分類放左欄(0)或右欄(1)，跟 TOOLBOX 順序對應
@@ -1135,6 +1167,8 @@ STAGE_HELP = {                             # 「這件是：已委託／開發�
     "開發": "開發中：還在爭取屋主簽委託。先做免費的查詢，看值不值得再花錢調謄本；照片、物調表等簽了委託再做。"
             "最後做一份行情資料拿給屋主看，說服他委託。",
 }
+GUIDE_EXTRAS = ("post591", "fbpost")   # 帶路畫面清單下面要放按鈕的額外功能(📤 刊登到 591、📣 PO 到公司社團)
+
 GUIDE_HELP = {
     "case": "在最下面的輸入框打地址、門牌或「地段 地號」，按 Enter 就會建好案件資料夾。",
     "query": "免費項目，自動一項一項查。",
@@ -1407,6 +1441,7 @@ class Guide(tk.Frame):
                       font=(FAM, 13, "bold"), bg="#FFFFFF", fg="#1F5FAF", anchor="w", cursor="hand2")
         hd.pack(fill=tk.X, padx=M.px(4))
         hd.bind("<Button-1>", lambda e: self.on_action("list_toggle"))
+        self._draw_extras()
         if not self.list_open:
             return
         grid = tk.Frame(self.lst, bg="#FFFFFF")
@@ -1433,6 +1468,26 @@ class Guide(tk.Frame):
                 w.bind("<Button-1>", lambda e, s_=s: self._open_step(s_))
             Tip(row, "已匯出，這步沒做也算完成；要補做點這一行" if s.get("after_export") else
                 {"done": "做好了", "skipped": "設成不用做", "skip": "委託後再做", "lock": "還不能做：" + s["detail"]}.get(st, "還沒做"))
+
+    def _draw_extras(self):
+        """不算步驟的額外按鈕(📤 刊登到 591)：帶路畫面的清單只列步驟，不放這裡就找不到(使用者 12-01)"""
+        ex = [s for s in self.steps if s["state"] == "extra" and s["key"] in GUIDE_EXTRAS]
+        if not ex:
+            return
+        row = tk.Frame(self.lst, bg="#FFFFFF")
+        row.pack(fill=tk.X, padx=M.px(4), pady=(M.px(2), M.px(4)))
+        try:                                # 按鈕前面放阿生(使用者 12-01：591 是阿生幫你填的)
+            Asheng(row, self.img_path, size=M.px(34)).grid(row=0, column=0, padx=(0, M.px(4)))
+        except Exception:
+            pass
+        # 幾顆按鈕平分寬度(12-01 截圖：pack 並排時第一顆把寬度吃掉，第二顆只剩一條)；width=1 讓按鈕不要自己撐寬
+        acts = [(s, a) for s in ex for a in s["actions"]]
+        for j, (s, a) in enumerate(acts, 1):
+            row.columnconfigure(j, weight=1, uniform="ex")
+            b = BigButton(row, a[0], (lambda k=a[1]: self.on_action(k)), height=M.px(38), size=13, width=1,
+                          color="#A8DCC6" if a[2] else "#E9E2D8", fg=INK)
+            b.grid(row=0, column=j, sticky="ew", padx=(0, M.px(6) if j < len(acts) else 0))
+            Tip(b, (a[3] if len(a) > 3 and a[3] else s["tip"]) + ("" if a[2] else f"\n（{s['detail']}）"))
 
     def _draw_foot(self, stage=True):
         """最上面一排：左「已委託／開發中」、右「其他功能／新案件」(同一排，不多佔一行)；說明在滑鼠提示裡"""

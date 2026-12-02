@@ -1,6 +1,6 @@
 """功能提示(像阿生地圖的💡)：亮框指著按鈕＋大字說明，一次一個。
 更新後只介紹「這一版新增的」；看過的不再跳。勾「不要再提示」就不自動跳，工具箱「說明 › 💡 功能提示」可以重看全部。
-新功能要介紹 → 在 TIPS 加一筆(ver 填那一版的版號，target 填主程式 resolve 認得的名字；None＝開始卡選完就跳)。說明卡放在主程式旁邊，不擋住它。"""
+新功能要介紹 → 在 TIPS 加一筆(ver 填那一版的版號，target 填主程式 resolve 認得的名字；None＝開始面板選完就跳)。說明卡放在主程式旁邊，不擋住它。"""
 import os
 import re
 import json
@@ -9,13 +9,13 @@ import tkinter as tk
 import modern_ui as M
 from case_flow import Tip, ORANGE, ORANGE_DK, INK, INK2, FAM
 
-# target=None：啟動時開始卡選完就跳；target 有值：那個按鈕／區塊「第一次出現在畫面上」才跳(用到才講)
+# target=None：啟動時開始面板選完就跳；target 有值：那個按鈕／區塊「第一次出現在畫面上」才跳(用到才講)
 # after：這幾則有任一則看過了才跳(例如「提示可以重看」要先看過別的提示才有意義)
 TIPS = [
-    dict(id="start_card", ver="1.1.9n", target=None, title="📋 開始卡：每次打開先選要做哪一件",
+    dict(id="start_card", ver="1.1.9n", target=None, title="📋 開始面板：每次打開先選要做哪一件",
          text="剛剛那張「請問目前我們要從哪裡開始？」每次打開都會出現。\n"
               "不想每次問：卡片最下面勾「啟動時不用問我」。\n"
-              "想再叫出來：🧰 其他功能 →「說明」→ 開始卡。"),
+              "想再叫出來：🧰 其他功能 →「說明」→ 開始面板。"),
     dict(id="stage_ask", ver="1.1.9n", target="stage_ask", title="新案件先問：委託還是開發？",
          text="每個案件第一次打開，會先問「已委託」還是「開發中」，只問一次。\n"
               "已委託＝屋主已經簽委託，資料全部備齊交公司。\n"
@@ -25,7 +25,7 @@ TIPS = [
          text="物調表、簡報、業績分配表一項一格：\n綠底「✓」＝做好了，白底橘框「□」＝還沒做，\n灰框＝成交時再做（不影響打勾）。點格子就直接去做那一項。"),
     dict(id="solo_tools", ver="1.1.9q", target="toolbox", title="🧰 只想用某一樣工具？不用先建案件",
          text="地籍圖處理工具、調謄本、謄本結構化、土增稅，不用先建案件也能用：\n"
-              "🧰 其他功能 → 最上面「單項工具」，或開始卡的「直接用工具，不用先建案件」。\n"
+              "🧰 其他功能 → 最上面「單項工具」，或開始面板的「直接用工具，不用先建案件」。\n"
               "謄本結構化轉好，會照謄本上的地號自動建好資料夾。\n"
               "要算土增稅選「謄本結構化＋土增稅」：結構化程式裡勾「💰 轉好後順便算土增稅」，轉完就算好。"),
     dict(id="toolbox_help", ver="1.1.9n", target="toolbox", after=("start_card", "stage_ask", "doc_items"),
@@ -254,7 +254,7 @@ def run(root, flag_dir, tips, resolve=None, mark=True, on_done=None):
 
 def show_ready(root, flag_dir, version, resolve=None, startup=False):
     """用到才講：沒看過、而且「現在畫面上有那個東西」的提示才跳。
-    startup=True(開始卡剛選完)才跳不指按鈕的那幾則。回傳有沒有跳"""
+    startup=True(開始面板剛選完)才跳不指按鈕的那幾則。回傳有沒有跳"""
     if _STATE["running"]:
         return False
     p = pending(flag_dir, version)

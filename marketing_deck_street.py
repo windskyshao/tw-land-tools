@@ -612,19 +612,29 @@ def zoning(M, deck, C, f, png):
     rx, rw = Inches(9.4), SW - Inches(9.9)
     M.box(s, rx, my, rw, Inches(1.5), C["panel"], C["amber"])
     M.box(s, rx, my, Inches(0.1), Inches(1.5), C["amber"], radius=False)
-    M.text(s, rx + Inches(0.25), my + Inches(0.12), rw, Inches(0.4), "使用分區", 13, True, C["amber"])
-    M.text(s, rx + Inches(0.25), my + Inches(0.5), rw - Inches(0.4), Inches(0.85), f.get("zone") or "—",
-           22 if len(f.get("zone") or "") <= 7 else 17, True, C["amber_dk"], anchor=MSO_ANCHOR.MIDDLE)
+    cat = f.get("landcat") or ""
+    # 12-01 使用者：非都市土地的「使用分區」和「使用地類別」放在同一個框裡
+    M.text(s, rx + Inches(0.25), my + Inches(0.12), rw, Inches(0.4), "使用分區／使用地類別" if cat else "使用分區", 13, True, C["amber"])
+    if cat:
+        M.text(s, rx + Inches(0.25), my + Inches(0.45), rw - Inches(0.4), Inches(0.5), f.get("zone") or "—",
+               20 if len(f.get("zone") or "") <= 8 else 16, True, C["amber_dk"], anchor=MSO_ANCHOR.MIDDLE)
+        M.text(s, rx + Inches(0.25), my + Inches(0.92), rw - Inches(0.4), Inches(0.45), cat,
+               18 if len(cat) <= 8 else 15, True, C["amber_dk"], anchor=MSO_ANCHOR.MIDDLE)
+    else:
+        M.text(s, rx + Inches(0.25), my + Inches(0.5), rw - Inches(0.4), Inches(0.85), f.get("zone") or "—",
+               22 if len(f.get("zone") or "") <= 7 else 17, True, C["amber_dk"], anchor=MSO_ANCHOR.MIDDLE)
     y = my + Inches(1.7)
-    for k, v in (("建蔽率／容積率", f.get("bcr_far")), ("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""),
-                 ("地段地號", f.get("lots"))):
-        if not str(v or "").strip():
-            continue
-        M.box(s, rx, y, rw, Inches(0.95), C["white"], C["line"])
-        M.text(s, rx + Inches(0.25), y + Inches(0.08), rw, Inches(0.35), k, 12, True, C["grey"])
-        M.text(s, rx + Inches(0.25), y + Inches(0.4), rw - Inches(0.4), Inches(0.5), str(v), 16 if len(str(v)) <= 14 else 12, True,
+    rows = [(k, v) for k, v in (("建蔽率／容積率", f.get("bcr_far")),
+                                ("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""),
+                                ("地段地號", f.get("lots"))) if str(v or "").strip()]
+    # 格數多就縮格高，不壓到最下面的「資料來源」
+    pitch = min(Inches(1.08), (M.FOOTER_Y - Inches(0.6) - y) // max(1, len(rows)))
+    for k, v in rows:
+        M.box(s, rx, y, rw, pitch - Inches(0.13), C["white"], C["line"])
+        M.text(s, rx + Inches(0.25), y + Inches(0.06), rw, Inches(0.35), k, 12, True, C["grey"])
+        M.text(s, rx + Inches(0.25), y + Inches(0.36), rw - Inches(0.4), pitch - Inches(0.55), str(v), 16 if len(str(v)) <= 14 else 12, True,
                C["char"], anchor=MSO_ANCHOR.MIDDLE)
-        y += Inches(1.08)
+        y += pitch
     M.text(s, rx, M.FOOTER_Y - Inches(0.5), rw, Inches(0.4), "資料來源：" + ("全國土地使用分區資料查詢系統，僅供參考" if box_ else "都市計畫地理資訊系統"), 11, False, C["grey"])
 
 

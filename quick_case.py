@@ -127,7 +127,7 @@ def _case_folder_name(e):
 
 
 # 這次查詢是要做什麼(決定哪顆按鈕最醒目、目前案件要不要淡掉)：
-#   "new"＝開始卡／新案件鈕進來，要建新的 → 目前案件淡掉、「建立新案件」藍色
+#   "new"＝開始面板／新案件鈕進來，要建新的 → 目前案件淡掉、「建立新案件」藍色
 #   "add"＝剛建好案件說「還有其他地號／門牌」→「加入○○」藍色
 #   兩種都只對設定當時的那個案件有效(換案件就失效)
 INTENT = {"mode": None, "case": None}
@@ -939,7 +939,7 @@ class QuickCaseWindow:
                        f"「{name}」改不了名字，可能裡面有檔案正在開著，或檔案總管停在那個資料夾。\n\n"
                        f"把它們關掉再按一次。\n（{e}）", kind="warn")
             return None
-        self.log(f"📦 舊案件已改名留存：{os.path.basename(dst)}（在開始卡「最近的案件」找得到）")
+        self.log(f"📦 舊案件已改名留存：{os.path.basename(dst)}（在開始面板「最近的案件」找得到）")
         LAST_ASIDE[0] = dst                 # 主程式看到 → 舊案件的謄本結構化不要接到新案件
         return "new"
 
@@ -1790,7 +1790,7 @@ class QuickIntro:
         c = tk.Frame(part1, bg="white", padx=12, pady=6)
         c.pack(fill=tk.X)
         if fresh:
-            tk.Label(c, text="用上面的選單查地號或地址，查好按「建立新案件」。\n上一個案件不會被動到，要找回來：「🧰 其他功能」→ 開始卡。",
+            tk.Label(c, text="用上面的選單查地號或地址，查好按「建立新案件」。\n上一個案件不會被動到，要找回來：「🧰 其他功能」→ 開始面板。",
                      font=self.HF, fg=INK, bg="white", anchor="w", justify="left").pack(anchor="w")
             return st
         if not n_lot:
