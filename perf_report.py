@@ -651,6 +651,15 @@ def run_dialog(case_dir, v, notes, template_path):
     return result
 
 
+def _stamp(case_dir, kind):
+    """12-03：記下這份是用哪一版物件資料做的(物件資料之後改了，主程式會提醒要重做)"""
+    try:
+        import data_stamp
+        data_stamp.mark(case_dir, kind)
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--case-dir", required=True)
@@ -673,10 +682,12 @@ def main():
     if a.no_gui:
         path = a.out or rr.output_path(case_dir, v, prefix="業績分配表")
         build_pdf(v, template, path)
+        _stamp(case_dir, "業績分配表")
         print(f"[完成] {path}")
         return 0
     res = run_dialog(case_dir, v, notes, template)
     if res.get("ok"):
+        _stamp(case_dir, "業績分配表")
         print(f"[完成] 已產生：{res['path']}")
         try:
             os.chdir(os.path.dirname(res["path"]))

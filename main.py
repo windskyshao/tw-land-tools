@@ -99,8 +99,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9w"
-BUILD_DATE = "2026-12-02"
+VERSION = "1.1.9x"
+BUILD_DATE = "2026-12-04"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -377,6 +377,7 @@ def setup_data_editor_module():
     data_editor.show_large_yesno = show_large_yesno
     data_editor.show_large_yesnocancel = show_large_yesnocancel
     data_editor.root = root
+    data_editor.on_tool_busy = lambda s, b: _cf_tool_busy(s, b)   # _cf_tool_busy 定義在後面(這裡先包起來)
     data_editor.choose_json_file = choose_json_file  # 🔥 加入 choose_json_file 函數
     # 傳遞函數而非路徑，讓 data_editor 可以動態取得最新路徑
     data_editor.get_data_final_path = get_data_final_path
@@ -3349,7 +3350,7 @@ def load_data_json_from_folder():
 
         # 2026-11-06 使用者：一般人不知道要找「4.其他相關\data.json」→ 選案件資料夾就好，程式自己找；選錯給白話提示
         folder = filedialog.askdirectory(
-            title="選案件資料夾（例如「旗津區旗港段-41」，選它裡面的資料夾也可以）",
+            title="選案件資料夾（例如「前鎮區OO段-123」，選它裡面的資料夾也可以）",
             initialdir=os.getcwd(), mustexist=True)
         if not folder:
             update_message("[取消] 未選擇資料夾")
@@ -3456,7 +3457,7 @@ def _find_case_data_json(folder):
         return _case_dj(pick) if pick else None
     show_large_message("這不是案件資料夾",
                        f"「{name}」裡面找不到案件資料。\n\n"
-                       "案件資料夾是用地段地號命名的那個，例如「旗津區旗港段-41」，\n"
+                       "案件資料夾是用地段地號命名的那個，例如「前鎮區OO段-123」，\n"
                        "裡面會有 0.謄本、1.基本資料……4.其他相關 這些資料夾。\n\n"
                        "請再選一次；如果是自己整理的檔案資料夾，先建立案件，再用第 1 步的「📥 整理資料夾」把檔案放進來。")
     return None
@@ -11585,15 +11586,36 @@ def _cf_fbpost():
                            "帳號密碼是你在臉書自己輸入，本程式不存）"
                            + (f"\n\n{warn}" if warn else ""))
 
-    def work():
+    def ask_page(tags):
+        """12-02 使用者：一次做了好幾種版面 → PO 社團要用哪一種，自己選"""
+        names = {"A4直式": "A4 直式", "A4橫式": "A4 橫式", "16：9": "螢幕 16:9", "16比9": "螢幕 16:9"}
+        colors = ["#1E3F8F", "#497DAD", "#55B092", "#B88E3E"]
+        idx = show_large_choice("PO 到公司社團", "行銷簡報有好幾種版面，這次要 PO 哪一種的圖？",
+                                [(names.get(t, t), colors[i % len(colors)]) for i, t in enumerate(tags)] +
+                                [("取消", "#6B7280")])
+        if idx is None:
+            update_message("📣 PO 到公司社團：已取消")
+            return
+        threading.Thread(target=work, args=(tags[idx],), daemon=True).start()
+
+    def work(page=None):
         text_path = pic_dir = None
         warns = []
+        choose = []
+        try:                                # 📇 12-03：先跟阿生地圖更新你的電子名片(貼文最後加名片網址)
+            import my_card
+            my_card.refresh()
+        except Exception:
+            pass
         try:
-            p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            p = subprocess.Popen(args + (["--page", page] if page else []), cwd=internal, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             for b in iter(p.stdout.readline, b""):
                 t = b.decode("utf-8", "replace").strip().replace(" ⏎ ", "\n")   # fb_post/deck_share 多行訊息
-                if t.startswith("TEXT:"):
+                if t.startswith("CHOOSE:"):
+                    choose = [x for x in t[7:].split("|") if x]
+                elif t.startswith("TEXT:"):
                     text_path = t[5:]
                 elif t.startswith("DIR:"):
                     pic_dir = t[4:]
@@ -11610,6 +11632,9 @@ def _cf_fbpost():
             p.wait(timeout=300)
         except Exception as e:
             root.after(0, lambda: update_message(f"❌ PO 到公司社團失敗：{e}"))
+            return
+        if choose and not page:
+            root.after(0, lambda: ask_page(choose))
             return
         if text_path and pic_dir:
             root.after(0, lambda: done(text_path, pic_dir, warns))
@@ -11837,6 +11862,26 @@ def _cf_action(key):
         except Exception as e:
             update_message(f"[新版介面] {key} 失敗：{e}")
     root.after(800, lambda: _cf_refresh(force=True))
+
+
+def _cf_tool_busy(script_name, busy):
+    """12-03 使用者：做行銷簡報時「全部步驟」收起來，訊息區才看得到比較多行(知道它在跑)；做完再展開回原狀(不改記住的設定)"""
+    if script_name != "marketing_deck.py":
+        return
+    f = _cfw.get("flow")
+    if not f:
+        return
+    try:
+        if busy:
+            _cfw["list_was_open"] = _cfw.get("list_was_open") or f.list_open
+            if f.list_open:
+                f.list_open = False
+                f._redraw()
+        elif _cfw.pop("list_was_open", False) and not f.list_open:
+            f.list_open = True
+            f._redraw()
+    except Exception:
+        pass
 
 
 def _cf_list_toggle():

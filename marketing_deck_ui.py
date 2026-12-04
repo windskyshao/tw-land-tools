@@ -71,7 +71,7 @@ EMOJI = "Segoe UI Emoji"
 
 
 def pick(photos, facts, default_out, page="a4l", on_save=None, template="building", suggest="building", show_agents=True,
-         back_cover=False, theme="fzt", get_sections=None, cover_style="A"):
+         back_cover=False, theme="fzt", get_sections=None, cover_style="A", cover_style_p="A"):
     from marketing_deck import TEMPLATES
     try:
         import ctypes
@@ -94,8 +94,11 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
     W = ui.place_window(root, W, H, min_w=int(980 * sc))  # 放主程式左邊，不被它壓住(回傳實際寬度)
     if not TEMPLATES.get(template, (0, 0, 0, 0, False))[4]:
         template = "building"
-    state = {"page": page, "template": template, "out": default_out, "show_agents": show_agents, "back_cover": back_cover,
-             "theme": theme, "sections": None, "sections_tp": None, "cover": cover_style or "A"}
+    from marketing_deck import PAGES
+    pages = [p for p in str(page or "").split(",") if p in PAGES] or ["a4l"]     # 12-02：版面可複選(「a4l,a4p」)
+    state = {"page": pages[0], "pages": pages, "template": template, "out": default_out, "show_agents": show_agents,
+             "back_cover": back_cover, "theme": theme, "sections": None, "sections_tp": None, "cover": cover_style or "A",
+             "cover_p": cover_style_p or "A"}
 
     def sel():
         from marketing_deck import sections_to_sel
@@ -103,8 +106,8 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
 
     def save():
         if on_save:
-            on_save(state["page"], state["template"], state["show_agents"], state["back_cover"], state["theme"], sel() or {},
-                    state["cover"])
+            on_save(",".join(state["pages"]), state["template"], state["show_agents"], state["back_cover"], state["theme"],
+                    sel() or {}, state["cover"], state["cover_p"])
 
     step = 1
     while True:
@@ -137,12 +140,18 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
             if r != "go":
                 return None
             chosen = [p for p in photos if p["cat"] != "不使用"]
-            return (chosen, state["out"], state["page"], state["template"], state["show_agents"], state["back_cover"],
-                    state["theme"], sel(), state["cover"])
+            return (chosen, state["out"], ",".join(state["pages"]), state["template"], state["show_agents"], state["back_cover"],
+                    state["theme"], sel(), state["cover"], state["cover_p"])
         if step == 0:
             save()
             _close(root)
             return None
+
+
+def _page_names(state):
+    """「A4 橫式＋A4 直式」(標題用)"""
+    from marketing_deck import PAGES
+    return "＋".join(PAGES.get(p, PAGES["a4l"])[0] for p in state.get("pages") or [state.get("page", "a4l")])
 
 
 def _close(root):
@@ -259,7 +268,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
     hd2 = tk.Frame(body, bg=ui.BG)
     hd2.pack(fill=tk.X, pady=(16, 6))
     tk.Label(hd2, text="選擇版面", font=(FAM, 20, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT)
-    tk.Label(hd2, text="要列印選 A4（直式照片多選 A4 直式）；在電視或投影機播放選 16:9", font=(FAM, 14), fg=INK2,
+    tk.Label(hd2, text="可複選，一次做好幾種（各存一份，不會蓋掉）；列印選 A4、電視投影選 16:9", font=(FAM, 14), fg=INK2,
              bg=ui.BG).pack(side=tk.LEFT, padx=16)
     prow = tk.Frame(body, bg=ui.BG)
     prow.pack(fill=tk.X)
@@ -268,14 +277,17 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
     ptiles = {}
     PH = int(78 * sc)                                 # 紙張圖示的框高
 
+    PNAME = {k: n for k, n, *_ in PAGE_CHOICES}
+
     def paint_pages():
         for key, (fr, cv, parts, ok, wh) in ptiles.items():
-            sel = key == state["page"]
+            sel = key in state["pages"]
             bg = BLUE_BG if sel else ("white" if ok else "#F1F5F9")
             fr.configure(bg=bg, highlightbackground=BLUE if sel else ("#CBD5E1" if ok else "#E2E8F0"),
                          highlightthickness=3 if sel else 1)
             for w in parts:
                 w.configure(bg=bg)
+            parts[1].configure(text=("✓ " if sel else "") + PNAME[key], fg=BLUE if sel else (INK if ok else MUTED))
             cv.configure(bg=bg)
             cv.delete("all")
             pw, ph = wh
@@ -295,8 +307,18 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         if not ok:
             ui.message(root, "製作中", "A4 直式還在製作中，等各版型橫式都做好後開放。")
             return
-        state["page"] = key
+        # 12-02 使用者：一次做好幾種版面 → 點一下勾/取消(至少留一個)
+        if key in state["pages"]:
+            if len(state["pages"]) == 1:
+                return
+            state["pages"].remove(key)
+        else:
+            state["pages"].append(key)
+        order = [k for k, *_ in PAGE_CHOICES]
+        state["pages"].sort(key=order.index)
+        state["page"] = state["pages"][0]
         paint_pages()
+        show_covers()                                 # 12-02：A4 直式有自己的封面樣式(直式縮圖)
 
     for i, (key, name, desc, pw, ph, ok) in enumerate(PAGE_CHOICES):
         fr = tk.Frame(prow, bg="white", highlightthickness=1, highlightbackground="#CBD5E1", padx=14, pady=12,
@@ -401,10 +423,26 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                     return p["path"]
         return next((p["path"] for p in photos if p.get("path") and p.get("cat") != "不使用"), None)
 
+    def cover_rows():
+        """要選哪幾組封面樣式：[(state 鍵, 模組名, 標題, 直式?)]。
+        12-02：A4 直式有自己的三款；同時勾了橫式和直式 → 兩組都列(各選各的)"""
+        tp = state["template"]
+        pages = state.get("pages") or [state.get("page")]
+        rows = []
+        land_like = tp in ("land", "farm", "factory")       # 只有橫式(選 A4 直式也做橫式)
+        if tp in ("land", "farm") or (tp in ("villa", "shop") and any(p != "a4p" for p in pages)):
+            rows.append(("cover", "marketing_deck_land" if tp in ("land", "farm") else "marketing_deck_street",
+                         "選擇封面樣式" + ("（橫式）" if "a4p" in pages and not land_like else ""), False))
+        if "a4p" in pages and not land_like:
+            rows.append(("cover_p", "marketing_deck_portrait",
+                         "選擇封面樣式（A4 直式）" if len(pages) > 1 else "選擇封面樣式", True))
+        return rows
+
     def show_covers():
         tp = state["template"]
+        rows = cover_rows()
         # 11-27：點封面不重畫整區(重畫會讓畫面跳回最上面)→ key 不含選了哪個封面，選取只改框線顏色(paint_covers)
-        key = (tp, state.get("theme")) if tp in ("land", "farm", "villa", "shop") else None
+        key = (tp, state.get("theme"), tuple(r[:3] for r in rows)) if rows else None
         if key == cov["key"]:
             return paint_covers()
         cov["key"] = key
@@ -416,45 +454,52 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         if not key:
             return
         try:
-            if tp in ("villa", "shop"):                   # 11-27 透天・別墅、店面也有封面樣式可選
-                import marketing_deck_street as ml
-            else:
-                import marketing_deck_land as ml
+            import importlib
             from PIL import ImageTk
         except Exception:
             return
-        hd4 = tk.Frame(cov_box, bg=ui.BG)
-        hd4.pack(fill=tk.X, pady=(16, 6))
-        tk.Label(hd4, text="選擇封面樣式", font=(FAM, 20, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT)
-        tk.Label(hd4, text="用這個案件的封面照片示範；字的位置跟做出來的簡報一樣", font=(FAM, 14), fg=INK2,
-                 bg=ui.BG).pack(side=tk.LEFT, padx=16)
-        row = tk.Frame(cov_box, bg=ui.BG)
-        row.pack(fill=tk.X, pady=(0, 10))
         kind = "農地" if facts.get("farm") or tp == "farm" else ("建地" if facts.get("zone") else "土地")
         acc = THEMES.get(state.get("theme"), THEMES["fzt"])["sky_dk"]
         ph = cover_photo()
-        for i, (k, (name, desc)) in enumerate(ml.COVER_STYLES.items()):
-            row.grid_columnconfigure(i, weight=1, uniform="cv")
-            sel = k == state["cover"]
-            bg = BLUE_BG if sel else "white"
-            fr = tk.Frame(row, bg=bg, highlightthickness=3 if sel else 1, highlightbackground=BLUE if sel else "#CBD5E1",
-                          padx=8, pady=8, cursor="hand2")
-            fr.grid(row=0, column=i, padx=6, pady=6, sticky="nsew")
+        for skey, modname, title, portrait in rows:
             try:
-                img = ImageTk.PhotoImage((ml.cover_preview(ph, k, facts, acc, CW_, CH_) if tp in ("villa", "shop") else
-                                          ml.cover_preview(ph, k, facts, kind, acc, CW_, CH_)), master=root)
-                cov["imgs"].append(img)
-                pic = tk.Label(fr, image=img, bg=bg)
-            except Exception as e:
-                pic = tk.Label(fr, text=f"（縮圖做不出來：{e}）", bg=bg, wraplength=CW_)
-            pic.pack()
-            a = tk.Label(fr, text=("✓ " if sel else "") + f"{k}　{name}", font=(FAM, 15, "bold"), fg=BLUE if sel else INK, bg=bg)
-            a.pack(pady=(6, 0))
-            b = tk.Label(fr, text=desc, font=(FAM, 12), fg=INK2, bg=bg, justify="center", wraplength=min(CW_, int((W - 120) / 4) - 40))
-            b.pack()
-            for w in (fr, pic, a, b):
-                w.bind("<Button-1>", lambda e, kk=k: choose_cover(kk))
-            cov["tiles"].append((k, name, fr, pic, a, b))
+                ml = importlib.import_module(modname)
+            except Exception:
+                continue
+            hd4 = tk.Frame(cov_box, bg=ui.BG)
+            hd4.pack(fill=tk.X, pady=(16, 6))
+            tk.Label(hd4, text=title, font=(FAM, 20, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT)
+            tk.Label(hd4, text="用這個案件的封面照片示範；字的位置跟做出來的簡報一樣", font=(FAM, 14), fg=INK2,
+                     bg=ui.BG).pack(side=tk.LEFT, padx=16)
+            row = tk.Frame(cov_box, bg=ui.BG)
+            row.pack(fill=tk.X, pady=(0, 10))
+            if state[skey] not in ml.COVER_STYLES:     # 例：存的樣式這組沒有(直式只有 A~C)
+                state[skey] = "A"
+            cw_, ch_ = (int(CH_ * 1.25 / 1.414), int(CH_ * 1.25)) if portrait else (CW_, CH_)
+            for i, (k, (name, desc)) in enumerate(ml.COVER_STYLES.items()):
+                row.grid_columnconfigure(i, weight=1, uniform="cv")
+                sel = k == state[skey]
+                bg = BLUE_BG if sel else "white"
+                fr = tk.Frame(row, bg=bg, highlightthickness=3 if sel else 1, highlightbackground=BLUE if sel else "#CBD5E1",
+                              padx=8, pady=8, cursor="hand2")
+                fr.grid(row=0, column=i, padx=6, pady=6, sticky="nsew")
+                try:
+                    img = ImageTk.PhotoImage((ml.cover_preview(ph, k, facts, acc, cw_, ch_) if portrait or tp in ("villa", "shop")
+                                              else ml.cover_preview(ph, k, facts, kind, acc, CW_, CH_)), master=root)
+                    cov["imgs"].append(img)
+                    pic = tk.Label(fr, image=img, bg=bg)
+                except Exception as e:
+                    pic = tk.Label(fr, text=f"（縮圖做不出來：{e}）", bg=bg, wraplength=CW_)
+                pic.pack()
+                a = tk.Label(fr, text=("✓ " if sel else "") + f"{k}　{name}", font=(FAM, 15, "bold"), fg=BLUE if sel else INK,
+                             bg=bg)
+                a.pack(pady=(6, 0))
+                b = tk.Label(fr, text=desc, font=(FAM, 12), fg=INK2, bg=bg, justify="center",
+                             wraplength=min(CW_, int((W - 120) / 4) - 40))
+                b.pack()
+                for w in (fr, pic, a, b):
+                    w.bind("<Button-1>", lambda e, sk=skey, kk=k: choose_cover(sk, kk))
+                cov["tiles"].append((skey, k, name, fr, pic, a, b))
         try:
             _cv.update_idletasks()
             _cv.yview_moveto(y0)                       # 換版型/色系重畫後也留在原本捲到的位置
@@ -462,16 +507,16 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             pass
 
     def paint_covers():
-        for k, name, fr, pic, a, b in cov.get("tiles") or []:
-            sel = k == state["cover"]
+        for skey, k, name, fr, pic, a, b in cov.get("tiles") or []:
+            sel = k == state[skey]
             bg = BLUE_BG if sel else "white"
             fr.configure(bg=bg, highlightthickness=3 if sel else 1, highlightbackground=BLUE if sel else "#CBD5E1")
             for w in (pic, b):
                 w.configure(bg=bg)
             a.configure(bg=bg, text=("✓ " if sel else "") + f"{k}　{name}", fg=BLUE if sel else INK)
 
-    def choose_cover(k):
-        state["cover"] = k
+    def choose_cover(skey, k):
+        state[skey] = k
         paint_covers()
 
     paint_cards()
@@ -505,7 +550,7 @@ def _step_photos(root, photos, facts, state, sc, W):
     done = tk.StringVar(master=root)
     TW, TH = int(210 * sc), int(158 * sc)
     tname = TEMPLATES.get(state["template"], TEMPLATES["building"])[1]
-    ui.header(stage, f"🎞 行銷簡報（{tname}・{PAGES.get(state['page'], PAGES['a4l'])[0]}）",
+    ui.header(stage, f"🎞 行銷簡報（{tname}・{_page_names(state)}）",
               f"{facts.get('short') or facts.get('title', '')}　替照片選分類、照片下方可改說明（會記住，下次自動帶回）")
     foot = ui.footer(stage)
     _steps_bar(stage, 3)
@@ -858,7 +903,7 @@ def _step_sections(root, state, facts, sc, W):
     stage.pack(fill=tk.BOTH, expand=True)
     done = tk.StringVar(master=root)
     tname = TEMPLATES.get(state["template"], TEMPLATES["building"])[1]
-    ui.header(stage, f"🎞 行銷簡報（{tname}・{PAGES.get(state['page'], PAGES['a4l'])[0]}）",
+    ui.header(stage, f"🎞 行銷簡報（{tname}・{_page_names(state)}）",
               f"{facts.get('short') or facts.get('title', '')}　勾選要放哪些頁、用哪份資料（點縮圖可放大預覽；會記住）")
     foot = ui.footer(stage)
     _steps_bar(stage, 2)
@@ -893,8 +938,27 @@ def _step_sections(root, state, facts, sc, W):
             tl.bind("<Button-1>", lambda e, on=on: on.set(not on.get()))
 
         def on_toggle(*_, sec=sec, on=on):
+            # 12-02 使用者：大勾選和下面的小勾選要連動(主從關係)。關掉 → 小勾選全取消(記住原本選哪幾份)；
+            # 打開 → 恢復原本選的，一份都沒有就幫忙勾(多選全勾、單選勾第一份)
             sec["on"] = on.get()
             paint()
+            vs = sec.get("_vars") or []
+            if not vs:
+                return
+            g = sec.setdefault("_g", {"on": False})
+            if on.get():
+                g["on"] = True
+                for o_path, o_var in vs:
+                    o_var.set(o_path in sec["pick"])
+                g["on"] = False
+                if not any(o_var.get() for _, o_var in vs):
+                    for o_path, o_var in (vs if sec["multi"] else vs[:1]):
+                        o_var.set(True)
+            else:
+                g["on"] = True                    # 只改畫面，sec["pick"] 留著(再打開時恢復)
+                for _, o_var in vs:
+                    o_var.set(False)
+                g["on"] = False
         on.trace_add("write", on_toggle)
         paint()
         if sec.get("editor"):
@@ -910,7 +974,7 @@ def _step_sections(root, state, facts, sc, W):
             th.pack()
             th.bind("<Button-1>", lambda e, p=path, t=label: _preview(root, p, t))
             jobs.append((th, path))
-            v = tk.BooleanVar(master=root, value=path in sec["pick"])
+            v = tk.BooleanVar(master=root, value=path in sec["pick"] and sec["on"])
             row = tk.Frame(cell, bg="white")
             row.pack(fill=tk.X, pady=(4, 0))
             ui.big_check(row, v).pack(side=tk.LEFT)
@@ -918,6 +982,8 @@ def _step_sections(root, state, facts, sc, W):
                      anchor="w").pack(side=tk.LEFT, padx=(4, 0))
 
             def on_pick(*_, sec=sec, path=path, v=v, on=on):
+                if (sec.get("_g") or {}).get("on"):     # 大勾選帶動的，不改記住的選擇
+                    return
                 if v.get():
                     if path not in sec["pick"]:
                         sec["pick"].append(path)
@@ -930,6 +996,8 @@ def _step_sections(root, state, facts, sc, W):
                 else:
                     if path in sec["pick"]:
                         sec["pick"].remove(path)
+                    if on.get() and not sec.get("cands_optional") and not any(o.get() for _, o in sec.get("_vars") or []):
+                        on.set(False)                 # 一份都沒勾 → 這頁也不要
             v.trace_add("write", on_pick)
             sec.setdefault("_vars", []).append((path, v))
         tk.Label(card, text="（點縮圖放大預覽）" + ("　可勾選多份，每份一頁" if sec["multi"] else "　只能選一份"),
@@ -970,6 +1038,7 @@ def _step_sections(root, state, facts, sc, W):
     alive["on"] = False
     for sec in state["sections"]:
         sec.pop("_vars", None)
+        sec.pop("_g", None)
         if sec["cands"] and sec["on"] and not sec["pick"] and not sec.get("cands_optional"):      # 勾了單元卻一份都沒選 → 當作不要這頁
             sec["on"] = False
     r = done.get()
@@ -997,7 +1066,7 @@ def _step_arrange(root, photos, facts, state, sc, W):
     TW, TH = int(168 * sc), int(118 * sc)            # 已選用的縮圖
     SW_, SH_ = int(120 * sc), int(84 * sc)           # 不使用的縮圖(小一點)
     tname = TEMPLATES.get(state["template"], TEMPLATES["building"])[1]
-    ui.header(stage, f"🎞 行銷簡報（{tname}・{PAGES.get(state['page'], PAGES['a4l'])[0]}）",
+    ui.header(stage, f"🎞 行銷簡報（{tname}・{_page_names(state)}）",
               f"{facts.get('short') or facts.get('title', '')}　確認每頁放哪些照片、順序、封面與說明，好了就產生")
     foot = ui.footer(stage)
     _steps_bar(stage, 4)
@@ -1017,6 +1086,21 @@ def _step_arrange(root, photos, facts, state, sc, W):
     lab2 = tk.Label(tool, text="加封底（公司 LOGO、Full Life、電話）", font=(FAM, 14, "bold"), fg=INK, bg=ui.BG, cursor="hand2")
     lab2.pack(side=tk.LEFT, padx=(8, 0))
     lab2.bind("<Button-1>", lambda e: bc_var.set(not bc_var.get()))
+    # 📇 12-03：阿生地圖有開電子名片才出現；勾掉＝個人版封面不放 QR、PO 社團貼文不加名片網址(記住，下次也不放)
+    card_var = None
+    try:
+        import my_card
+        _card = my_card.load()
+    except Exception:
+        my_card, _card = None, None
+    if _card:
+        card_var = tk.BooleanVar(master=root, value=my_card.enabled())
+        mine = bool(my_card.for_agents(facts.get("agents") or [], check_pref=False))
+        ui.big_check(tool, card_var).pack(side=tk.LEFT, padx=(28, 0))
+        lab3 = tk.Label(tool, text="放我的電子名片 QR" + ("" if mine else "（這件承辦人沒有你，不會放）"),
+                        font=(FAM, 14, "bold"), fg=INK if mine else INK2, bg=ui.BG, cursor="hand2")
+        lab3.pack(side=tk.LEFT, padx=(8, 0))
+        lab3.bind("<Button-1>", lambda e: card_var.set(not card_var.get()))
 
     body, canvas = ui.scroll_body(stage)
     thumbs = {}               # (路徑, 小圖?) → PhotoImage
@@ -1390,6 +1474,8 @@ def _step_arrange(root, photos, facts, state, sc, W):
     alive["on"] = False
     state["show_agents"] = ag_var.get()
     state["back_cover"] = bc_var.get()
+    if card_var is not None and done.get() == "go":
+        my_card.set_enabled(card_var.get())
     r = done.get()
     try:
         stage.destroy()

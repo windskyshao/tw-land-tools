@@ -101,8 +101,15 @@ SX = SY = 1.0                      # 設計座標 → 實際頁面 的縮放(由
 REAL_W, REAL_H = SW, SH
 
 
+PAGE_TAG = {"a4l": "A4橫式", "169": "16：9", "a4p": "A4直式"}   # 12-02：檔名加版面，各版面各存一份、互不覆蓋
+# 12-03 使用者：16比9 改寫 16:9 → Windows 檔名不能用半形冒號，用全形「：」(看起來一樣)；12-02 做的「16比9」檔照樣認得
+LEGACY_TAGS = {"16比9": "16：9"}
+PNG_PERSONAL, PNG_SHARE = "個人版圖片", "分享版圖片"
+
+
 def set_page(key):
-    global SX, SY, REAL_W, REAL_H
+    global SX, SY, REAL_W, REAL_H, SW, SH, FOOTER_Y
+    SW, SH, FOOTER_Y = _DESIGN                 # A4 直式做完會改掉這幾個(一次做好幾種版面時要先還原)
     _, w, h = PAGES.get(key, PAGES["a4l"])
     REAL_W, REAL_H = Inches(w), Inches(h)
     SX, SY = REAL_W / SW, REAL_H / SH
@@ -356,8 +363,11 @@ def save_ad_copies(case_dir, chosen):
 
 
 def colleague_copy_path(out):
-    """行銷簡報.pptx → 行銷簡報-分享版.pptx(同資料夾；不放業務人員的那份，跟使用者自己存的分享版同名)"""
+    """行銷簡報.pptx → 行銷簡報-分享版.pptx(同資料夾；不放業務人員的那份，跟使用者自己存的分享版同名)
+    12-03：個人版檔名結尾是「-個人版」→ 換成「-分享版」"""
     stem, ext = os.path.splitext(out)
+    if stem.endswith("-個人版"):
+        stem = stem[:-len("-個人版")]
     return f"{stem}-分享版{ext or '.pptx'}"
 
 
@@ -367,23 +377,63 @@ def colleague_copy_path(out):
 DECK_PERSONAL, DECK_SHARE, DECK_OLD = "個人版", "分享版", "舊版"
 
 
+def file_tag(name):
+    """檔名裡的版面字樣(A4橫式/16：9/A4直式；12-02 的「16比9」也算 16：9)；以前沒加的回 None"""
+    b = os.path.basename(name)
+    for t in list(PAGE_TAG.values()) + list(LEGACY_TAGS):
+        if f"_{t}" in b:
+            return LEGACY_TAGS.get(t, t)
+    return None
+
+
+# 12-03 使用者定的 7.行銷簡報 結構(直觀、一種版面一個資料夾)：
+#   7.行銷簡報\A4橫式\X_不動產行銷報告_A4橫式-個人版.pptx/.pdf、…-分享版.pptx/.pdf、個人版圖片\、分享版圖片\
+#   7.行銷簡報\16：9\…、7.行銷簡報\A4直式\…、分享給同事\<姓名>\、舊版\<月日_時分秒>_<版面>\
+def page_out(base, page):
+    """7.行銷簡報\\X_不動產行銷報告.pptx + a4p → 7.行銷簡報\\A4直式\\X_不動產行銷報告_A4直式-個人版.pptx
+    (base 不在 7.行銷簡報 時不分資料夾，只改檔名)"""
+    t = PAGE_TAG.get(page, page)
+    d, b = os.path.split(base)
+    stem, ext = os.path.splitext(b)
+    if os.path.basename(d) == "7.行銷簡報":
+        d = os.path.join(d, t)
+    return os.path.join(d, f"{stem}_{t}-個人版{ext or '.pptx'}")
+
+
+def deck_root_of(path):
+    """簡報檔所在的 7.行銷簡報 資料夾(新結構在 7.行銷簡報\\<版面>\\ 裡、舊結構在本層)；都不是回 None"""
+    d = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(d) == "7.行銷簡報":
+        return d
+    if os.path.basename(d) in PAGE_TAG.values() and os.path.basename(os.path.dirname(d)) == "7.行銷簡報":
+        return os.path.dirname(d)
+    return None
+
+
 def png_dir_for(pdf_path):
-    """這份 PDF 的每頁圖要放哪：分享版 → 7.行銷簡報\\分享版；個人版 → 7.行銷簡報\\個人版(只有放在 7.行銷簡報 的才分)"""
+    """這份 PDF 的每頁圖要放哪：新結構 → 7.行銷簡報\\<版面>\\個人版圖片(或分享版圖片)；
+    舊結構(PDF 在 7.行銷簡報 本層)→ 7.行銷簡報\\個人版(或分享版)\\<版面>；別的位置回 None(放 PDF 旁邊)"""
     d = os.path.dirname(os.path.abspath(pdf_path))
+    share = os.path.splitext(pdf_path)[0].endswith("-分享版")
+    if os.path.basename(d) in PAGE_TAG.values() and os.path.basename(os.path.dirname(d)) == "7.行銷簡報":
+        return os.path.join(d, PNG_SHARE if share else PNG_PERSONAL)
     if os.path.basename(d) != "7.行銷簡報":
         return None
-    share = os.path.splitext(pdf_path)[0].endswith("-分享版")
-    return os.path.join(d, DECK_SHARE if share else DECK_PERSONAL)
+    out = os.path.join(d, DECK_SHARE if share else DECK_PERSONAL)
+    t = file_tag(pdf_path)                     # 12-02 檔名有版面 → 再分一層(個人版\A4直式)
+    return os.path.join(out, t) if t else out
 
 
-def archive_old_deck(deck_dir):
+def archive_old_deck(deck_dir, tag=None):
     """重做簡報前：7.行銷簡報 裡上一版(本層的簡報檔、個人版\\、分享版\\，還有前一版試做的 正式版\\)
     搬到 7.行銷簡報\\舊版\\<月日_時分秒>\\，讓最新的只有一份(PO FB 選圖才不會選到舊的)。
     使用者 12-01：舊版移到舊版資料夾(不刪)。回傳搬了幾個檔；檔案被 PowerPoint 開著搬不動的會留在原地"""
     import shutil
-    dst_root = os.path.join(deck_dir, DECK_OLD, datetime.now().strftime("%m%d_%H%M%S"))
+    # tag(版面，例：A4直式)：12-02 使用者「原來的橫式想保留」→ 只搬這個版面的上一份(和以前沒加版面字樣的舊檔)，別的版面不動
+    dst_root = os.path.join(deck_dir, DECK_OLD, datetime.now().strftime("%m%d_%H%M%S") + (f"_{tag}" if tag else ""))
     moved = 0
     jobs = [(os.path.join(deck_dir, sub), sub) for sub in (DECK_PERSONAL, DECK_SHARE, "正式版", "分享給同事")]   # 給同事的(deck_share.py)也是舊的了
+    jobs += [(os.path.join(deck_dir, t), t) for t in PAGE_TAG.values()]          # 12-03 新結構：7.行銷簡報\<版面>\
     jobs.append((deck_dir, ""))
     for src, sub in jobs:
         if not os.path.isdir(src):
@@ -397,6 +447,12 @@ def archive_old_deck(deck_dir):
                     continue
                 p = os.path.join(root, fn)
                 rel = os.path.relpath(p, deck_dir)
+                if tag and sub != "正式版":
+                    parts = rel.split(os.sep)
+                    in_tag_dir = sub in (DECK_PERSONAL, DECK_SHARE) and len(parts) > 2 and parts[1] in PAGE_TAG.values()
+                    t = sub if sub in PAGE_TAG.values() else parts[1] if in_tag_dir else file_tag(fn)
+                    if t and t != tag:              # 別的版面：留著
+                        continue
                 q = os.path.join(dst_root, rel)
                 try:
                     os.makedirs(os.path.dirname(q), exist_ok=True)
@@ -404,6 +460,73 @@ def archive_old_deck(deck_dir):
                     moved += 1
                 except OSError as e:
                     log(f"（{fn} 搬不到舊版：{e}，可能正被打開）")
+    for sub in ("正式版", DECK_PERSONAL, DECK_SHARE, "分享給同事") + tuple(PAGE_TAG.values()):   # 12-03 使用者：空的「正式版」資料夾還留著 → 搬空的資料夾拿掉
+        _rm_empty_dirs(os.path.join(deck_dir, sub))
+    return moved
+
+
+def _rm_empty_dirs(path):
+    """path 底下全空(沒有任何檔)就整個刪掉；有檔就不動"""
+    if not os.path.isdir(path):
+        return
+    for root, dirs, files in os.walk(path, topdown=False):
+        if not files and not os.listdir(root):
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+
+
+def tidy_legacy(deck_dir):
+    """12-03：把 12-01～12-02 舊結構(簡報放 7.行銷簡報 本層、PNG 放 個人版\\<版面>、分享版\\<版面>)整理成新結構：
+    有版面字樣的 → 搬進 7.行銷簡報\\<版面>\\(個人版檔名補「-個人版」，PNG 進 個人版圖片/分享版圖片)；
+    沒有版面字樣的更舊檔、正式版\\ → 舊版\\<月日_時分秒>_以前版本\\。檔案被打開搬不動就留著。回傳搬了幾個檔"""
+    import shutil
+    if not os.path.isdir(deck_dir):
+        return 0
+    old_root = os.path.join(deck_dir, DECK_OLD, datetime.now().strftime("%m%d_%H%M%S") + "_以前版本")
+    plan = []
+    for fn in os.listdir(deck_dir):                         # 本層的簡報檔
+        p = os.path.join(deck_dir, fn)
+        if not os.path.isfile(p) or fn.startswith("~$") or "不動產行銷報告" not in fn:
+            continue
+        t = file_tag(fn)
+        if not t:
+            plan.append((p, os.path.join(old_root, fn)))
+            continue
+        stem, ext = os.path.splitext(fn)
+        if not stem.endswith("-分享版") and not stem.endswith("-個人版"):
+            stem += "-個人版"
+        plan.append((p, os.path.join(deck_dir, t, stem + ext)))
+    for sub, png in ((DECK_PERSONAL, PNG_PERSONAL), (DECK_SHARE, PNG_SHARE), ("正式版", None)):
+        src = os.path.join(deck_dir, sub)
+        if not os.path.isdir(src):
+            continue
+        for root, _, files in os.walk(src):
+            for fn in files:
+                if fn.startswith("~$"):
+                    continue
+                p = os.path.join(root, fn)
+                parts = os.path.relpath(p, src).split(os.sep)
+                t = LEGACY_TAGS.get(parts[0], parts[0]) if len(parts) > 1 else None
+                if png and t in PAGE_TAG.values():
+                    plan.append((p, os.path.join(deck_dir, t, png, *parts[1:])))
+                else:
+                    plan.append((p, os.path.join(old_root, sub, *parts)))
+    moved = 0
+    for p, q in plan:
+        qd, qn = os.path.split(q)
+        q = os.path.join(qd, qn.replace("_16比9", "_16：9"))      # 檔名也改成 16：9
+        if os.path.exists(q):
+            q = os.path.join(old_root, "重複", os.path.relpath(p, deck_dir))
+        try:
+            os.makedirs(os.path.dirname(q), exist_ok=True)
+            shutil.move(p, q)
+            moved += 1
+        except OSError as e:
+            log(f"（{os.path.basename(p)} 整理不動：{e}，可能正被打開）")
+    for sub in ("正式版", DECK_PERSONAL, DECK_SHARE):
+        _rm_empty_dirs(os.path.join(deck_dir, sub))
     return moved
 
 
@@ -447,7 +570,7 @@ def load_settings(case_dir, photos):
 
 
 def save_settings(case_dir, photos, page, template="building", show_agents=True, back_cover=False, theme="fzt", sections=None,
-                  cover_style="A"):
+                  cover_style="A", cover_style_p="A"):
     """記住這次挑的照片分類/說明/版面(存在案件資料夾 4.其他相關)"""
     st = {"version": 2, "saved": datetime.now().strftime("%Y-%m-%d %H:%M"), "page": page, "template": template,
           "photos": {p["name"].lower(): dict({"cat": p["cat"]}, **({"cap": p["cap"]} if "cap" in p else {}),
@@ -456,7 +579,7 @@ def save_settings(case_dir, photos, page, template="building", show_agents=True,
                      for p in photos},      # 說明只記「使用者改過的」，沒改過的下次依分類/檔名自動帶
           "extra": [p["path"] for p in photos if p.get("added")],
           "show_agents": show_agents, "back_cover": back_cover, "theme": theme, "cover_style": cover_style,
-          "sections": sections or {}}
+          "cover_style_p": cover_style_p, "sections": sections or {}}
     try:
         os.makedirs(os.path.dirname(settings_path(case_dir)), exist_ok=True)
         with open(settings_path(case_dir), "w", encoding="utf-8") as f:
@@ -1025,14 +1148,20 @@ def _pdf_native_scan(pg, clip):
 def plan_clip(pg):
     """建物測量成果圖：只留中間圖框(位置圖＋平面圖)；左邊面積表、下方「一、二、…」說明、右邊 QR 與說明都不要"""
     import fitz
-    head = pg.search_for("位置圖") or pg.search_for("平面圖")
-    if not head:
+    H = pg.rect.y1
+    # ★12-02 回報的一件：下方說明「…竣工平面圖繪製…位置圖…」也有這幾個字，search_for 回傳順序不一定由上而下
+    #   → 只取頁面上半部、最上面的那個當圖框標題(以前拿到說明那行 → 只裁到一條說明文字)
+    heads = [r for t in ("位置圖", "平面圖") for r in pg.search_for(t) if r.y0 < H * 0.4]
+    if not heads:
         return None
-    x0, y0 = head[0].x0 - 6, head[0].y0 - 4
-    notes = [r for r in pg.search_for("一、") if r.y0 > y0 + 50]
-    y1 = notes[0].y0 - 3 if notes else pg.rect.y1 * 0.75
+    head = min(heads, key=lambda r: (round(r.y0), r.x0))
+    x0, y0 = head.x0 - 6, head.y0 - 4
+    notes = sorted((r for r in pg.search_for("一、") if r.y0 > y0 + 50), key=lambda r: r.y0)
+    y1 = notes[0].y0 - 3 if notes else H * 0.75
     side = pg.search_for("本建物測量成果圖之比例尺") or pg.search_for("QR")
     x1 = side[0].x0 - 12 if side else pg.rect.x1 * 0.8
+    if y1 - y0 < H * 0.35 or x1 - x0 < pg.rect.x1 * 0.25:     # 圖框一定又高又寬；不像就整張放(寧可多，不可切掉)
+        return None
     return fitz.Rect(x0, y0, x1, y1)
 
 
@@ -1253,6 +1382,7 @@ ASSET_FULLLIFE = "fzt_fulllife_blue.png" # Full Life 草寫字(封底)
 STAMP_RED = RGBColor(0xC4, 0x27, 0x22)   # 公司套板的售/租章紅
 HEADER_H = Inches(1.0)       # 公版頁首高
 FOOTER_Y = Inches(7.23)      # 公版頁尾起點
+_DESIGN = (SW, SH, FOOTER_Y)
 GOLD_HI = RGBColor(0xE6, 0xBE, 0x55)   # 金色漸層(亮)
 GOLD_LO = RGBColor(0xB8, 0x88, 0x2B)   # 金色漸層(深)
 
@@ -1282,6 +1412,7 @@ def _font(run, size, bold=False, color=INK):
 def text(slide, x, y, w, h, s, size=16, bold=False, color=INK, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP,
          spacing=1.15):
     x, y, w, h = _X(x), _Y(y), _X(w), _Y(h)
+    w, h = max(w, 1), max(h, 1)     # 12-03：寬高算成負的 → PowerPoint 整份打不開(轉不出 PDF)，最少 1
     if "\n" not in str(s) and h < Pt(size) * 2.7:      # 單行字：放不下就縮小字級(A4 比螢幕窄)
         while size > 10 and _text_w(s, size) > w - Inches(0.12):
             size -= 1
@@ -1302,7 +1433,9 @@ def text(slide, x, y, w, h, s, size=16, bold=False, color=INK, align=PP_ALIGN.LE
 
 
 def box(slide, x, y, w, h, fill=WHITE, line=None, radius=True, alpha=None):
-    shp = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE if radius else MSO_SHAPE.RECTANGLE, _X(x), _Y(y), _X(w), _Y(h))
+    # 12-03：寬高算成負的(例：樓層很多時透天版的長條) → PowerPoint 整份打不開、轉不出 PDF → 最少 1
+    shp = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE if radius else MSO_SHAPE.RECTANGLE, _X(x), _Y(y),
+                                 max(_X(w), 1), max(_Y(h), 1))
     if radius:
         shp.adjustments[0] = 0.08
     shp.fill.solid()
@@ -1448,21 +1581,10 @@ class Deck:
     # 照片格：1 張大圖；2 張左右；3 張左大右二；4 張田字
     def photos(self, s, items, x, y, w, h, gap=Inches(0.18)):
         items = items[:4]
-        n = len(items)
-        cells = []
-        if n == 1:
-            cells = [(x, y, w, h)]
-        elif n == 2:
-            cw = (w - gap) // 2
-            cells = [(x, y, cw, h), (x + cw + gap, y, cw, h)]
-        elif n == 3:
-            lw = int(w * 0.6)
-            rw = w - lw - gap
-            rh = (h - gap) // 2
-            cells = [(x, y, lw, h), (x + lw + gap, y, rw, rh), (x + lw + gap, y + rh + gap, rw, rh)]
-        elif n == 4:
-            cw, ch = (w - gap) // 2, (h - gap) // 2
-            cells = [(x, y, cw, ch), (x + cw + gap, y, cw, ch), (x, y + ch + gap, cw, ch), (x + cw + gap, y + ch + gap, cw, ch)]
+        # 12-02 使用者：直式照片以前被放大到版面一樣寬、下半部不見 → 依每張照片的直橫比例排(橫式可裁上下滿版、直式少裁)
+        cells, fill = smart_layout([photo_ar(p["path"]) for p in items], x, y, w, h, gap)
+        if fill < BLUR_FILL:            # 12-02：放不滿(例：只有兩張直式，左右一大片白)→ 第一張照片模糊放大鋪底
+            blur_backdrop(s, items[0]["path"], x, y, w, h, self.tmp)
         caps = [p["cap"] if "cap" in p else caption_of(p) for p in items]     # 挑照片視窗改過的說明優先
         # 說明條寬度：以這頁最長的說明為準(全頁一致)，不再整條橫跨蓋住照片下緣
         cap_w = int(max([_text_w(c, 14) for c in caps if c] or [0]) / SX) + Inches(0.4)
@@ -1965,6 +2087,194 @@ def slide_zcert(deck, pdf):
          f"資料來源：{org} 土地使用分區證明書（電子證明，可掃證明書上 QR-code 驗證）", 12, False, INK)
 
 
+def photo_ar(path):
+    """照片顯示時的 寬/高(手機直拍照片有 EXIF 轉向，要算轉正後的)。讀不到當橫式 3:2"""
+    try:
+        im = Image.open(path)
+        w, h = im.size
+        try:
+            if im.getexif().get(274) in (5, 6, 7, 8):
+                w, h = h, w
+        except Exception:
+            pass
+        return w / h if w and h else 1.5
+    except Exception:
+        return 1.5
+
+
+def _crop_room(ar):
+    """這張照片顯示比例可以改多少(最小倍數, 最大倍數)：
+    橫式可以變更寬(裁上下的天花板/地板)到 1.6 倍 → 一張就能滿版(使用者 12-02：橫式滿滿的好看)；變窄(裁左右)只到 1.2 倍。
+    直式只能差 1.12 倍(12-02：直式被裁掉下半部)。"""
+    if ar >= 1.15:
+        return 1 / 1.2, 1.6
+    if ar <= 0.9:
+        return 1 / 1.12, 1.12
+    return 1 / 1.2, 1.2
+
+
+def _kept_score(ar, d):
+    """照片裁成比例 d 後還留多少的「好看分數」：橫式裁上下扣得輕、其他裁法扣得重"""
+    kept = min(ar, d) / max(ar, d)
+    if ar >= 1.15 and d > ar:
+        return kept ** 0.5
+    return kept ** 2
+
+
+def _partitions(n, maxg=2):
+    """n 張依序分成 1~maxg 組(每組連續)：[[0..n-1]]、[[0..k-1],[k..n-1]]、(maxg=3 再加三組)"""
+    idx = list(range(n))
+    out = [[idx]]
+    for k in range(1, n):
+        out.append([idx[:k], idx[k:]])
+        if maxg >= 3:
+            for j in range(k + 1, n):
+                out.append([idx[:k], idx[k:j], idx[j:]])
+    return out
+
+
+def smart_layout(ars, x, y, w, h, gap, maxg=2):
+    """依照片比例排版：試「一排／兩排(上下)／兩欄(左右)」(maxg=3：A4 直式再試三排)各種分法、各種裁切程度(每張照自己的可裁範圍)，
+    挑「照片總面積 × 裁切好看分數」最高的；放不滿就置中。ars＝每張的 寬/高(實際比例)。
+    回傳 (每張的框 [(x, y, w, h)]、填滿分數 0~1)"""
+    n = len(ars)
+    if not n:
+        return [], 0.0
+    k = SY / SX if SX else 1.0                   # 實際比例 → 設計座標比例(A4 頁面 SX≠SY)
+    best = None
+    page_ar = (w * SX) / (h * SY)                # 版面的實際比例
+    ts = {0.62, 0.7, 0.8, 0.9, 1.0, 1.12, 1.25, 1.4, 1.6} | {page_ar / ar for ar in ars}   # 加「剛好撐滿版面」的比例
+    for t in sorted(ts):
+        ds = []
+        for ar in ars:
+            lo, hi = _crop_room(ar)
+            ds.append(min(max(ar * t, ar * lo), ar * hi))
+        dk = [d * k for d in ds]
+        for groups in _partitions(n, maxg):
+            for mode in ("rows", "cols"):
+                cells = [None] * n
+                if mode == "rows":       # 每組一排，上下疊
+                    nat = [(w - gap * (len(g) - 1)) / sum(dk[i] for i in g) for g in groups]
+                    sc = min(1.0, (h - gap * (len(groups) - 1)) / sum(nat))
+                    tot = sum(nat) * sc + gap * (len(groups) - 1)
+                    cy = y + (h - tot) / 2
+                    for g, rh in zip(groups, nat):
+                        rh *= sc
+                        rw = sum(dk[i] * rh for i in g) + gap * (len(g) - 1)
+                        cx = x + (w - rw) / 2
+                        for i in g:
+                            cells[i] = (cx, cy, dk[i] * rh, rh)
+                            cx += dk[i] * rh + gap
+                        cy += rh + gap
+                else:                    # 每組一欄，左右並排
+                    nat = [(h - gap * (len(g) - 1)) / sum(1 / dk[i] for i in g) for g in groups]
+                    sc = min(1.0, (w - gap * (len(groups) - 1)) / sum(nat))
+                    tot = sum(nat) * sc + gap * (len(groups) - 1)
+                    cx = x + (w - tot) / 2
+                    for g, cw in zip(groups, nat):
+                        cw *= sc
+                        colh = sum(cw / dk[i] for i in g) + gap * (len(g) - 1)
+                        cy = y + (h - colh) / 2
+                        for i in g:
+                            cells[i] = (cx, cy, cw, cw / dk[i])
+                            cy += cw / dk[i] + gap
+                        cx += cw + gap
+                score = sum(c[2] * c[3] * _kept_score(ar, d) for c, ar, d in zip(cells, ars, ds))
+                areas = [c[2] * c[3] for c in cells]
+                if max(ars) / min(ars) < 1.3:            # 照片方向都一樣：大小差太多(一大三小)扣分 → 四張橫式排田字
+                    score *= (min(areas) / max(areas)) ** 0.15
+                if best is None or score > best[0] * 1.001:
+                    best = (score, cells)
+    return [tuple(int(v) for v in c) for c in best[1]], best[0] / float(w * h)
+
+
+BLUR_FILL = 0.72              # 照片頁填不到這麼滿 → 鋪模糊背景(不再多裁照片；使用者 12-02 選「都好」，直式不想被裁)
+
+
+def blur_backdrop(slide, path, x, y, w, h, tmpdir):
+    """照片放大模糊、調淡一點，鋪滿 (x,y,w,h)：照片四周的空白變成同色系的背景"""
+    from PIL import ImageFilter
+    pw = 480
+    ph = max(1, int(pw * (h * SY) / (w * SX)))
+    try:
+        src = Image.open(path)
+        src.draft("RGB", (pw, pw))
+        im = ImageOps.exif_transpose(src).convert("RGB")
+    except Exception:
+        return None
+    im = ImageOps.fit(im, (pw, ph), Image.BILINEAR).filter(ImageFilter.GaussianBlur(18))
+    im = Image.blend(ImageEnhance.Color(im).enhance(0.8), Image.new("RGB", im.size, (255, 255, 255)), 0.28)
+    out = os.path.join(tmpdir, f"blur_{abs(hash((path, w, h))) % 10 ** 8}.jpg")
+    im.save(out, quality=85)
+    return slide.shapes.add_picture(out, _X(x), _Y(y), _X(w), _Y(h))
+
+
+def smart_cells(ars, x, y, w, h, gap):
+    return smart_layout(ars, x, y, w, h, gap)[0]
+
+
+def photo_area():
+    """照片頁放照片的範圍(跟 slide_photos 一樣)"""
+    top = Inches(1.2)
+    return Inches(0.5), top, SW - Inches(1.0), FOOTER_Y - Inches(0.12) - top, Inches(0.18)
+
+
+def page_fill(items):
+    """這幾張照片放同一頁時填得多滿(0~1；已扣裁切)"""
+    x, y, w, h, gap = photo_area()
+    return smart_layout([p["ar"] if "ar" in p else photo_ar(p["path"]) for p in items], x, y, w, h, gap)[1]
+
+
+def _join_titles(a, b):
+    """「室內精選｜客餐廳」＋「室內精選｜臥室・衛浴」→「室內精選｜客餐廳／臥室・衛浴」；不同大類用「／」接"""
+    pa, pb = a.split("｜", 1), b.split("｜", 1)
+    if len(pa) == 2 and len(pb) == 2 and pa[0] == pb[0]:
+        return f"{a}／{pb[1]}"
+    return f"{a}／{b}"
+
+
+def photo_chunks(groups, cap_default=4, fill=None, lonely=0.62):
+    """照片頁怎麼分頁：groups＝[(標題, 照片[], 說明或 None, 每頁上限)]。
+    一類太多 → 平均分成幾頁(5 張=3+2)。照片少的頁(例：一兩張直式，左右一大片空白)→ 跟下一類合在一頁，
+    但只有「合起來比較滿」才合(12-02 使用者：一張橫式本來就滿版很好看，不要硬合成兩張留一堆白)。
+    fill(照片[]) → 填滿分數；預設照實際照片比例算。lonely＝填滿分數低於這個才算「太空要找人合」
+    (A4 直式一張橫式只填 2/3 頁 → 用 0.8，兩張橫式上下疊；同事 FB 的直式 DM 都這樣排)。回傳 [(標題, 照片[], 說明)]"""
+    fill = fill or page_fill
+    chunks = []
+    for title, items, note, cap in groups:
+        start = 0
+        for k, size in enumerate(split_pages(len(items), cap or cap_default)):
+            chunks.append([title + ("（續）" if k else ""), items[start:start + size], note, 1])
+            start += size
+    out = []
+    cache = {}
+
+    def f(its):
+        key = tuple(id(x) for x in its)
+        if key not in cache:
+            cache[key] = fill(its)
+        return cache[key]
+    for c in chunks:
+        p = out[-1] if out else None
+        if p and p[3] < 3 and len(p[1]) + len(c[1]) <= 4:
+            fa, fb, fm = f(p[1]), f(c[1]), f(p[1] + c[1])
+            if min(fa, fb) < lonely and fm > max(fa, fb) + 0.05:
+                p[0] = _join_titles(p[0], c[0])
+                p[1] = p[1] + c[1]
+                p[2] = None              # 「X 樓景觀視野」只說一類，合併後不放
+                p[3] += 1
+                continue
+        out.append(c)
+    # 同一類兩張橫式擠一頁上下很空、各自一頁都能滿版 → 分開(12-02 使用者：橫式各一頁滿滿的好看)
+    final = []
+    for t, its, note, n in out:
+        if n == 1 and len(its) == 2 and f(its) < 0.65 and all(f([x]) > 0.85 for x in its):
+            final += [[t, its[:1], note, n], [t + ("" if t.endswith("（續）") else "（續）"), its[1:], note, n]]
+        else:
+            final.append([t, its, note, n])
+    return [(t, its, note) for t, its, note, _ in final]
+
+
 def slide_photos(deck, title, items, note=None):
     if not items:
         return
@@ -2219,6 +2529,7 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
     for i, src in enumerate(layouts[:6]):
         log(f"製作：格局平面圖（{os.path.basename(src)}）"); slide_layout(deck, src, cont=i > 0)
     log("製作：照片頁")
+    groups = []
     for title, cats, cap in photo_pages_for(template):
         items = ordered([p for p in chosen if p["cat"] in cats])
         note = None
@@ -2232,10 +2543,9 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
             title = "景觀・陽台" if (view and plain) else ("景觀陽台" if view else "前後陽台")
             if view and f["floor"]:
                 note = f"{f['floor'].split('/')[0].strip()}景觀視野"
-        start = 0
-        for k, size in enumerate(split_pages(len(items), cap)):   # 一頁放不下 → 平均分成幾頁(5 張=3+2，不會剩 1 張孤零零)
-            slide_photos(deck, title + ("（續）" if k else ""), items[start:start + size], note)
-            start += size
+        groups.append((title, items, note, cap))
+    for title, items, note in photo_chunks(groups):     # 太多平均分頁、太少相鄰兩類合一頁
+        slide_photos(deck, title, items, note)
     market_slides(deck, f, market_picks, tmp)
     if back_cover:
         log("製作：封底"); slide_back(deck, phones)
@@ -2602,7 +2912,7 @@ def zone_split(d):
 
 
 def default_out_path(case_dir, exp, d):
-    """存到案件資料夾的「7.行銷簡報」：個人版、分享版的 PPTX/PDF 放這層，每頁 PNG 放「個人版」「分享版」子資料夾。
+    """存到案件資料夾的「7.行銷簡報」(這裡回傳的是基本檔名；page_out 再分到 7.行銷簡報\<版面>\、檔名加版面和「-個人版」)。
     上一版在產生時搬到「舊版」(archive_old_deck)，所以檔名固定不加時間"""
     f = facts(d, case_dir)
     # 12-01 使用者：一律存「工作資料夾」(跟謄本、附件放一起，「打開案件資料夾」看得到)；要更新 Dropbox 再按一次匯出。
@@ -2614,6 +2924,7 @@ def default_out_path(case_dir, exp, d):
 
 
 def main():
+    global COVER_STYLE
     ap = argparse.ArgumentParser()
     ap.add_argument("--case-dir", required=True)
     ap.add_argument("--base-dir", default=os.path.dirname(SCRIPT_DIR))
@@ -2636,68 +2947,200 @@ def main():
         sug = suggest_template(d.get("型式", ""), f'{d.get("非都市土地使用地類別", "")} {d.get("都市土地使用分區", "")}',
                                d.get("用途", ""))
         res = marketing_deck_ui.pick(photos, facts(d, a.case_dir), default_out_path(a.case_dir, exp, d), last.get("page") or a.page,
-                                     on_save=lambda pg, tp, ag, bc, th, sec, cs: save_settings(a.case_dir, photos, pg, tp, ag, bc, th,
-                                                                                               sec, cs),
+                                     on_save=lambda pg, tp, ag, bc, th, sec, cs, csp: save_settings(a.case_dir, photos, pg, tp, ag, bc,
+                                                                                                    th, sec, cs, csp),
                                      get_sections=lambda tp: apply_saved_sections(collect_sections(a.case_dir, exp, tp, d),
                                                                                   last.get("sections")),
                                      template=TEMPLATE_ALIAS.get(last.get("template"), last.get("template")) or
                                      (sug if TEMPLATES[sug][4] else "building"), suggest=sug,
                                      show_agents=last.get("show_agents", True), back_cover=last.get("back_cover", False),
-                                     theme=last.get("theme") or "fzt", cover_style=last.get("cover_style") or "A")
+                                     theme=last.get("theme") or "fzt", cover_style=last.get("cover_style") or "A",
+                                     cover_style_p=last.get("cover_style_p") or "A")
         if not res:
             log("已取消（版型、照片分類與說明已記住，下次打開會帶回）")
             return
-        chosen, out, page, template, show_agents, back_cover, theme, sel, cover_style = res
-        global COVER_STYLE
-        COVER_STYLE = cover_style
-        set_page(page)
+        chosen, out, page, template, show_agents, back_cover, theme, sel, cover_style, cover_style_p = res
         set_theme(theme)
-        log(f"版型：{TEMPLATES.get(template, TEMPLATES['building'])[1]}　版面：{PAGES[page][0]}　色系：{THEMES[THEME]['name']}")
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    if os.path.basename(os.path.dirname(os.path.abspath(out))) == "7.行銷簡報":
-        mv = archive_old_deck(os.path.dirname(os.path.abspath(out)))
+    if a.auto:
+        page, template, show_agents, back_cover, sel, cover_style, cover_style_p = a.page, a.template, True, False, None, "A", "A"
+    pages = pages_to_make(page, template)
+    log(f"版型：{TEMPLATES.get(template, TEMPLATES['building'])[1]}　版面：{'＋'.join(PAGES[p][0] for p in pages)}"
+        f"　色系：{THEMES[THEME]['name']}")
+    outs = []
+    for pg in pages:                            # 12-02：可一次做好幾種版面，各存一份(檔名加版面)
+        COVER_STYLE = cover_style_p if pg == "a4p" else cover_style
+        set_page(pg)
+        if len(pages) > 1:
+            log(f"──── {PAGES[pg][0]} ────")
+        o = make_one(a, d, exp, chosen, page_out(out, pg), pg, template, show_agents, back_cover, sel)
+        if o:
+            outs.append(o)
+    if outs:                                    # 12-03：記下用哪一版物件資料做的(之後改了租金/售價會提醒重做)
+        try:
+            import data_stamp
+            data_stamp.mark(a.case_dir, "行銷簡報")
+        except Exception:
+            pass
+    if not a.no_open and outs:
+        try:
+            os.startfile(outs[0] if len(outs) == 1 else (deck_root_of(outs[0]) or os.path.dirname(os.path.abspath(outs[0]))))
+        except Exception:
+            pass
+
+
+def pages_to_make(page, template):
+    """「a4l,a4p」→ ["a4l", "a4p"]；土地、工業版只有橫式 → A4 直式改 A4 橫式(重複的只做一次)"""
+    out = []
+    for p in str(page or "").split(","):
+        p = p.strip()
+        if p not in PAGES:
+            continue
+        if p == "a4p" and template in ("land", "farm", "factory"):
+            p = "a4l"
+        if p not in out:
+            out.append(p)
+    return out or ["a4l"]
+
+
+def add_card_qr(pptx_path, card):
+    """📇 12-03：個人版放電子名片 QR。找到寫著名片本人姓名的那塊字(封面「專案人員」那類)，QR 放在它上方靠右
+    (上面沒位置就放左邊)；白底圓角＋「掃我看電子名片」。整組叫 card_qr(分享給同事時 deck_share 靠這個名字拿掉)。
+    回傳放在第幾頁(1 起算)，找不到姓名回 0"""
+    import my_card
+    prs = Presentation(pptx_path)
+    W, H = prs.slide_width, prs.slide_height
+    target = None
+    for si, slide in enumerate(prs.slides, 1):
+        for sh in slide.shapes:
+            if getattr(sh, "has_text_frame", False) and sh.has_text_frame and card["name"] in sh.text_frame.text:
+                target = (si, slide, sh)
+                break
+        if target:
+            break
+    if not target:
+        return 0
+    si, slide, sh = target
+    q = int(min(W, H) * 0.15)
+    pad, gap, cap = int(q * 0.07), int(q * 0.06), int(q * 0.24)
+    bw, bh = q + 2 * pad, q + 2 * pad + cap
+    # 不要壓到別的圖文(直式封面右下有大「售」字)：依序試 上方靠右 → 左邊(底對齊) → 上方靠左；
+    # 滿版照片、底卡這種佔大半頁的不算
+    others = [o for o in slide.shapes if o is not sh and o.width * o.height < W * H * 0.3 and not o.name.startswith("deco")]
+    def _fit(x, y):
+        x, y = max(0, min(W - bw, x)), max(0, min(H - bh, y))
+        hit = any(x < o.left + o.width and o.left < x + bw and y < o.top + o.height and o.top < y + bh for o in others)
+        return x, y, hit
+    cands = [(sh.left + sh.width - bw, sh.top - bh - gap), (sh.left - bw - gap, sh.top + sh.height - bh),
+             (sh.left, sh.top - bh - gap)]
+    # 都會壓到 → 這一疊文字(標題、地址、價格…一行接一行)最上面那行的上方靠右(滿版照片款：放在照片上)
+    top = sh.top
+    while True:
+        up = [o for o in slide.shapes if o is not sh and getattr(o, "has_text_frame", False) and o.has_text_frame
+              and o.left < sh.left + sh.width and sh.left < o.left + o.width
+              and top - int(H * 0.03) <= o.top + o.height <= top + int(H * 0.01) and o.top < top]
+        if not up:
+            break
+        top = min(o.top for o in up)
+    if top < sh.top:
+        cands.append((sh.left + sh.width - bw, top - bh - gap))
+    # 還是不行 → 包著這塊字的資訊卡上方靠右、或最大那張照片的右下角裡面
+    inside = lambda o: o.left <= sh.left and o.top <= sh.top and o.left + o.width >= sh.left + sh.width and o.top + o.height >= sh.top + sh.height
+    boxes = [o for o in slide.shapes if o is not sh and inside(o) and o.width * o.height < W * H * 0.85]
+    if boxes:
+        c = min(boxes, key=lambda o: o.width * o.height)
+        cands.append((c.left + c.width - bw - gap, c.top - bh - gap))
+    pics = [o for o in slide.shapes if o.shape_type == 13 and o.width * o.height >= W * H * 0.2]
+    if pics:
+        pc = max(pics, key=lambda o: o.width * o.height)
+        cands.append((min(pc.left + pc.width, W) - bw - gap * 2, min(pc.top + pc.height, H) - bh - gap * 2))
+    tries = [_fit(cx, cy) for cx, cy in cands]
+    x, y, _ = next((t for t in tries if not t[2]), tries[0])
+    for o in list(slide.shapes):                # 裝飾字(直式封面的大「售」)被 QR 蓋到 → 讓位拿掉
+        if o.name.startswith("deco") and x < o.left + o.width and o.left < x + bw and y < o.top + o.height and o.top < y + bh:
+            o._element.getparent().remove(o._element)
+    grp = slide.shapes.add_group_shape()
+    grp.name = my_card.QR_SHAPE_NAME
+    bg = grp.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, y, bw, bh)
+    bg.adjustments[0] = 0.08
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+    bg.line.fill.background()
+    bg.shadow.inherit = False
+    grp.shapes.add_picture(card["qr"], x + pad, y + pad, q, q)
+    tb = grp.shapes.add_textbox(x, y + pad + q - int(pad * 0.4), bw, cap)
+    tf = tb.text_frame
+    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER
+    r = p.add_run()
+    r.text = "掃我看電子名片"
+    r.font.size = Pt(max(7, cap / 12700 * 0.5))
+    r.font.bold = True
+    r.font.name = "Microsoft JhengHei"
+    r.font.color.rgb = RGBColor(0x22, 0x22, 0x22)
+    prs.save(pptx_path)
+    return si
+
+
+def make_one(a, d, exp, chosen, out, page, template, show_agents, back_cover, sel):
+    """做一種版面：個人版(PPT+PDF+每頁圖)＋分享版；上一份同版面的搬到舊版。回傳個人版 PPT 路徑"""
+    root = deck_root_of(out)
+    if root:
+        n0 = tidy_legacy(root)                  # 12-03：舊結構(本層放簡報)先整理成一種版面一個資料夾
+        if n0:
+            log(f"以前的簡報檔（{n0} 個）已整理到各版面資料夾／舊版")
+        mv = archive_old_deck(root, PAGE_TAG.get(page))
         if mv:
-            log(f"上一版簡報（{mv} 個檔）已移到「7.行銷簡報\\舊版」")
+            log(f"上一份{PAGES[page][0]}簡報（{mv} 個檔）已移到「7.行銷簡報\\舊版」")
         if os.path.exists(out):                 # 舊檔正被 PowerPoint 開著搬不走 → 新的加時間，不覆蓋
-            out = f"{os.path.splitext(out)[0]}_{datetime.now():%m%d_%H%M}.pptx"
-    n = build(a.case_dir, a.base_dir, d, exp, chosen, out, show_agents if not a.auto else True,
-              back_cover if not a.auto else False, template if not a.auto else a.template, None if a.auto else sel)
+            stem = os.path.splitext(out)[0]
+            tail = "-個人版" if stem.endswith("-個人版") else ""
+            out = f"{stem[:len(stem) - len(tail)]}_{datetime.now():%m%d_%H%M}{tail}.pptx"
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    n = build(a.case_dir, a.base_dir, d, exp, chosen, out, show_agents, back_cover, template, sel)
     log(f"✓ 行銷簡報完成（{n} 頁）：{out}")
+    if show_agents:                             # 📇 12-03：承辦人有你本人、阿生地圖名片有打開 → 個人版放名片 QR
+        try:
+            import my_card
+            card = my_card.for_agents(d.get("承辦人列表"))
+            if card and card.get("qr"):
+                at = add_card_qr(out, card)
+                if at:
+                    log(f"✓ 第 {at} 頁放了你的電子名片 QR（{card['url']}）")
+        except Exception as e:
+            log(f"（電子名片 QR 沒放成功：{e}）")
     log("正在另存一份 PDF（傳 LINE、手機看用 PDF 最不會跑版）…")
     pdf = export_pdf(out)
     if pdf:
         log(f"✓ PDF：{pdf}")
         try:
-            pngs = export_png(pdf, out_dir=png_dir_for(pdf))     # 7.行銷簡報\個人版
+            pngs = export_png(pdf, out_dir=png_dir_for(pdf))     # 7.行銷簡報\個人版\<版面>
             log(f"✓ 每頁圖檔 PNG：{len(pngs)} 張（{os.path.dirname(pngs[0]) if pngs else os.path.dirname(pdf)}）")
         except Exception as e:
             log(f"（另存 PNG 失敗：{e}）")
     else:
         log("（這台電腦沒有 PowerPoint 或轉檔失敗，未產生 PDF；可用 PowerPoint 開啟後「另存為 PDF」）")
-    if (show_agents if not a.auto else True):
+    if show_agents:
         # 11-27 使用者：要給同事用 → 另做一份不放業務人員(姓名/電話/照片)的
         try:
             out2 = colleague_copy_path(out)
             log("另做一份「分享版」（不放業務人員，給同事用）…")
-            build(a.case_dir, a.base_dir, d, exp, chosen, out2, False,
-                  back_cover if not a.auto else False, template if not a.auto else a.template, None if a.auto else sel)
+            set_page(page)                      # build 會改頁面座標(直式)，分享版重設一次
+            build(a.case_dir, a.base_dir, d, exp, chosen, out2, False, back_cover, template, sel)
             log(f"✓ 分享版：{out2}")
             pdf2 = export_pdf(out2)
             if pdf2:
                 log(f"✓ 分享版 PDF：{pdf2}")
                 # 12-01 使用者：PO 公司 FB 社團要用分享版的圖(同事會拿去給客戶看，自己加姓名電話)
                 try:
-                    pngs2 = export_png(pdf2, out_dir=png_dir_for(pdf2))     # 7.行銷簡報\分享版(PO FB 開這個資料夾)
+                    pngs2 = export_png(pdf2, out_dir=png_dir_for(pdf2))     # 7.行銷簡報\分享版\<版面>(PO FB 開這個資料夾)
                     log(f"✓ 分享版每頁圖檔 PNG：{len(pngs2)} 張")
                 except Exception as e:
                     log(f"（分享版另存 PNG 失敗：{e}）")
         except Exception as e:
             log(f"（分享版沒做成功：{e}）")
-    if not a.no_open:
-        try:
-            os.startfile(out)
-        except Exception:
-            pass
+    return out
 
 
 if __name__ == "__main__":

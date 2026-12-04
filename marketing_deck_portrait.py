@@ -1,11 +1,216 @@
 """行銷簡報「A4 直式」：直式照片多的物件(透天、店面)用，印成 A4 直式 DM。
-保留富住通元素：頁首/頁尾公版外框(含 LOGO、Full Life 標語)、封面 LOGO＋紅色售/租章、封底直式 LOGO＋Full Life＋公司電話。
-頁面依直式重新排版(不是把橫式壓扁)：封面上 2/3 滿版照片、物件資料、樓層配置、地理位置、地籍圖、成果圖、格局圖、
-照片(直式兩張並排、橫式一張滿寬)、市場行情、封底。
+12-02 依公司 FB 社團同事 PO 的直式 DM 重新排版(使用者：「去看同事們 PO 的案件，直式是如何排版的」)：
+- 富住通原色＝「米黃卡片」：米黃外框＋白色圓角卡片，左下公司 LOGO、右下大大的藍色頁名(物件介紹、地籍圖、現狀相片…)
+  其它色系維持原本的頁首色帶(公版外框)。
+- 封面三款(步驟①選；選 A4 直式時「選擇封面樣式」換成這三款)：
+  A 同事常用款：上照片、藍色大標題、資料一行一行(重點紅字)、右下大紅「售／租」
+  B 上照片下資訊：原本的直式封面
+  C 滿版照片：照片撐滿整頁，下方深色資訊卡(合成進圖片，iPad/手機預覽不漏圖)
+- 照片頁：跟橫式一樣依照片直橫比例智慧排版；兩張橫式上下疊滿一頁(以前一張橫式一頁、上下一大片空白)，放不滿鋪模糊背景。
+- 地籍圖、分區證明、成果圖、格局圖：圖依實際比例放到最大，資料欄接在圖下面(以前固定高度，下半頁空白)。
 共用 marketing_deck 的畫圖工具(M＝marketing_deck 模組)；進來時把 M 的頁面座標改成直式實際尺寸(SX=SY=1)。"""
 import os
 import re
 import glob
+
+COVER_STYLES = {"A": ("同事常用款", "上照片、藍色大標題、資料一行行，右下大紅售/租"),
+                "B": ("上照片下資訊", "原本的直式封面，開價金色牌"),
+                "C": ("滿版照片", "照片撐滿整頁，下方深色資訊卡")}
+
+CREAM = "F2EADB"          # 米黃外框(同事 DM 的底色)
+NAVY = "1E3F8F"           # 頁名、大標題的藍
+RED = "C42722"            # 重點紅字、售/租(公司套板章紅)
+SHADOW = "DCD0BA"         # 卡片陰影
+
+
+def _rgb(M, h):
+    return M.RGBColor.from_string(h)
+
+
+def cover_texts(f, phones, show_agents):
+    """封面要列的資料(縮圖、正式簡報共用)：[(標籤, 值, 紅字)]"""
+    rent = f.get("deal") == "租"
+    area = f"{f['area']} 坪" if str(f.get("area", "")).strip() else ""
+    land = f"{f['land']} 坪" if str(f.get("land", "")).strip() and not _zero(f.get("land")) else ""
+    rows = [("地址", f.get("door") or "", False), ("建坪", area, True), ("地坪", land, False),
+            ("樓層", f.get("floor") or "", False), ("分區", f.get("zone") or "", False),
+            ("格局", f.get("layout") or "", False)]
+    rows = [r for r in rows if str(r[1]).strip()][:5]
+    price = ""
+    if str(f.get("price", "")).strip():
+        price = f"{f['price']} {f.get('price_unit') or ''}".strip()
+    agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in (f.get("agents") or [])[:3]] if show_agents else []
+    return {"rows": rows, "price_label": "租金" if rent else "售價", "price": price, "agents": agents}
+
+
+def _zero(v):
+    try:
+        return float(str(v).replace(",", "")) == 0
+    except Exception:
+        return False
+
+
+def cover_preview(photo_path, style, f, accent_hex=None, w=180, h=254):
+    """步驟①封面樣式的直式縮圖(PIL)：用這個案件的封面照片，位置跟正式簡報一樣"""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    W2, H2 = w * 2, h * 2
+    im = None
+    if photo_path:
+        try:
+            src = Image.open(photo_path)
+            src.draft("RGB", (W2, H2))
+            im = ImageOps.exif_transpose(src).convert("RGB")
+        except Exception:
+            im = None
+    try:
+        font = lambda sz: ImageFont.truetype("C:/Windows/Fonts/msjhbd.ttc", max(8, int(sz)))
+        font(10)
+    except Exception:
+        font = lambda sz: ImageFont.load_default()
+    try:
+        kai = lambda sz: ImageFont.truetype("C:/Windows/Fonts/kaiu.ttf", max(8, int(sz)))
+        kai(10)
+    except Exception:
+        kai = font
+    hx = lambda s: tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+    navy, red, ink = hx(NAVY), hx(RED), (56, 70, 79)
+    T = cover_texts(dict(f, agents=f.get("agents") or ["經紀人"]), {}, True)
+    deal = "租" if f.get("deal") == "租" else "售"
+    title = str(f.get("title") or "")[:12]
+    u = W2 / 8.27                                   # 每吋幾像素
+    if style == "A":
+        bg = Image.new("RGB", (W2, H2), hx(CREAM))
+        dr = ImageDraw.Draw(bg)
+        m = 0.28 * u
+        dr.rounded_rectangle((m + 4, m + 4, W2 - m + 4, H2 - m + 4), radius=int(u * .15), fill=hx(SHADOW))
+        dr.rounded_rectangle((m, m, W2 - m, H2 - m), radius=int(u * .15), fill="white")
+        L, ph = 0.58 * u, 5.6 * u
+        pw = W2 - 2 * L
+        if im is not None:
+            bg.paste(ImageOps.fit(im, (int(pw), int(ph)), Image.LANCZOS), (int(L), int(0.6 * u)))
+        else:
+            dr.rectangle((L, 0.6 * u, L + pw, 0.6 * u + ph), fill=(74, 85, 104))
+        y = 0.6 * u + ph + 0.3 * u
+        dr.text((L, y), title, font=font(0.42 * u), fill=navy)
+        y += 0.85 * u
+        for k, v, hot in T["rows"]:
+            dr.text((L, y), f"{k}：", font=font(0.2 * u), fill=navy)
+            dr.text((L + 0.75 * u, y), str(v)[:16], font=font(0.2 * u), fill=red if hot else ink)
+            y += 0.42 * u
+        if T["price"]:
+            dr.text((L, y + 0.05 * u), f"{T['price_label']}：{T['price']}", font=font(0.32 * u), fill=red)
+        dr.text((W2 - L, H2 - 1.2 * u), deal, font=kai(1.9 * u), fill=red, anchor="rs")
+        dr.rectangle((L, H2 - 0.95 * u, L + 2.3 * u, H2 - 0.6 * u), fill=navy)
+    elif style == "B":
+        bg = Image.new("RGB", (W2, H2), "white")
+        ph = int(7.3 * u)
+        if im is not None:
+            bg.paste(ImageOps.fit(im, (W2, ph), Image.LANCZOS), (0, 0))
+        dr = ImageDraw.Draw(bg)
+        dr.rectangle((0, ph, W2, ph + 0.09 * u), fill=navy)
+        L = 0.45 * u
+        dr.text((L, ph + 0.3 * u), title, font=font(0.36 * u), fill=ink)
+        dr.text((L, ph + 0.95 * u), str(f.get("door") or "")[:18], font=font(0.2 * u), fill=navy)
+        dr.rounded_rectangle((L, ph + 1.4 * u, L + 4.0 * u, ph + 2.3 * u), radius=int(u * .1), fill=(200, 160, 70))
+        dr.text((L + 2.0 * u, ph + 1.85 * u), T["price"][:10], font=font(0.36 * u), fill="white", anchor="mm")
+        dr.rounded_rectangle((0.4 * u, 0.4 * u, 1.45 * u, 1.45 * u), radius=int(u * .12), fill=red)
+        dr.text((0.925 * u, 0.925 * u), deal, font=font(0.7 * u), fill="white", anchor="mm")
+    else:
+        bg = cover_full_photo(im, W2, H2)
+        dr = ImageDraw.Draw(bg)
+        L = 0.58 * u
+        y = H2 - 3.75 * u
+        dr.text((L + 0.25 * u, y), title, font=font(0.42 * u), fill="white")
+        dr.text((L + 0.25 * u, y + 0.75 * u), str(f.get("door") or "")[:18], font=font(0.2 * u), fill=(230, 236, 245))
+        dr.text((L + 0.25 * u, y + 1.2 * u), f"{T['price_label']} {T['price']}"[:14], font=font(0.38 * u), fill=(240, 200, 100))
+        dr.rounded_rectangle((0.45 * u, 0.45 * u, 1.5 * u, 1.5 * u), radius=int(u * .12), fill=red)
+        dr.text((0.975 * u, 0.975 * u), deal, font=font(0.7 * u), fill="white", anchor="mm")
+    return bg.resize((w, h), Image.LANCZOS)
+
+
+def cover_full_photo(im, w, h):
+    """C 滿版照片的底圖：照片撐滿＋下方深色圓角資訊卡(半透明合成進圖片)"""
+    from PIL import Image, ImageDraw, ImageOps
+    if im is None:
+        base = Image.new("RGB", (w, h), (43, 63, 100))
+    else:
+        base = ImageOps.fit(im, (w, h), Image.LANCZOS).convert("RGB")
+    u = w / 8.27
+    over = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(over)
+    for i in range(int(2.2 * u)):                   # 上緣淡淡壓暗(售章、LOGO 看得清楚)
+        a = int(110 * (1 - i / (2.2 * u)))
+        dr.line((0, i, w, i), fill=(10, 20, 40, a))
+    dr.rounded_rectangle((0.45 * u, h - 4.1 * u, w - 0.45 * u, h - 0.45 * u), radius=int(0.18 * u), fill=(16, 32, 64, 190))
+    base = base.convert("RGBA")
+    base.alpha_composite(over)
+    return base.convert("RGB")
+
+
+def _logo_h(M, tmp):
+    """彩色橫式 LOGO(白卡片上用)：直式 LOGO 的「富」字圖 + 右邊公司名(公版橫式 LOGO 是白字，放白底看不到)"""
+    from PIL import Image
+    out = os.path.join(tmp, "logo_h_color.png")
+    if os.path.exists(out):
+        return out
+    src = M.asset(M.ASSET_LOGO_V)
+    if not src:
+        return None
+    try:
+        im = Image.open(src).convert("RGBA")
+        a = im.split()[3]
+        w, h = im.size
+        rows = [max(a.crop((0, y, w, y + 1)).getdata()) > 20 for y in range(h)]
+        gaps, y = [], 0                              # 找最大的一段透明列＝圖案和公司名中間
+        while y < h:
+            if not rows[y]:
+                y0 = y
+                while y < h and not rows[y]:
+                    y += 1
+                if y0 > 0 and y < h:
+                    gaps.append((y - y0, y0, y))
+            y += 1
+        if not gaps:
+            return None
+        _, g0, g1 = max(gaps)
+        icon = im.crop((0, 0, w, g0))
+        icon = icon.crop(icon.getbbox())
+        name = im.crop((0, g1, w, h))
+        name = name.crop(name.getbbox())
+        ih = 400
+        icon = icon.resize((int(icon.width * ih / icon.height), ih), Image.LANCZOS)
+        nh = int(ih * 0.62)
+        name = name.resize((int(name.width * nh / name.height), nh), Image.LANCZOS)
+        gap = int(ih * 0.12)
+        canvas = Image.new("RGBA", (icon.width + gap + name.width, ih), (0, 0, 0, 0))
+        canvas.alpha_composite(icon, (0, 0))
+        canvas.alpha_composite(name, (icon.width + gap, (ih - nh) // 2))
+        canvas.save(out)
+        return out
+    except Exception:
+        return None
+
+
+def _face(tb, name):
+    """文字框改字型(例：標楷體的大「售」字)"""
+    from pptx.oxml.ns import qn
+    for p in tb.text_frame.paragraphs:
+        for r in p.runs:
+            r.font.name = name
+            rpr = r._r.get_or_add_rPr()
+            for tag in ("a:latin", "a:ea", "a:cs"):
+                el = rpr.find(qn(tag))
+                if el is not None:
+                    el.set("typeface", name)
+
+
+def _kv(M, s, x, y, w, h, k, v, size, kc, vc):
+    """「標籤：值」一行(標籤藍、值黑或紅)"""
+    tb = M.text(s, x, y, w, h, f"{k}：", size, True, kc, anchor=M.MSO_ANCHOR.MIDDLE)
+    r = tb.text_frame.paragraphs[0].add_run()
+    r.text = str(v)
+    M._font(r, size, True, vc)
+    return tb
 
 
 def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, back_cover=True, sel=None, template="building"):
@@ -16,12 +221,35 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     M.SX = M.SY = 1.0
     M.FOOTER_Y = M.SH - Inches(0.27)
     W, H = M.SW, M.SH
-    L, R = Inches(0.45), W - Inches(0.45)
+    card = M.THEME == "fzt"               # 富住通原色 → 同事 DM 的米黃卡片；其它色系 → 頁首色帶
+    MG = Inches(0.28)                     # 卡片外的米黃邊
+    FOOT = Inches(0.9)                    # 卡片底部：LOGO＋頁名
+    if card:
+        L, R = MG + Inches(0.3), W - MG - Inches(0.3)
+        TOP = MG + Inches(0.32)
+        BOT = H - MG - FOOT - Inches(0.05)
+    else:
+        L, R = Inches(0.45), W - Inches(0.45)
+        TOP = Inches(1.15)                # 頁首(公版外框 1 吋)下面
+        BOT = M.FOOTER_Y - Inches(0.12)
     CW = R - L
-    TOP = Inches(1.15)                    # 頁首(公版外框 1 吋)下面
-    BOT = M.FOOTER_Y - Inches(0.12)
     tmp = M.tempfile.mkdtemp(prefix="deck_")
     deck = M.Deck(f, tmp)                 # 會依直式尺寸重組富住通外框
+    navy, red, cream = _rgb(M, NAVY), _rgb(M, RED), _rgb(M, CREAM)
+    logo_c = _logo_h(M, tmp) if card else None
+
+    def card_bg(s):
+        M.box(s, 0, 0, W, H, cream, radius=False)
+        sh = M.box(s, MG + Inches(0.05), MG + Inches(0.06), W - 2 * MG, H - 2 * MG, _rgb(M, SHADOW))
+        sh.adjustments[0] = 0.025
+        c = M.box(s, MG, MG, W - 2 * MG, H - 2 * MG, M.WHITE)
+        c.adjustments[0] = 0.025
+
+    def foot_logo(s):
+        if logo_c:
+            iw, ih = Image.open(logo_c).size
+            lh = Inches(0.46)
+            s.shapes.add_picture(logo_c, L, H - MG - FOOT + (FOOT - lh) // 2, int(lh * iw / ih), lh)
 
     def new(title=None):
         s = deck.prs.slides.add_slide(deck.blank)
@@ -29,7 +257,14 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         bg = s.background.fill
         bg.solid()
         bg.fore_color.rgb = M.BG
-        if title:
+        if title and card:
+            card_bg(s)
+            foot_logo(s)
+            M.text(s, L + Inches(3.2), H - MG - FOOT, R - L - Inches(3.2), FOOT, title, 30 if len(title) <= 7 else 24, True,
+                   navy, M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE)
+            M.text(s, W - MG - Inches(0.75), H - MG - Inches(0.3), Inches(0.6), Inches(0.26), str(deck.n), 9, False,
+                   M.INK, M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE)
+        elif title:
             if deck.frame:
                 s.shapes.add_picture(deck.frame, 0, 0, M.REAL_W, M.REAL_H)
             else:
@@ -39,6 +274,37 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                    M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE)
         return s
     deck.new = new
+
+    def figure(s, png, top, bottom, pad=Inches(0.08)):
+        """圖依實際比例放到最大(寬 CW、高到 bottom)，外框貼著圖(不留一圈空白)；回傳圖框底部 y"""
+        try:
+            iw, ih = Image.open(png).size
+        except Exception:
+            iw, ih = 1, 1
+        k = min((CW - 2 * pad) / iw, (bottom - top - 2 * pad) / ih)
+        dw, dh = int(iw * k), int(ih * k)
+        bx = L + (CW - dw - 2 * pad) // 2
+        M.box(s, bx, top, dw + 2 * pad, dh + 2 * pad, M.WHITE, M.LINE)
+        M.picture(s, png, bx + pad, top + pad, dw, dh, tmp, mode="contain", lossless=True)
+        return top + dh + 2 * pad
+
+    def fig_rows(s, png, rows, source):
+        """一頁一張圖＋下面資料欄＋最下面資料來源：圖盡量大，整組在版面上下置中"""
+        half = (len(rows) + 1) // 2
+        rh = Inches(0.56)
+        rows_h = (half * rh + Inches(0.2)) if rows else 0
+        src_y = BOT - Inches(0.3)
+        avail = src_y - Inches(0.1) - TOP
+        try:
+            iw, ih = Image.open(png).size
+        except Exception:
+            iw, ih = 1, 1
+        fh = min((CW - Inches(0.16)) * ih / iw, avail - rows_h - Inches(0.16)) + Inches(0.16)
+        top = TOP + max(0, int((avail - fh - rows_h) // 2))
+        yb = figure(s, png, top, top + int(fh))
+        if rows:
+            _grid_rows(M, s, rows, L, yb + Inches(0.2), CW, yb + Inches(0.2) + half * rh)
+        M.text(s, L, src_y, CW, Inches(0.28), source, 10, False, M.INK)
 
     roots = [r for r in (case_dir, exp) if r]
     by = {c: M.ordered([p for p in chosen if p["cat"] == c]) for c in M.CATS}
@@ -92,58 +358,137 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     phones = M.lookup_phones(f["agents"], base_dir)
 
     # ================================================================ 封面
-    M.log("製作：封面（A4 直式）")
+    style = getattr(M, "COVER_STYLE", "A")
+    style = style if style in COVER_STYLES else "A"
+    M.log(f"製作：封面（A4 直式，{COVER_STYLES[style][0]}）")
+    T = cover_texts(f, phones, show_agents)
     s = new()
-    ph = Inches(7.3)
-    img = None
-    if cover:
-        _, img = M.picture(s, cover["path"], 0, 0, W, ph, tmp)
-    else:
-        M.box(s, 0, 0, W, ph, M.SKY_DK, radius=False)
-    st = M.box(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), M.STAMP_RED)          # 紅色售/租章
-    st.adjustments[0] = 0.12
-    M.text(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), f["deal"], 54, True, M.WHITE, M.PP_ALIGN.CENTER,
-           M.MSO_ANCHOR.MIDDLE)
-    logo = M.asset(M.ASSET_LOGO)                                                                # 右上富住通 LOGO
-    if logo:
-        lw = Inches(3.3)
-        iw, ih = Image.open(logo).size
-        lh = int(lw * ih / iw)
-        M.box(s, W - lw - Inches(0.6), Inches(0.38), lw + Inches(0.3), lh + Inches(0.24),
-              M.tone(img, (0.6, 0.0, 1.0, 0.25)) if img else M.SKY_DK, alpha=0.55)
-        s.shapes.add_picture(logo, W - lw - Inches(0.45), Inches(0.5), lw, lh)
-    # 下方資訊區
-    M.box(s, 0, ph, W, H - ph, M.WHITE, radius=False)
-    M.box(s, 0, ph, W, Inches(0.09), M.SKY, radius=False)
-    y = ph + Inches(0.3)
-    M.text(s, L, y, CW, Inches(0.95), f["title"], 26 if len(f["title"]) <= 16 else 21, True, M.INK)
-    M.text(s, L, y + Inches(0.9), CW, Inches(0.4), f["door"], 16, True, M.SKY_DK)
-    M.gold(s, L, y + Inches(1.4), Inches(4.0), Inches(0.9))
-    M.text(s, L, y + Inches(1.4), Inches(4.0), Inches(0.9),
-           f"{'月租' if rent else '開價'} {f['price']} {f['price_unit']}", 28, True, M.WHITE, M.PP_ALIGN.CENTER,
-           M.MSO_ANCHOR.MIDDLE)
-    stats = [(k, v) for k, v in (("權狀坪數", f"{f['area']} 坪" if str(f.get("area", "")).strip() else ""),
-                                 ("樓層", f.get("floor")), ("面寬／深度", _short_dims(f.get("dims_show"))),
-                                 ("面臨道路", f.get("road_w")), ("格局", f.get("layout")), ("屋齡", f.get("age"))) if v][:4]
-    sx = L + Inches(4.25)
-    sw_ = R - sx
-    for i, (k, v) in enumerate(stats):
-        cx = sx + (sw_ // 2) * (i % 2)
-        cy = y + Inches(1.3) + Inches(0.58) * (i // 2)
-        M.text(s, cx, cy, sw_ // 2, Inches(0.25), k, 11, True, M.SKY_DK)
-        M.text(s, cx, cy + Inches(0.24), sw_ // 2, Inches(0.32), v, 15, True, M.INK)
-    agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in f["agents"][:3]] if show_agents else []
-    if agents:
-        M.box(s, L, H - Inches(0.95), CW, Inches(0.015), M.LINE, radius=False)
-        M.text(s, L, H - Inches(0.88), CW, Inches(0.5), "專案人員：" + "　".join(agents), 15, True, M.INK,
+    if style == "A":
+        # ---- 同事常用款：米黃框白卡片、上照片、藍色大標題、資料一行行、右下大紅售/租、左下 LOGO
+        if card:
+            card_bg(s)
+        ph = Inches(5.6)
+        if cover:
+            M.picture(s, cover["path"], L, TOP, CW, ph, tmp)
+        else:
+            M.box(s, L, TOP, CW, ph, M.SKY_DK, radius=False)
+        tc = navy if card else M.SKY_DK
+        y = TOP + ph + Inches(0.25)
+        M.text(s, L, y, CW, Inches(0.8), f["title"], 32 if len(f["title"]) <= 12 else 25, True, tc, anchor=M.MSO_ANCHOR.MIDDLE)
+        y += Inches(0.88)
+        for k, v, hot in T["rows"]:
+            _kv(M, s, L, y, CW - Inches(2.2), Inches(0.42), k, v, 17, tc, red if hot else M.INK)
+            y += Inches(0.42)
+        if T["price"]:
+            _kv(M, s, L, y + Inches(0.04), CW - Inches(2.2), Inches(0.62), T["price_label"], T["price"], 26, red, red)
+        stamp = M.text(s, R - Inches(2.2), BOT - Inches(2.55), Inches(2.3), Inches(2.5), f["deal"], 130, True, red,
+                       M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE, spacing=1.0)
+        _face(stamp, "DFKai-SB")
+        stamp.name = "deco_stamp"           # 裝飾字：放電子名片 QR 時可以讓位(add_card_qr 會拿掉)
+        if card:
+            foot_logo(s)
+            if T["agents"]:
+                M.text(s, L + Inches(2.9), H - MG - FOOT, R - L - Inches(2.9), FOOT, "\n".join(T["agents"][:2]),
+                       13, True, M.INK, M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE, spacing=1.0)
+        else:
+            if T["agents"]:
+                M.text(s, L, H - Inches(0.85), CW, Inches(0.4), "專案人員：" + "　".join(T["agents"]), 14, True, M.INK,
+                       anchor=M.MSO_ANCHOR.MIDDLE)
+            M.text(s, L, H - Inches(0.45), CW, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+    elif style == "C":
+        # ---- 滿版照片：照片撐滿整頁＋下方深色資訊卡(合成進圖片)
+        from PIL import ImageOps
+        px_w = 1800
+        px_h = int(px_w * H / W)
+        im = None
+        if cover:
+            try:
+                src = Image.open(cover["path"])
+                src.draft("RGB", (px_w, px_h))
+                im = ImageOps.exif_transpose(src).convert("RGB")
+            except Exception:
+                im = None
+        bgp = os.path.join(tmp, "cover_full.jpg")
+        cover_full_photo(im, px_w, px_h).save(bgp, quality=90)
+        s.shapes.add_picture(bgp, 0, 0, W, H)
+        st = M.box(s, Inches(0.45), Inches(0.45), Inches(1.05), Inches(1.05), M.STAMP_RED)
+        st.adjustments[0] = 0.12
+        M.text(s, Inches(0.45), Inches(0.45), Inches(1.05), Inches(1.05), f["deal"], 54, True, M.WHITE, M.PP_ALIGN.CENTER,
+               M.MSO_ANCHOR.MIDDLE)
+        logo = M.asset(M.ASSET_LOGO)                 # 白字 LOGO(上緣已壓暗)
+        if logo:
+            lw = Inches(3.2)
+            iw, ih = Image.open(logo).size
+            s.shapes.add_picture(logo, W - lw - Inches(0.5), Inches(0.55), lw, int(lw * ih / iw))
+        x0, y0 = Inches(0.45) + Inches(0.35), H - Inches(4.1) + Inches(0.25)
+        cw = W - Inches(0.9) - Inches(0.7)
+        M.text(s, x0, y0, cw, Inches(0.75), f["title"], 30 if len(f["title"]) <= 14 else 23, True, M.WHITE,
                anchor=M.MSO_ANCHOR.MIDDLE)
-    M.text(s, L, H - Inches(0.42), CW, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
-           anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, x0, y0 + Inches(0.75), cw, Inches(0.4), f.get("door") or "", 15, True, M.RGBColor(0xE6, 0xEC, 0xF5),
+               anchor=M.MSO_ANCHOR.MIDDLE)
+        if T["price"]:
+            M.text(s, x0, y0 + Inches(1.2), cw, Inches(0.7), f"{T['price_label']}　{T['price']}", 28, True, M.GOLD_HI,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+        st_ = "｜".join(f"{k} {v}" for k, v, _ in T["rows"] if k != "地址")[:60]
+        M.text(s, x0, y0 + Inches(1.95), cw, Inches(0.42), st_, 14, True, M.WHITE, anchor=M.MSO_ANCHOR.MIDDLE)
+        if T["agents"]:
+            M.text(s, x0, y0 + Inches(2.5), cw, Inches(0.42), "專案人員：" + "　".join(T["agents"]), 14, True, M.WHITE,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, x0, y0 + Inches(2.95), cw, Inches(0.32), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True,
+               M.RGBColor(0xC8, 0xD3, 0xE3), anchor=M.MSO_ANCHOR.MIDDLE)
+    else:
+        # ---- B 上照片下資訊(原本的直式封面)
+        ph = Inches(7.3)
+        img = None
+        if cover:
+            _, img = M.picture(s, cover["path"], 0, 0, W, ph, tmp)
+        else:
+            M.box(s, 0, 0, W, ph, M.SKY_DK, radius=False)
+        st = M.box(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), M.STAMP_RED)          # 紅色售/租章
+        st.adjustments[0] = 0.12
+        M.text(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), f["deal"], 54, True, M.WHITE, M.PP_ALIGN.CENTER,
+               M.MSO_ANCHOR.MIDDLE)
+        logo = M.asset(M.ASSET_LOGO)                                                                # 右上富住通 LOGO
+        if logo:
+            lw = Inches(3.3)
+            iw, ih = Image.open(logo).size
+            lh = int(lw * ih / iw)
+            M.box(s, W - lw - Inches(0.6), Inches(0.38), lw + Inches(0.3), lh + Inches(0.24),
+                  M.tone(img, (0.6, 0.0, 1.0, 0.25)) if img else M.SKY_DK, alpha=0.55)
+            s.shapes.add_picture(logo, W - lw - Inches(0.45), Inches(0.5), lw, lh)
+        # 下方資訊區
+        L0, CW0 = Inches(0.45), W - Inches(0.9)
+        M.box(s, 0, ph, W, H - ph, M.WHITE, radius=False)
+        M.box(s, 0, ph, W, Inches(0.09), M.SKY, radius=False)
+        y = ph + Inches(0.3)
+        M.text(s, L0, y, CW0, Inches(0.95), f["title"], 26 if len(f["title"]) <= 16 else 21, True, M.INK)
+        M.text(s, L0, y + Inches(0.9), CW0, Inches(0.4), f["door"], 16, True, M.SKY_DK)
+        M.gold(s, L0, y + Inches(1.4), Inches(4.0), Inches(0.9))
+        M.text(s, L0, y + Inches(1.4), Inches(4.0), Inches(0.9),
+               f"{'月租' if rent else '開價'} {f['price']} {f['price_unit']}", 28, True, M.WHITE, M.PP_ALIGN.CENTER,
+               M.MSO_ANCHOR.MIDDLE)
+        stats = [(k, v) for k, v in (("權狀坪數", f"{f['area']} 坪" if str(f.get("area", "")).strip() else ""),
+                                     ("樓層", f.get("floor")), ("面寬／深度", _short_dims(f.get("dims_show"))),
+                                     ("面臨道路", f.get("road_w")), ("格局", f.get("layout")), ("屋齡", f.get("age"))) if v][:4]
+        sx = L0 + Inches(4.25)
+        sw_ = W - L0 - sx
+        for i, (k, v) in enumerate(stats):
+            cx = sx + (sw_ // 2) * (i % 2)
+            cy = y + Inches(1.3) + Inches(0.58) * (i // 2)
+            M.text(s, cx, cy, sw_ // 2, Inches(0.25), k, 11, True, M.SKY_DK)
+            M.text(s, cx, cy + Inches(0.24), sw_ // 2, Inches(0.32), v, 15, True, M.INK)
+        if T["agents"]:
+            M.box(s, L0, H - Inches(0.95), CW0, Inches(0.015), M.LINE, radius=False)
+            M.text(s, L0, H - Inches(0.88), CW0, Inches(0.5), "專案人員：" + "　".join(T["agents"]), 15, True, M.INK,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, L0, H - Inches(0.42), CW0, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
+               anchor=M.MSO_ANCHOR.MIDDLE)
 
     # ================================================================ 物件資料
     if M.sel_on(sel, "overview"):
         M.log("製作：物件資料")
-        s = new("物件資料")
+        s = new("物件介紹" if card else "物件資料")
         alt = [(k, v) for k, v in (("格局", f.get("layout")), ("面臨道路", f.get("road_w")), ("土地坪數",
                f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""), ("使用分區", f.get("zone"))) if str(v or "").strip()]
         cards = [(f["price_label"], f["price"], f["price_unit"]), ("權狀坪數", f["area"], "坪"),
@@ -185,7 +530,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             M.text(s, cx + Inches(1.25), cy, CW // 2 - Inches(1.5), rh, str(v), 15 if len(str(v)) <= 11 else 12, True,
                    M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
         yy += rh * half + Inches(0.4)
-        M.text(s, L, yy, CW, Inches(0.42), "物件特色", 18, True, M.SKY_DK)
+        M.text(s, L, yy, CW, Inches(0.42), "訴求重點" if card else "物件特色", 18, True, navy if card else M.SKY_DK)
         yy += Inches(0.5)
         each = min(Inches(0.95), (BOT - yy) // max(1, len(pts)))
         for i, p_ in enumerate(pts):
@@ -204,32 +549,40 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         fl = sorted(f["floors"], key=lambda x: M._floor_order(x[0]), reverse=True)
         fl.sort(key=lambda x: M._floor_tag(x[0]))
         vmax = max(v for _, v in fl)
-        rh = min(Inches(1.35), Inches(6.2) // len(fl))
-        for i, (k, v) in enumerate(fl):
-            yy = TOP + Inches(0.1) + rh * i
-            M.box(s, L, yy + Inches(0.08), Inches(1.6), rh - Inches(0.16), M.PANEL, M.SKY)
-            M.text(s, L, yy + Inches(0.08), Inches(1.6), rh - Inches(0.16), k, 15 if M._floor_tag(k) else 20, True, M.SKY_DK, M.PP_ALIGN.CENTER,
-                   M.MSO_ANCHOR.MIDDLE)
-            bw = int((CW - Inches(3.4)) * v / vmax)
-            M.box(s, L + Inches(1.75), yy + Inches(0.2), max(bw, Inches(0.2)), rh - Inches(0.4), M.SKY)
-            M.text(s, L + Inches(1.9) + bw, yy, Inches(1.5), rh, f"{v:g} 坪", 20, True, M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
-        yy = TOP + Inches(0.2) + rh * len(fl)
-        M.gold(s, L, yy, CW, Inches(0.75))
-        M.text(s, L + Inches(0.3), yy, CW, Inches(0.75), f"權狀合計　{f['area']} 坪", 22, True, M.WHITE,
-               anchor=M.MSO_ANCHOR.MIDDLE)
         info = [(k, v) for k, v in (("總樓層", f"地上 {f['above']} 層" + (f"・地下 {f['below']} 層" if f.get("below") else "")
                                      if f.get("above") else ""), ("建築結構", f.get("struct")),
                                     ("竣工", re.sub(r"(?<=[國年月])0+(?=\d)", "", str(f.get("built") or ""))),
-                                    ("格局", f.get("layout"))) if str(v or "").strip()]
-        yy += Inches(0.95)
-        info = info + [(k, v) for k, v in (("面寬／深度", _short_dims(f.get("dims_show"))), ("面臨道路", f.get("road_w")),
-                                           ("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""))
-                       if str(v or "").strip()]
-        ih = min(Inches(0.7), (BOT - yy) // max(1, len(info)))
+                                    ("格局", f.get("layout")), ("面寬／深度", _short_dims(f.get("dims_show"))),
+                                    ("面臨道路", f.get("road_w")),
+                                    ("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else "")) if str(v or "").strip()]
+        # 12-02 使用者：下半頁空白 → 樓層長條、權狀合計、明細依頁高放大，整組上下置中
+        avail = BOT - TOP - Inches(0.1)
+        rh = min(Inches(1.7), int(avail * 0.5) // len(fl))
+        gh = Inches(0.85)
+        ih = min(Inches(0.95), (avail - rh * len(fl) - gh - Inches(0.5)) // max(1, len(info)))
+        total = rh * len(fl) + Inches(0.25) + gh + Inches(0.3) + ih * len(info)
+        yy = TOP + max(0, (avail - total) // 2)
+        big = rh >= Inches(1.2)
+        for k, v in fl:
+            M.box(s, L, yy + Inches(0.08), Inches(1.8), rh - Inches(0.16), M.PANEL, M.SKY)
+            M.text(s, L, yy + Inches(0.08), Inches(1.8), rh - Inches(0.16), k, (17 if big else 15) if M._floor_tag(k) else
+                   (26 if big else 20), True, M.SKY_DK, M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
+            bw = int((CW - Inches(3.7)) * v / vmax)
+            M.box(s, L + Inches(1.95), yy + Inches(0.22), max(bw, Inches(0.2)), rh - Inches(0.44), M.SKY)
+            M.text(s, L + Inches(2.1) + bw, yy, Inches(1.6), rh, f"{v:g} 坪", 24 if big else 20, True, M.INK,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+            yy += rh
+        yy += Inches(0.25)
+        M.gold(s, L, yy, CW, gh)
+        M.text(s, L + Inches(0.3), yy, CW, gh, f"權狀合計　{f['area']} 坪", 24, True, M.WHITE, anchor=M.MSO_ANCHOR.MIDDLE)
+        yy += gh + Inches(0.3)
+        big = ih >= Inches(0.8)
         for k, v in info:
-            M.box(s, L, yy, CW, ih - Inches(0.08), M.WHITE, M.LINE)
-            M.text(s, L + Inches(0.25), yy, Inches(1.6), ih - Inches(0.08), k, 15, True, M.SKY_DK, anchor=M.MSO_ANCHOR.MIDDLE)
-            M.text(s, L + Inches(1.9), yy, CW - Inches(2.1), ih - Inches(0.08), str(v), 17, True, M.INK,
+            M.box(s, L, yy, CW, ih - Inches(0.1), M.WHITE, M.LINE)
+            M.box(s, L, yy, Inches(0.1), ih - Inches(0.1), M.SKY, radius=False)
+            M.text(s, L + Inches(0.3), yy, Inches(1.9), ih - Inches(0.1), k, 17 if big else 15, True, M.SKY_DK,
+                   anchor=M.MSO_ANCHOR.MIDDLE)
+            M.text(s, L + Inches(2.2), yy, CW - Inches(2.4), ih - Inches(0.1), str(v), 20 if big else 17, True, M.INK,
                    anchor=M.MSO_ANCHOR.MIDDLE)
             yy += ih
 
@@ -274,25 +627,16 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         M.log("製作：地籍圖")
         s = new("地籍圖")
         png = M.pdf_region_png(src, tmp, M.cadastral_clip, "cadastral")
-        ih_ = Inches(6.9)
-        M.box(s, L, TOP, CW, ih_, M.WHITE, M.LINE)
-        M.picture(s, png, L + Inches(0.08), TOP + Inches(0.08), CW - Inches(0.16), ih_ - Inches(0.16), tmp,
-                  mode="contain", lossless=True)
         rows = [(k, v) for k, v in (("地段地號", f.get("lots")), ("使用分區", f.get("zone")), ("建蔽／容積", f.get("bcr_far")),
                                     ("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""),
                                     ("面寬／深度", f.get("dims_show")), ("比例尺", M.cadastral_scale(src))) if str(v or "").strip()]
-        _grid_rows(M, s, rows, L, TOP + ih_ + Inches(0.2), CW, BOT - Inches(0.35))
-        M.text(s, L, BOT - Inches(0.3), CW, Inches(0.28), "資料來源：地政事務所地籍圖謄本", 10, False, M.INK)
+        fig_rows(s, png, rows, "資料來源：地政事務所地籍圖謄本")
 
     # ================================================================ 土地使用分區證明(正式證明書整張放，下面大字列分區)
     for src in M.sel_paths(sel, "zcert", M.zcert_files(roots)):
         M.log("製作：土地使用分區證明")
-        s = new("土地使用分區證明")
+        s = new("使用分區證明" if card else "土地使用分區證明")
         png = M.pdf_region_png(src, tmp, lambda pg: None, "zcert")
-        ih_ = Inches(7.4)
-        M.box(s, L, TOP, CW, ih_, M.WHITE, M.LINE)
-        M.picture(s, png, L + Inches(0.08), TOP + Inches(0.08), CW - Inches(0.16), ih_ - Inches(0.16), tmp,
-                  mode="contain", lossless=True)
         try:
             zi = M.zcert_info(src)
         except Exception:
@@ -300,30 +644,24 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         rows = [(f"{sec}{lot}", zone) for sec, lot, zone in zi["rows"][:6]]
         if zi.get("until"):
             rows.append(("有效期限", f"至民國 {zi['until']}"))
-        _grid_rows(M, s, rows, L, TOP + ih_ + Inches(0.2), CW, BOT - Inches(0.35))
-        M.text(s, L, BOT - Inches(0.3), CW, Inches(0.28),
-               f"資料來源：{zi.get('org') or '主管機關'} 土地使用分區證明書（電子證明，可掃 QR-code 驗證）", 10, False, M.INK)
+        fig_rows(s, png, rows,
+                 f"資料來源：{zi.get('org') or '主管機關'} 土地使用分區證明書（電子證明，可掃 QR-code 驗證）")
 
     # ================================================================ 建物測量成果圖
     for i, src in enumerate(plans):
         M.log("製作：建物測量成果圖")
-        s = new("建物測量成果圖" + ("（續）" if i else ""))
+        s = new(("成果圖" if card else "建物測量成果圖") + ("（續）" if i else ""))
         png = M.pdf_region_png(src, tmp, M.plan_clip, "plan") if src.lower().endswith(".pdf") else M.image_plan_png(src, tmp)
-        ih_ = Inches(6.6)
-        M.box(s, L, TOP, CW, ih_, M.WHITE, M.LINE)
-        M.picture(s, png, L + Inches(0.08), TOP + Inches(0.08), CW - Inches(0.16), ih_ - Inches(0.16), tmp,
-                  mode="contain", lossless=True)
         rows = [(k, f"{v} 坪") for k, v in (("主建物", f["main"]), ("附屬建物", f["attach"]), ("公共設施", f["public"]))
                 if str(v).strip() and not M._zero(v)]
         rows += [(k, f"{v:g} 坪") for k, v in (f.get("floors") or [])[:6]] if len(f.get("floors") or []) > 1 else []
         rows.append(("權狀合計", f"{f['area']} 坪"))
-        _grid_rows(M, s, rows, L, TOP + ih_ + Inches(0.2), CW, BOT - Inches(0.35))
-        M.text(s, L, BOT - Inches(0.3), CW, Inches(0.28), "資料來源：地政事務所建物測量成果圖", 10, False, M.INK)
+        fig_rows(s, png, rows, "資料來源：地政事務所建物測量成果圖")
 
     # ================================================================ 格局平面圖
     for i, src in enumerate(layouts[:4]):
         M.log(f"製作：格局平面圖（{os.path.basename(src)}）")
-        s = new("格局平面圖" + ("（續）" if i else ""))
+        s = new(("平面圖" if card else "格局平面圖") + ("（續）" if i else ""))
         if src.lower().endswith(".pdf"):
             import fitz
             doc = fitz.open(src)
@@ -332,21 +670,24 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             doc.close()
         else:
             png = src
-        M.box(s, L, TOP, CW, BOT - TOP - Inches(0.45), M.WHITE, M.LINE)
-        M.picture(s, png, L + Inches(0.1), TOP + Inches(0.1), CW - Inches(0.2), BOT - TOP - Inches(0.65), tmp,
-                  mode="contain", lossless=True)
-        M.text(s, L, BOT - Inches(0.35), CW, Inches(0.3), "平面圖為示意，實際以現況及權狀為準", 11, False, M.INK)
+        fig_rows(s, png, [], "平面圖為示意，實際以現況及權狀為準")
 
     # ================================================================ 照片頁
     M.log("製作：照片頁")
-    pages = M.photo_pages_for(template)
-    for title, cats, cap in pages:
+    gap = Inches(0.16)
+    ph_h = BOT - TOP
+
+    def fill_of(items):
+        return M.smart_layout([p["ar"] if "ar" in p else M.photo_ar(p["path"]) for p in items], L, TOP, CW, ph_h, gap, maxg=3)[1]
+    groups = []
+    for title, cats, cap in M.photo_pages_for(template):
         items = M.ordered([p for p in chosen if p["cat"] in cats])
         if cover in items and len(items) > 1:
             items = [p for p in items if p is not cover] + [cover]
-        for k, chunk in enumerate(_photo_pages(items, CW, BOT - TOP)):
-            s = new(title + ("（續）" if k else ""))
-            _draw_photos(M, s, chunk, L, TOP, CW, BOT - TOP, tmp)
+        groups.append((title, items, None, cap))
+    for title, items, _ in M.photo_chunks(groups, fill=fill_of, lonely=0.8):
+        s = new(_photo_title(title) if card else title)
+        _draw_photos(M, s, items, L, TOP, CW, ph_h, gap, tmp)
 
     # ================================================================ 市場行情
     for p in M.sel_paths(sel, "market", M.market_default(roots, rent)):
@@ -363,7 +704,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         M.log(f"製作：市場行情（{os.path.basename(p)}）")
         s = new("市場行情")
         iw, ih = Image.open(img_m).size
-        dh = min(int(CW * ih / iw), Inches(7.4))
+        dh = min(int(CW * ih / iw), BOT - TOP - Inches(1.8))
         M.box(s, L, TOP, CW, dh + Inches(0.16), M.WHITE, M.LINE)
         M.picture(s, img_m, L + Inches(0.08), TOP + Inches(0.08), CW - Inches(0.16), dh, tmp, mode="contain")
         yy = TOP + dh + Inches(0.35)
@@ -385,8 +726,11 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     if back_cover:
         M.log("製作：封底")
         s = new()
-        M.box(s, 0, 0, W, H, M.WHITE, radius=False)
-        M.gold(s, 0, H - Inches(0.35), W, Inches(0.35), radius=False)
+        if card:
+            card_bg(s)
+        else:
+            M.box(s, 0, 0, W, H, M.WHITE, radius=False)
+            M.gold(s, 0, H - Inches(0.35), W, Inches(0.35), radius=False)
         lv = M.asset(M.ASSET_LOGO_V)
         if lv:
             iw, ih = Image.open(lv).size
@@ -398,18 +742,24 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             iw, ih = Image.open(fl_).size
             ww = Inches(3.8)
             s.shapes.add_picture(fl_, (W - ww) // 2, Inches(5.7), ww, int(ww * ih / iw))
-        M.text(s, L, Inches(7.0), CW, Inches(0.6), f"{M.COMPANY}　{M.COMPANY_TEL}", 22, True, M.SKY_DK,
+        M.text(s, L, Inches(7.0), CW, Inches(0.6), f"{M.COMPANY}　{M.COMPANY_TEL}", 22, True, navy if card else M.SKY_DK,
                M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
         ag = [(nm, phones.get(nm, "")) for nm in f["agents"][:3]] if show_agents else []
         for i, (nm, ph_) in enumerate(ag):
             M.text(s, L, Inches(7.9) + Inches(0.55) * i, CW, Inches(0.5), f"{nm}　{ph_}", 18, True, M.INK,
                    M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
-        M.text(s, L, Inches(9.8), CW, Inches(0.5), f"{f['title']}　｜　{f['door']}", 13, True, M.SKY_DK,
+        M.text(s, L, Inches(9.8), CW, Inches(0.5), f"{f['title']}　｜　{f['door']}", 13, True, navy if card else M.SKY_DK,
                M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
 
     M.unique_shape_ids(deck.prs)
     deck.prs.save(out_path)
     return deck.n
+
+
+def _photo_title(t):
+    """卡片版右下頁名要短：「室內精選｜客餐廳／臥室」→「客餐廳／臥室」(大類名稱放不下)"""
+    parts = [x.split("｜", 1)[-1] for x in t.split("／")]
+    return "／".join(parts)
 
 
 def _short_dims(s):
@@ -440,79 +790,19 @@ def _grid_rows(M, s, rows, x, y, w, bottom):
                M.WHITE if last else M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
 
 
-def _is_portrait(p):
-    from PIL import Image
-    try:
-        im = Image.open(p["path"])
-        w, h = im.size
-        try:
-            o = im.getexif().get(274)
-            if o in (5, 6, 7, 8):
-                w, h = h, w
-        except Exception:
-            pass
-        return h > w
-    except Exception:
-        return False
-
-
-def _photo_pages(items, w, h):
-    """照片分頁：直式兩張一列(列高＝半寬×4/3)、橫式一張一列(列高＝寬×2/3)；依高度一頁塞到放不下為止"""
+def _draw_photos(M, s, items, x, y, w, h, gap, tmp):
+    """照片依直橫比例智慧排(跟橫式同一套；A4 直式可排三排)；放不滿鋪模糊背景；左下角小標籤"""
     from pptx.util import Inches
-    gap = Inches(0.16)
-    rows, pend = [], []
-    for p in items:
-        if _is_portrait(p):
-            pend.append(p)
-            if len(pend) == 2:
-                rows.append(pend)
-                pend = []
-        else:
-            rows.append([p])
-    if pend:
-        rows.append(pend)
-    nat = lambda r: int(((w - gap) / 2) * 4 / 3) if len(r) == 2 or _is_portrait(r[0]) else int(w * 2 / 3)
-    pages, cur, used = [], [], 0
-    for r in rows:
-        need = nat(r) + (gap if cur else 0)
-        if cur and used + need > h * 1.08:
-            pages.append(cur)
-            cur, used = [], 0
-            need = nat(r)
-        cur.append(r)
-        used += need
-    if cur:
-        pages.append(cur)
-    return pages
-
-
-def _draw_photos(M, s, rows, x, y, w, h, tmp):
-    from pptx.util import Inches
-    gap = Inches(0.16)
-    nat = [int(((w - gap) / 2) * 4 / 3) if len(r) == 2 or _is_portrait(r[0]) else int(w * 2 / 3) for r in rows]
-    k = (h - gap * (len(rows) - 1)) / sum(nat)          # 依頁高等比例放大/縮小(照片比例不太變形)
-    # 放大上限：一般 1.25 倍；只剩一張直式 → 撐滿整頁；只剩一列兩張直式 → 1.6 倍(不要留一大片空白)
-    if len(rows) == 1 and len(rows[0]) == 1 and _is_portrait(rows[0][0]):
-        k = min(k, (w * 4 / 3) / nat[0], h / nat[0])
-    elif len(rows) == 1 and len(rows[0]) == 2:
-        k = min(k, 1.6)
-    else:
-        k = min(k, 1.25)
-    tot = sum(int(n_ * k) for n_ in nat) + gap * (len(rows) - 1)
-    cy = y + max(0, (h - tot) // 2)                      # 放不滿就上下置中
-    for r_i, row in enumerate(rows):
-        rh = int(nat[r_i] * k)
-        single_portrait = len(row) == 1 and _is_portrait(row[0])
-        cw = (w - gap * (len(row) - 1)) // len(row) if not single_portrait else int(rh * 3 / 4)
-        x0 = x + (w - cw) // 2 if single_portrait else x
-        for c_i, p in enumerate(row):
-            cx = x0 + (cw + gap) * c_i
-            _, img = M.picture(s, p["path"], cx, cy, cw, rh, tmp)
-            cap = p["cap"] if "cap" in p else M.caption_of(p)
-            if cap:
-                bh = Inches(0.38)
-                bw = min(Inches(0.3) + M._text_w(cap, 13), cw - Inches(0.3))
-                bx, by = cx + Inches(0.12), cy + rh - bh - Inches(0.12)
-                M.box(s, bx, by, bw, bh, M.tone(img, (0.0, 0.75, 0.5, 1.0)), alpha=0.68)
-                M.text(s, bx + Inches(0.1), by, bw - Inches(0.15), bh, cap, 13, True, M.WHITE, anchor=M.MSO_ANCHOR.MIDDLE)
-        cy += rh + gap
+    items = items[:4]
+    cells, fill = M.smart_layout([M.photo_ar(p["path"]) for p in items], x, y, w, h, gap, maxg=3)
+    if fill < M.BLUR_FILL:
+        M.blur_backdrop(s, items[0]["path"], x, y, w, h, tmp)
+    for p, (cx, cy, cw, rh) in zip(items, cells):
+        _, img = M.picture(s, p["path"], cx, cy, cw, rh, tmp)
+        cap = p["cap"] if "cap" in p else M.caption_of(p)
+        if cap:
+            bh = Inches(0.38)
+            bw = min(Inches(0.3) + M._text_w(cap, 13), cw - Inches(0.3))
+            bx, by = cx + Inches(0.12), cy + rh - bh - Inches(0.12)
+            M.box(s, bx, by, bw, bh, M.tone(img, (0.0, 0.75, 0.5, 1.0)), alpha=0.68)
+            M.text(s, bx + Inches(0.1), by, bw - Inches(0.15), bh, cap, 13, True, M.WHITE, anchor=M.MSO_ANCHOR.MIDDLE)

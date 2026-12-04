@@ -105,14 +105,14 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     if notes and M.sel_on(sel, "notes"):
         M.log("製作：" + ("現況說明" if farm else "利多消息")); notes_slide(M, deck, C, f, notes, farm)
     M.log("製作：照片頁")
+    groups = []
     for title, cats, cap in M.LAND_PHOTO_PAGES:
         items = M.ordered([p for p in chosen if p["cat"] in cats])
         if items and cover in items and len(items) > 1:
             items = [p for p in items if p is not cover] + [cover]
-        start = 0
-        for k, n in enumerate(M.split_pages(len(items), cap)):
-            M.slide_photos(deck, title + ("（續）" if k else ""), items[start:start + n])
-            start += n
+        groups.append((title, items, None, cap))
+    for title, items, _ in M.photo_chunks(groups):     # 太多平均分頁、太少相鄰兩類合一頁(12-02)
+        M.slide_photos(deck, title, items)
     M.market_slides(deck, f, M.sel_paths(sel, "market", M.market_default(roots, f["deal"] == "租")), tmp)
     M.log("製作：聯絡資訊"); contact(M, deck, C, f, phones, show_agents, kind)
     M.unique_shape_ids(deck.prs)

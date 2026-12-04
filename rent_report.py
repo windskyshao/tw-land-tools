@@ -1364,6 +1364,7 @@ def run_dialog(case_dir, v, notes, template_path):
             big_dialog("產生失敗", str(e))
             return
         result["ok"], result["path"] = True, path
+        _stamp(case_dir, "申報書")
         print(f"[完成] 已產生：{path}", flush=True)
         open_pdf(path)
         paint_foot()                    # 視窗留著：要改就直接改再按「重新產生」，沒問題就按「完成，關閉」
@@ -1459,6 +1460,15 @@ def gather_with_progress(case_dir, lease_path=None):
     return out["r"]
 
 
+def _stamp(case_dir, kind):
+    """12-03：記下這份是用哪一版物件資料做的(物件資料之後改了，主程式會提醒要重做)"""
+    try:
+        import data_stamp
+        data_stamp.mark(case_dir, kind)
+    except Exception:
+        pass
+
+
 def main():
     global _settings_dir
     ap = argparse.ArgumentParser()
@@ -1483,6 +1493,7 @@ def main():
         v["衍生費用"] = {"管理費"} if v.get("含管理費") else set()
         path = a.out or output_path(case_dir, v)
         build_pdf(v, template, path)
+        _stamp(case_dir, "申報書")
         print(f"[完成] {path}")
         return 0
     lease = None

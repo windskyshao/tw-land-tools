@@ -110,14 +110,14 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     for i, src in enumerate(layouts[:6]):
         M.log(f"製作：格局平面圖（{os.path.basename(src)}）"); M.slide_layout(deck, src, cont=i > 0)
     M.log("製作：照片頁")
+    groups = []
     for title, cats, cap in M.photo_pages_for(kind):
         items = M.ordered([p for p in chosen if p["cat"] in cats])
         if items and cover in items and len(items) > 1:
             items = [p for p in items if p is not cover] + [cover]      # 封面那張放最後，避免一翻開又看到
-        start = 0
-        for k, n in enumerate(M.split_pages(len(items), cap)):
-            M.slide_photos(deck, title + ("（續）" if k else ""), items[start:start + n])
-            start += n
+        groups.append((title, items, None, cap))
+    for title, items, _ in M.photo_chunks(groups):     # 太多平均分頁、太少相鄰兩類合一頁(12-02)
+        M.slide_photos(deck, title, items)
     M.market_slides(deck, f, M.sel_paths(sel, "market", M.market_default(roots, f["deal"] == "租")), tmp)
     M.log("製作：聯絡資訊"); contact(M, deck, C, f, phones, show_agents)
     M.unique_shape_ids(deck.prs)
@@ -465,12 +465,26 @@ def floors_slide(M, deck, C, f):
     rows = [(k, v, True) for k, v in fl]
     # 不在本建號的樓層(例：一樓、地下室另有登記)也畫出來(灰色)，整棟看起來才完整
     cn = "一二三四五六七八九十"
+    # 12-03：大樓(例：14 樓的一戶)只登記一層 → 其他十幾層一層一列會擠爆(長條高度算成負的，整份轉不出 PDF)
+    #   → 連續 3 層以上不在本建號的，併成一列「1～14層」
+    runs = []
     for n in missing:
-        rows.append((f"{cn[n - 1] if n <= 10 else n}層", 0, False))
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    for a, b in runs:
+        if b - a >= 2:
+            rows.append((f"{a}～{b}層", 0, False, b))
+        else:
+            rows += [(f"{cn[n - 1] if n <= 10 else n}層", 0, False, None) for n in range(a, b + 1)]
+    rows = [r if len(r) == 4 else r + (None,) for r in rows]
     if f.get("below") and not any("地下" in k for k, _ in fl):
-        rows.append(("地下層", 0, False))
-    rows.sort(key=lambda r: M._floor_order(r[0]), reverse=True)        # 高樓層在上，像一棟樓
+        rows.append(("地下層", 0, False, None))
+    _ord = lambda r: M._floor_order(f"{r[3]}層") if r[3] else M._floor_order(r[0])
+    rows.sort(key=_ord, reverse=True)                                   # 高樓層在上，像一棟樓
     rows.sort(key=lambda r: M._floor_tag(r[0]))                        # 兩棟一起賣：同一門牌排在一起
+    rows = [r[:3] for r in rows]
     lx, lw = Inches(0.5), Inches(8.3)
     top = Inches(1.35)
     avail = M.FOOTER_Y - Inches(0.9) - top
@@ -485,12 +499,14 @@ def floors_slide(M, deck, C, f):
     rh = min(Inches(2.6), avail // max(1, len(rows)))
     big = rh / Inches(0.85)
     fs = int(min(26, max(17, 17 * big ** 0.5)))
-    bh = min(Inches(0.9), rh - Inches(0.32))
+    if rh < Inches(0.6):                                                 # 列很矮：字跟著縮(最小 11)
+        fs = max(11, min(fs, int(rh / 12700 * 0.5)))
+    bh = min(Inches(0.9), max(rh - Inches(0.32), int(rh * 0.5)))         # 長條高度不能變負的
     vmax = max([v for _, v, _ in rows] + [0])
     for i, (k, v, ok) in enumerate(rows):
         y = top + rh * i
         M.box(s, lx, y + Inches(0.06), lbw, rh - Inches(0.12), C["panel"] if ok else C["white"], C["amber"] if ok else C["line"])
-        M.text(s, lx, y + Inches(0.06), lbw, rh - Inches(0.12), k, min(fs, 15) if tagged else fs, True, C["amber_dk"] if ok else C["light"],
+        M.text(s, lx, y + Inches(0.06), lbw, rh - Inches(0.12), k, min(fs, 15) if tagged else (min(fs, 18) if "～" in k else fs), True, C["amber_dk"] if ok else C["light"],
                PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
         if not ok:
             M.text(s, bx, y, lw - Inches(1.9), rh, "不在本建號登記範圍", 14, True, C["grey"], anchor=MSO_ANCHOR.MIDDLE)
@@ -501,7 +517,8 @@ def floors_slide(M, deck, C, f):
                anchor=MSO_ANCHOR.MIDDLE)
     note = []
     if missing:
-        note.append("、".join(f"{n} 樓" for n in missing) + " 不在本建號登記範圍")
+        note.append("、".join(f"{a}～{b} 樓" if b - a >= 2 else "、".join(f"{n} 樓" for n in range(a, b + 1))
+                              for a, b in runs) + " 不在本建號登記範圍")
     if f.get("below"):
         if not any("地下" in k for k, _ in fl):
             note.append(f"地下 {f['below']} 層不在本建號登記範圍")

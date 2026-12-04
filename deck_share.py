@@ -27,7 +27,10 @@ BR = " ⏎ "            # 多行的 FAIL/WARN 換行改成這個(主程式一行
 def say(t):
     if t[:5] in ("FAIL:", "WARN:"):
         t = t.replace("\n", BR)
-    print(t, flush=True)
+    try:
+        print(t, flush=True)
+    except UnicodeEncodeError:                 # 主控台是 cp950(印不出 ⏎ 等字)→ 換成印得出的
+        print(t.replace(BR, " / ").encode("cp950", "replace").decode("cp950"), flush=True)
 
 
 def fmt_phone(ph):
@@ -50,7 +53,9 @@ def personal_decks(folder):
     out = []
     deck = os.path.join(folder, "7.行銷簡報")
     # 12-02 實測：12-01 中途試做的版本放在 7.行銷簡報\正式版\(後來才改成放本層) → 也要找，不然說找不到個人版
-    for d in (deck, os.path.join(deck, "個人版"), os.path.join(deck, "正式版"), folder):
+    # 12-03 新結構：7.行銷簡報\<版面>\X_不動產行銷報告_<版面>-個人版.pptx
+    tag_dirs = [os.path.join(deck, t) for t in ("A4橫式", "16：9", "A4直式")]
+    for d in tag_dirs + [deck, os.path.join(deck, "個人版"), os.path.join(deck, "正式版"), folder]:
         for p in glob.glob(os.path.join(glob.escape(d), "*不動產行銷報告*.pptx")):
             b = os.path.basename(p)
             if b.startswith("~$") or "-分享版" in b or "-給" in b:
@@ -71,6 +76,28 @@ def find_personal_deck(folder, base_dir=""):
         pass
     cands = [p for r in roots for p in personal_decks(r)]
     return max(cands, key=os.path.getmtime) if cands else None
+
+
+def latest_per_page(folder, base_dir=""):
+    """12-02：一次可做好幾種版面(檔名有 _A4橫式/_16比9/_A4直式)→ 每種版面各取最新一份，都分享給同事；
+    有加版面字樣的就不用以前沒加的舊檔"""
+    roots = [folder]
+    try:
+        import marketing_deck as MD
+        exp = MD.find_export_dir(folder, base_dir or os.path.dirname(folder))
+        if exp and os.path.normcase(os.path.abspath(exp)) != os.path.normcase(os.path.abspath(folder)):
+            roots.append(exp)
+        tag_of = MD.file_tag
+    except Exception:
+        tag_of = lambda p: None
+    best = {}
+    for p in (p for r in roots for p in personal_decks(r)):
+        t = tag_of(p)
+        if t not in best or os.path.getmtime(p) > os.path.getmtime(best[t]):
+            best[t] = p
+    if any(t for t in best):
+        best.pop(None, None)
+    return sorted(best.values(), key=os.path.basename)
 
 
 def _tidy(t):
@@ -128,6 +155,10 @@ def replace_in_pptx(src, dst, olds, new):
     from pptx import Presentation
     prs = Presentation(src)
     total = 0
+    for slide in prs.slides:                 # 📇 12-03：個人版的電子名片 QR 是你的，給同事的要拿掉(不然客戶掃到的是你)
+        for sh in list(slide.shapes):
+            if sh.name == "card_qr":
+                sh._element.getparent().remove(sh._element)
     for slide in prs.slides:
         for tf in _text_frames(slide.shapes):
             for para in tf.paragraphs:
@@ -165,8 +196,8 @@ def main(argv):
     except FileNotFoundError:
         say("FAIL:這個案件還沒有物件資料（請先在物件編輯器填好、存檔）")
         return 1
-    src = find_personal_deck(a.folder, a.base_dir)
-    if not src:
+    srcs = latest_per_page(a.folder, a.base_dir)
+    if not srcs:
         say("FAIL:找不到個人版行銷簡報。\n請先按「🎞 行銷簡報」做一份（要勾「放業務人員」），再按分享給同事。")
         return 1
     names = [x for x in (d.get("承辦人列表") or []) if x][:3]
@@ -182,42 +213,49 @@ def main(argv):
     new = (a.name.strip(), fmt_phone(a.phone))
     out_dir = out_dir_for(a.folder, new[0])
     os.makedirs(out_dir, exist_ok=True)
-    stem = os.path.splitext(os.path.basename(src))[0]
-    stem = re.sub(r"_\d{4}_\d{4}$", "", stem)            # 舊檔被開著時加過的時間
-    dst = os.path.join(out_dir, f"{stem}-給{safe_name(new[0])}.pptx")
-    try:
-        n = replace_in_pptx(src, dst, olds, new)
-    except PermissionError:
-        say(f"FAIL:{os.path.basename(dst)} 正被 PowerPoint 打開，請先關掉再按一次")
-        return 1
-    if not n:
+    made = 0
+    for src in srcs:                                     # 每種版面各做一份
+        stem = os.path.splitext(os.path.basename(src))[0]
+        stem = re.sub(r"-個人版$", "", stem)              # 12-03 個人版檔名結尾有「-個人版」，給同事的換成「-給某某」
+        stem = re.sub(r"_\d{4}_\d{4}$", "", stem)        # 舊檔被開著時加過的時間
+        dst = os.path.join(out_dir, f"{stem}-給{safe_name(new[0])}.pptx")
         try:
-            os.remove(dst)
-        except OSError:
-            pass
+            n = replace_in_pptx(src, dst, olds, new)
+        except PermissionError:
+            say(f"FAIL:{os.path.basename(dst)} 正被 PowerPoint 打開，請先關掉再按一次")
+            return 1
+        if not n:
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            say(f"（{os.path.basename(src)} 裡找不到你的姓名電話，這份跳過）")
+            continue
+        made += 1
+        say(f"已把 {'、'.join(names)} 換成 {new[0]} {new[1]}（{n} 處）：{os.path.basename(dst)}")
+        if not a.no_pdf:
+            try:
+                import marketing_deck as MD
+                pdf = MD.export_pdf(dst)
+            except Exception as e:
+                pdf = None
+                say(f"WARN:轉 PDF 失敗（{e}）")
+            if pdf:
+                try:
+                    pngs = MD.export_png(pdf, out_dir=out_dir)
+                    say(f"PDF 和每頁圖 {len(pngs)} 張都好了")
+                except Exception as e:
+                    say(f"WARN:每頁圖沒轉成功（{e}）")
+            else:
+                say("WARN:這台電腦沒有 PowerPoint 或轉檔失敗，只有 PPT 檔")
+    if not made:
         say("FAIL:個人版簡報裡找不到你的姓名電話（做簡報時可能沒勾「放業務人員」），沒辦法換成同事的。\n"
             "請重做行銷簡報、勾「放業務人員」，再按分享給同事。")
         return 1
-    say(f"已把 {'、'.join(names)} 換成 {new[0]} {new[1]}（{n} 處）：{os.path.basename(dst)}")
     if not new[1]:
         say("WARN:通訊錄沒有這位同事的電話，簡報裡只放了姓名")
-    if not a.no_pdf:
-        try:
-            import marketing_deck as MD
-            pdf = MD.export_pdf(dst)
-        except Exception as e:
-            pdf = None
-            say(f"WARN:轉 PDF 失敗（{e}）")
-        if pdf:
-            try:
-                pngs = MD.export_png(pdf, out_dir=out_dir)
-                say(f"PDF 和每頁圖 {len(pngs)} 張都好了")
-            except Exception as e:
-                say(f"WARN:每頁圖沒轉成功（{e}）")
-        else:
-            say("WARN:這台電腦沒有 PowerPoint 或轉檔失敗，只有 PPT 檔")
     say(f"DIR:{os.path.normpath(out_dir)}")
-    say(f"OK:給 {new[0]} 的行銷簡報做好了")
+    say(f"OK:給 {new[0]} 的行銷簡報做好了" + (f"（{made} 種版面）" if made > 1 else ""))
     return 0
 
 

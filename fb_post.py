@@ -29,7 +29,10 @@ BR = " ⏎ "            # 多行的 FAIL/WARN 換行改成這個(主程式一行
 def say(t):
     if t[:5] in ("FAIL:", "WARN:"):
         t = t.replace("\n", BR)
-    print(t, flush=True)
+    try:
+        print(t, flush=True)
+    except UnicodeEncodeError:                 # 主控台是 cp950(印不出 ⏎ 等字)→ 換成印得出的
+        print(t.replace(BR, " / ").encode("cp950", "replace").decode("cp950"), flush=True)
 
 
 # ───────────────────────── 文字 ─────────────────────────
@@ -76,8 +79,8 @@ def store_short(s):
     return s[:-1] if s.endswith("店") and len(s) > 1 else s
 
 
-def build_text(d, area, contacts):
-    """contacts＝{姓名: (店別, 電話)}。回傳貼文文字"""
+def build_text(d, area, contacts, card_url=""):
+    """contacts＝{姓名: (店別, 電話)}；card_url＝你的電子名片網址(承辦人有你本人才給)。回傳貼文文字"""
     title = _g(d, "案名") or ("租賃物件" if is_rent(d) else "出售物件")
     out = [f"～{title}～", f"類別：{'租賃' if is_rent(d) else '買賣'}"]
     if product(d):
@@ -101,6 +104,8 @@ def build_text(d, area, contacts):
     if names:
         out.append("承辦人(電話)：" + "、".join(
             f"{n} {contacts[n][1]}" if contacts.get(n) and contacts[n][1] else n for n in names))
+    if card_url:
+        out.append(f"📇 我的電子名片：{card_url}")       # 12-03 阿生地圖的電子名片(承辦人有你本人才加)
     return "\n".join(out)
 
 
@@ -161,11 +166,27 @@ def share_dir(folder):
     return os.path.join(folder, "7.行銷簡報", "分享版")
 
 
-def _share_files(folder, ext):
+def _tag(p):
+    try:
+        import marketing_deck as MD
+        return MD.file_tag(p)
+    except Exception:
+        return None
+
+
+def share_tags(folder):
+    """這個資料夾分享版有哪幾種版面(A4橫式/16比9/A4直式；以前沒加版面字樣的不算)"""
+    order = ["A4直式", "A4橫式", "16：9"]
+    ts = {_tag(p) for p in _share_files(folder, "pdf") + _share_files(folder, "pptx")} - {None}
+    return sorted(ts, key=lambda t: order.index(t) if t in order else 9)
+
+
+def _share_files(folder, ext, tag=None):
     """7.行銷簡報 本層和 分享版\\ 裡的分享版檔(舊版資料夾不算；~$ 是 PowerPoint 開著的暫存檔)"""
     deck = os.path.join(folder, "7.行銷簡報")
-    return [p for d in (deck, share_dir(folder)) for p in glob.glob(os.path.join(glob.escape(d), "*-分享版." + ext))
-            if not os.path.basename(p).startswith("~$")]
+    dirs = [os.path.join(deck, t) for t in ("A4橫式", "16：9", "A4直式")] + [deck, share_dir(folder)]   # 12-03 新結構：7.行銷簡報 底下每種版面一個資料夾
+    return [p for d in dirs for p in glob.glob(os.path.join(glob.escape(d), "*-分享版." + ext))
+            if not os.path.basename(p).startswith("~$") and (tag is None or _tag(p) == tag)]
 
 
 def share_mtime(folder):
@@ -174,10 +195,10 @@ def share_mtime(folder):
     return max((os.path.getmtime(p) for p in fs), default=-1)
 
 
-def latest_share_pdf(folder, convert=True):
+def latest_share_pdf(folder, convert=True, tag=None):
     """最新的分享版 PDF。PPT 比 PDF 新(剛重做、PDF 還沒轉或轉失敗)或只有 PPT → 用 PowerPoint 轉一份
     (convert=False 不轉，回 None)。★12-02 回報：只剩新 PPT 時不能拿舊 PDF 的圖。都沒有回 None"""
-    pdfs, ppts = _share_files(folder, "pdf"), _share_files(folder, "pptx")
+    pdfs, ppts = _share_files(folder, "pdf", tag), _share_files(folder, "pptx", tag)
     pdf = max(pdfs, key=os.path.getmtime) if pdfs else None
     ppt = max(ppts, key=os.path.getmtime) if ppts else None
     if pdf and not (ppt and os.path.getmtime(ppt) > os.path.getmtime(pdf) + 60):
@@ -241,14 +262,19 @@ def pick_root(roots):
     return best
 
 
-def ensure_share_pngs(folder, base_dir=""):
+def ensure_share_pngs(folder, base_dir="", tag=None):
     """使用者 12-01：按 PO 時檢查 7.行銷簡報\\分享版 有沒有 PNG，沒有就從分享版 PDF 轉一次(放同一個資料夾)。
     案件資料夾、匯出資料夾都找，用分享版比較新的那邊。回傳 (分享版資料夾, 圖[])；沒有分享版回 (資料夾, [])"""
     folder = pick_root(deck_roots(folder, base_dir))
-    out_dir = share_dir(folder)
-    pdf = latest_share_pdf(folder)
+    out_dir = os.path.join(folder, "7.行銷簡報", tag, "分享版圖片") if tag else share_dir(folder)
+    pdf = latest_share_pdf(folder, tag=tag)
     if not pdf:
         return out_dir, []
+    try:                                                 # 圖放哪跟行銷簡報產生器同一套(新結構 <版面>/分享版圖片；舊結構 分享版/<版面>)
+        import marketing_deck as MD
+        out_dir = MD.png_dir_for(pdf) or out_dir
+    except Exception:
+        pass
     pngs = share_pngs(pdf, out_dir)
     if not pngs:
         say("分享版還沒有每頁圖，從 PDF 轉…")
@@ -272,6 +298,7 @@ def main(argv):
     ap.add_argument("folder")
     ap.add_argument("--area", default="")
     ap.add_argument("--base-dir", default="")
+    ap.add_argument("--page", default="", help="要 PO 哪種版面(A4直式/A4橫式/16：9)；有好幾種沒指定 → 印 CHOOSE: 讓主程式問")
     a = ap.parse_args(argv)
     try:
         with open(os.path.join(a.folder, "4.其他相關", "data_final.json"), encoding="utf-8") as f:
@@ -279,14 +306,28 @@ def main(argv):
     except FileNotFoundError:
         say("FAIL:這個案件還沒有物件資料（請先在物件編輯器填好、存檔）")
         return 1
-    pic_dir, pngs = ensure_share_pngs(a.folder, a.base_dir)
+    # 12-02 使用者：一次做了好幾種版面 → PO 社團用哪一種由使用者自己選
+    tags = share_tags(pick_root(deck_roots(a.folder, a.base_dir)))
+    page = {"16比9": "16：9", "16:9": "16：9"}.get(a.page, a.page)
+    tag = page if page in tags else None
+    if len(tags) > 1 and not tag:
+        say("CHOOSE:" + "|".join(tags))
+        return 2
+    if not tag and tags:
+        tag = tags[0]
+    pic_dir, pngs = ensure_share_pngs(a.folder, a.base_dir, tag)
     n = len(pngs)
     if not n:
         say("FAIL:7.行銷簡報 裡沒有「分享版」簡報。\n請先做行銷簡報（要勾「放業務人員」才會另做一份分享版），做好再按一次。")
         return 1
     names = [x for x in (d.get("承辦人列表") or []) if x]
     contacts = lookup_contacts(names, a.base_dir)
-    text = build_text(d, a.area, contacts)
+    try:
+        import my_card
+        card = my_card.for_agents(names)
+    except Exception:
+        card = None
+    text = build_text(d, a.area, contacts, (card or {}).get("url", ""))
     miss = [x for x in names if not (contacts.get(x) or ("", ""))[1]]
     if miss:
         say(f"WARN:通訊錄找不到 {'、'.join(miss)} 的電話，貼上後請自己補")

@@ -123,6 +123,7 @@ extract_district_from_address = None
 calculate_total_land_area = None
 convert_transcript_to_final_data = None  # 轉換謄本資料為 data_final.json
 update_message = None  # 訊息輸出函數
+on_tool_busy = None  # 子程式開始/結束時通知主程式(script_name, busy)；12-03 做行銷簡報時收起「全部步驟」讓訊息區大一點
 show_large_message = None  # 顯示大型訊息對話框
 show_large_yesno = None  # 顯示 Yes/No 對話框
 show_large_yesnocancel = None  # 顯示 Yes/No/Cancel 對話框
@@ -330,6 +331,30 @@ def calculate_rent_with_tax(net_income_amount):
     except (ValueError, TypeError):
         return None
 
+def _stale_outputs(data_final_path, fp_before):
+    """12-03 使用者：簡報做好後改了租金存檔，簡報還是舊的 → 這次存檔真的改到資料(不算移動地圖)，
+    列出還是舊資料做的檔案(行銷簡報、物調表、業績分配表、申報書)；沒改到資料回 []"""
+    try:
+        import data_stamp
+        with open(data_final_path, 'r', encoding='utf-8') as f:
+            if fp_before is not None and data_stamp.fingerprint(json.load(f)) == fp_before:
+                return []
+        case_dir = data_stamp.case_of(data_final_path)
+        if not case_dir:
+            return []
+        roots = []
+        try:
+            import case_export
+            ex = case_export.find(case_dir)
+            if ex and not ex.get("missing") and os.path.isdir(str(ex.get("path") or "")):
+                roots.append(ex["path"])
+        except Exception:
+            pass
+        return data_stamp.stale(case_dir, roots)
+    except Exception:
+        return []
+
+
 def _case_dir_from_editor():
     """目前物件的案件資料夾；找不到就提示並回 None"""
     data_final_path = get_data_final_path()
@@ -366,7 +391,28 @@ def _launch_case_tool(script_name, tag, case_dir):
         return
     cmd = [py, script, "--case-dir", case_dir, "--base-dir", exe_dir]
 
+    def _busy(flag):
+        cb = on_tool_busy
+        if cb and root:
+            try:
+                root.after(0, lambda: cb(script_name, flag))
+            except Exception:
+                pass
+
     def run():
+        _busy(True)
+        try:
+            _run()
+        finally:
+            _busy(False)
+
+    def _run():
+        if script_name == "marketing_deck.py":   # 📇 12-03：先跟阿生地圖更新你的電子名片(個人版放名片 QR 用)
+            try:
+                import my_card
+                my_card.refresh()
+            except Exception:
+                pass
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  encoding="utf-8", errors="replace", env=env, cwd=cwd,
@@ -559,6 +605,13 @@ def generate_property_report():
             generate_word_report_rent(word_path, data, today)
 
         update_message(f"[完成] 已生成報告：{word_path}")
+        try:                                     # 12-03：記下用哪一版物件資料做的(之後改了會提醒重做)
+            import data_stamp
+            _cd = data_stamp.case_of(data_final_path)
+            if _cd:
+                data_stamp.mark(_cd, "物調表")
+        except Exception:
+            pass
 
         # 🔥 複製一份報告到建立的資料夾中
         try:
@@ -5135,8 +5188,28 @@ def open_data_editor():
     # 🔥 自動計算函數（雙向計算）
     calculating = [False]  # 防止循環觸發的旗標
 
+    # 12-03 使用者：單價打不出小數點 → 中文輸入法開著時「.」會變全形「。」「．」、數字變全形，
+    #   程式算不出來。價格/坪數欄打字時自動換成半形(一個字換一個字，游標不會跑掉)
+    _FW_NUM = str.maketrans("０１２３４５６７８９。．｡", "0123456789...")
+
+    def _halfwidth_num(event=None):
+        w = getattr(event, "widget", None)
+        if not isinstance(w, tk.Entry):
+            return
+        try:
+            cur = w.get()
+            new = cur.translate(_FW_NUM)
+            if new != cur:
+                pos = w.index(tk.INSERT)
+                w.delete(0, tk.END)
+                w.insert(0, new)
+                w.icursor(pos)
+        except tk.TclError:
+            pass
+
     def calculate_from_total_price(event=None):
         """從總價計算單價"""
+        _halfwidth_num(event)
         if calculating[0]:
             return
         calculating[0] = True
@@ -5239,6 +5312,7 @@ def open_data_editor():
 
     def calculate_from_unit_prices(event=None):
         """從單價計算建議總價"""
+        _halfwidth_num(event)
         if calculating[0]:
             return
         calculating[0] = True
@@ -5336,6 +5410,7 @@ def open_data_editor():
     # 🔥 綁定事件
     # 總價變更 → 更新中文顯示 + 計算單價
     def on_total_price_change(event=None):
+        _halfwidth_num(event)
         update_chinese_price(event)
         calculate_from_total_price(event)
 
@@ -5354,6 +5429,7 @@ def open_data_editor():
 
     # 🔥 主建物各層、附屬建物各項、公共設施、增建面積變更 → 自動加總總建坪 → 重新計算單價
     def on_area_change(event=None):
+        _halfwidth_num(event)
         calculate_total_building_area()  # 先加總
         calculate_from_total_price()  # 再計算單價
 
@@ -9808,8 +9884,15 @@ def open_data_editor():
 
             # 儲存到檔案
             data_final_path = get_data_final_path()
+            try:                                  # 12-03：存之前的指紋(這次存檔有沒有真的改到資料)
+                import data_stamp
+                with open(data_final_path, 'r', encoding='utf-8') as f:
+                    _fp_before = data_stamp.fingerprint(json.load(f))
+            except Exception:
+                _fp_before = None
             with open(data_final_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            _old_outputs = _stale_outputs(data_final_path, _fp_before)
 
             # 🔥 顯示儲存資訊（精簡版 + 案件 + 欄位數，避免大片留白）
             # 取出案件名（從 data_final_path 倒推案件資料夾）
@@ -9841,6 +9924,10 @@ def open_data_editor():
             else:
                 saved_info += "⚠️ 地圖截圖：截取失敗，請手動截圖"
 
+            if _old_outputs:
+                saved_info += ("\n\n⚠ 資料改了，下面這些還是改之前做的，要重做才會更新：\n　"
+                               + "、".join(_old_outputs))
+                update_message("[提醒] 物件資料改了，要重做：" + "、".join(_old_outputs))
             update_message("[完成] 資料已儲存")
             show_large_message("資料已儲存", saved_info)
             

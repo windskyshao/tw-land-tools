@@ -191,15 +191,37 @@ def scan(case, stage="委託", running=None, account=None):
         [("📂 打開照片資料夾", "folder_photo", True)],
         tip="把照片拖進主程式視窗，選「2.照片」就會放進案件資料夾；行銷簡報會用到。")
     fin = _glob(f, "4.其他相關/data_final.json")
+    # 簡報可能在匯出資料夾(案件匯出過，行銷簡報產生器存那邊) → 兩邊都找
+    try:
+        import case_export as _CE
+        _ex0 = _CE.find(f)
+    except Exception:
+        _ex0 = None
+    deck_roots = [f]
+    if _ex0 and not _ex0.get("missing") and os.path.isdir(str(_ex0.get("path") or "")):
+        deck_roots.append(_ex0["path"])
+    # 12-03 使用者：簡報做好後改了租金存檔，簡報還是舊的 → 物件資料改過、還是舊資料做的檔案要提醒重做
+    try:
+        import data_stamp
+        old = set(data_stamp.stale(f, deck_roots[1:])) if fin else set()
+    except Exception:
+        old = set()
+    OLD = "⚠要重做"
     rent = "租" in str(case.get("deal", ""))
     # 物件資料(data_final.json)是物調表的內容來源，不另列一格；沒存過就由「物件編輯器」大按鈕帶去填
     docs = [("物調表", bool(_glob(f, "物件個案調查表*.docx", "物件個案調查表*.pdf")), "doc_survey"),
             ("簡報", bool(_glob(f, "*不動產行銷報告*.pptx", "*不動產行銷報告*.pdf", "7.行銷簡報/*不動產行銷報告*.pptx",
-                                   "7.行銷簡報/*不動產行銷報告*.pdf",
+                                   "7.行銷簡報/*不動產行銷報告*.pdf", "7.行銷簡報/*/*不動產行銷報告*.pptx",   # 12-03 每種版面一個資料夾
                                    "7.行銷簡報/正式版/*不動產行銷報告*.pptx", "7.行銷簡報/正式版/*不動產行銷報告*.pdf")),  # 12-01 試做過放正式版\
              "doc_deck")]
     # 業績分配表：呈報公司時就要附(使用者 11-10)→ 委託時算進這步要做的；開發階段先不用
     perf = ("業績分配表", bool(_glob(f, "**/業績分配表_*.pdf")), "doc_perf")
+
+    def _chk(item, kind):                   # 做過、但物件資料之後改了 → 名字加「⚠要重做」、當成還沒做
+        n, ok, act = item
+        return (n + OLD, False, act) if ok and kind in old else item
+    docs = [_chk(docs[0], "物調表"), _chk(docs[1], "行銷簡報")]
+    perf = _chk(perf, "業績分配表")
     if not dev:
         docs.append(perf)
     done_n = sum(d[1] for d in docs)
@@ -208,7 +230,8 @@ def scan(case, stage="委託", running=None, account=None):
         docs.append(perf + (True,))
     # 租賃申報書是成交、簽好租約才做：列出來可以點，但不算進這步有沒有做完
     if rent:
-        docs.append(("申報書(成交時)", bool(_glob(f, "**/實價登錄申報書*.pdf")), "doc_rent", True))
+        _rr = bool(_glob(f, "**/實價登錄申報書*.pdf"))
+        docs.append(("申報書(成交時)" + (OLD if _rr and "申報書" in old else ""), _rr and "申報書" not in old, "doc_rent", True))
     add("editor", "做", "物件資料與文件", "done" if done_n == req_n else ("skip" if dev and not done_n else "todo"),
         "　".join(f"{n}\u00a0{'✓' if ok else '□'}" for n, ok, _ in (d[:3] for d in docs[:req_n])) if (done_n or not dev) else later,
         [("物件編輯器", "editor", not fin and not dev)],
@@ -221,40 +244,49 @@ def scan(case, stage="委託", running=None, account=None):
 
     # 🎞 行銷簡報(2026-12-02，不算進度)：使用者——做好後要重做還得進物件編輯器那一步，體驗不好 → 外面直接有按鈕；
     # 👥 分享給同事：複製個人版、把姓名電話換成同事的(deck_share.py)
-    my_deck = [p for p in _glob(f, "7.行銷簡報/*不動產行銷報告*.pptx", "7.行銷簡報/個人版/*不動產行銷報告*.pptx",
-                                "7.行銷簡報/正式版/*不動產行銷報告*.pptx", "*不動產行銷報告*.pptx")   # 正式版\=12-01 試做過的位置
-               if "-分享版" not in os.path.basename(p) and "-給" not in os.path.basename(p)]
+    # 12-03 使用者：新案件還在做，右邊就出現重做簡報/分享/591/PO 社團 → 資料到了才出現(不要一開始就一排灰色按鈕)：
+    #   🎞 行銷簡報：物件資料存好　👥 分享給同事：個人版簡報做好　📤 591：物件資料＋照片　📣 PO 社團：分享版簡報做好
+    #   簡報可能在匯出資料夾(案件匯出過，行銷簡報產生器存那邊) → 兩邊都找
+    all_deck = []
+    for _r in deck_roots:
+        all_deck += _glob(_r, "7.行銷簡報/*不動產行銷報告*.pptx", "7.行銷簡報/*/*不動產行銷報告*.pptx",   # 12-03 每種版面一個資料夾
+                          "7.行銷簡報/*不動產行銷報告*.pdf", "7.行銷簡報/*/*不動產行銷報告*.pdf",
+                          "7.行銷簡報/正式版/*不動產行銷報告*.pptx", "*不動產行銷報告*.pptx")   # 正式版\=12-01 試做過的位置
+    my_deck = [p for p in all_deck if p.lower().endswith(".pptx")
+               and "-分享版" not in os.path.basename(p) and "-給" not in os.path.basename(p)]
+    share_deck = [p for p in all_deck if "-分享版" in os.path.basename(p)]
     DECK_TIP = ("挑照片、選版型，做成不動產行銷報告（PPT＋PDF＋每頁圖），\n"
                 "同時做一份不放姓名電話的「分享版」。重做時上一版會移到「舊版」。")
     SHARE_TIP = ("選一位同事（跟物件編輯器的承辦人同一份通訊錄），\n"
                  "把你個人版簡報裡的姓名電話換成他的，另存到「7.行銷簡報\\分享給同事\\他的名字」，\n"
                  "PPT、PDF、每頁圖都有，直接用 LINE 傳給他。")
-    add("deck", "做", "行銷簡報", "extra",
-        ("已做好，可以重做或分享給同事" if my_deck else "物件資料存好就能做") if fin else "先在物件編輯器存好資料",
-        [("🎞 重做行銷簡報" if my_deck else "🎞 做行銷簡報", "doc_deck", bool(fin), DECK_TIP),
-         ("👥 分享給同事", "deck_share", bool(my_deck), SHARE_TIP if my_deck else SHARE_TIP + "\n（先做好行銷簡報）",
-          "要先做好行銷簡報（個人版），才能分享給同事。\n請先按「🎞 做行銷簡報」。")],
-        tip=DECK_TIP)
-    steps[-1]["icon"] = "🎞"
+    if fin:
+        acts = [("🎞 重做行銷簡報" if my_deck else "🎞 做行銷簡報", "doc_deck", True, DECK_TIP)]
+        if my_deck:
+            acts.append(("👥 分享給同事", "deck_share", True, SHARE_TIP))
+        add("deck", "做", "行銷簡報", "extra",
+            ("⚠ 物件資料改過了，簡報還是舊的，請按「重做行銷簡報」" if "行銷簡報" in old else "已做好，可以重做或分享給同事")
+            if my_deck else "物件資料存好了，可以做簡報",
+            acts, tip=DECK_TIP)
+        steps[-1]["icon"] = "🎞"
 
-    # 📤 刊登 591(2026-12-01，不算進度)：委託的售件；物件資料存好才能按。代填完停在「保存資料」前，不會自動刊登
-    if not dev and not rent:
+    # 📤 刊登 591(2026-12-01，不算進度)：委託的售件；物件資料、照片都有才出現。代填完停在「保存資料」前，不會自動刊登
+    if not dev and not rent and fin and pics:
         P591_TIP = ("把物件資料、廣告照片、格局圖自動填進 591「刊登出售」，\n"
                     "門號一律隱藏；專任約會加「歡迎同業聯賣」。\n"
                     "填完停在「保存資料，下一步」前面，你檢查後自己按、選套餐（不會自動刊登、不會扣錢）。")
-        add("post591", "交", "刊登 591", "extra", "物件資料存好就能刊" if fin else "先在物件編輯器存好資料",
-            [("📤 刊登到 591", "post591", bool(fin), P591_TIP)], tip=P591_TIP)
+        add("post591", "交", "刊登 591", "extra", "物件資料、照片都有了，可以刊",
+            [("📤 刊登到 591", "post591", True, P591_TIP)], tip=P591_TIP)
         steps[-1]["icon"] = "📤"
 
     # 📣 PO 到公司 FB 社團(2026-12-01，不算進度)：售件、租件都有；用行銷簡報分享版的圖。不操作臉書，使用者自己貼上、按發佈
-    if not dev:
+    if not dev and fin and share_deck:          # 分享版簡報做好(工作資料夾或匯出資料夾)才出現
         FB_TIP = ("貼文文字（類別、產品、區域、說明、店別、承辦人電話）會複製好，\n"
                   "行銷簡報「分享版」的每頁圖整理到一個資料夾，再打開公司社團。\n"
                   "你在社團按「留個言吧」→ Ctrl+V 貼上 → 把圖全選拖進去 → 自己按發佈。")
-        # 簡報可能存在匯出資料夾(案件匯出過)，這裡看不到 → 不用「有沒有分享版」決定能不能按；沒有的話 fb_post 會說
         add("fbpost", "交", "PO 到公司社團", "extra",
-            "行銷簡報做好就能 PO" if fin else "先在物件編輯器存好資料、做行銷簡報",
-            [("📣 PO 到公司社團", "fbpost", bool(fin), FB_TIP)], tip=FB_TIP)
+            "⚠ 簡報還是改資料之前的，先重做行銷簡報再 PO" if "行銷簡報" in old else "分享版簡報做好了，可以 PO",
+            [("📣 PO 到公司社團", "fbpost", True, FB_TIP)], tip=FB_TIP)
         steps[-1]["icon"] = "📣"
 
     # ⑩ 交件

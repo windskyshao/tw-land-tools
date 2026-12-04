@@ -329,6 +329,31 @@ def run_old(d, entries):
 
 
 # ---------------------------------------------------------------- 最新版(/Z10Web/Normal)
+# 12-03 使用者：新版會資料還沒載完就截圖 → 實測查到地號的當下，地圖中間還蓋著「載入中…」(blockUI)、
+#   地籍圖還是糊的(慢的要 3 秒多；背景模式原本只等 3 秒)。改成等兩個訊號：
+#   ①「載入中…」不見　② 網頁連續 1.5 秒沒有再下載東西(圖磚都到了)；最多等 25 秒
+_NET_JS = """if(!window.__lmNet){window.__lmNet={last:Date.now()};
+  try{performance.setResourceTimingBufferSize(100000);}catch(e){}
+  try{new PerformanceObserver(function(){window.__lmNet.last=Date.now();}).observe({type:'resource'});}catch(e){}}
+var blk=[...document.querySelectorAll('.blockUI')].filter(function(x){return getComputedStyle(x).display!='none';}).length;
+return [blk, Date.now()-window.__lmNet.last];"""
+
+
+def wait_map_ready(d, quiet_ms=1500, secs=25):
+    """新版地籍便民：等「載入中…」消失、圖磚下載完。等到回 True；超過時間回 False(照樣截圖，但寫一行提醒)"""
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            blk, idle = d.execute_script(_NET_JS)
+        except Exception:
+            return False
+        if not blk and idle >= quiet_ms:
+            return True
+        time.sleep(0.3)
+    log("  （地圖等了 25 秒還沒載完，照樣截圖，請檢查這張圖）")
+    return False
+
+
 def _lot8(lot):
     m = re.match(r"^\s*(\d+)(?:-(\d+))?\s*$", str(lot))
     return f"{int(m.group(1)):04d}{int(m.group(2) or 0):04d}" if m else ""
@@ -347,9 +372,10 @@ def run_new(d, entries):
         try:
             if not locate_new(d, e):
                 continue
-            time.sleep(1)
+            wait_map_ready(d)
             grab_coord_new(d, e)
             wait_adjust()
+            wait_map_ready(d)          # 倒數時使用者可能移動/縮放了地圖 → 新的圖磚也要等它載完
             save_shot(d, e, "新版")
             ok += 1
         except Exception as ex:
@@ -690,8 +716,10 @@ def run_new_doors(d, doors):
                              "document.head.appendChild(st);"
                              "[...document.querySelectorAll('div[data-value]')].forEach(function(x){"
                              "var p=x.parentElement; if(p) p.style.setProperty('display','none','important');});")
+            wait_map_ready(d)
             grab_coord_new(d, {})
             wait_adjust()
+            wait_map_ready(d)          # 倒數時使用者可能移動/縮放了地圖
             save_shot(d, e, '', _door_name(e, door).format(tag='新版'))
             ok += 1
         except Exception as ex:
