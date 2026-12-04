@@ -891,7 +891,8 @@ def pick_merge_files(parent, folder):
         W = min(int(900 * sc), top.winfo_screenwidth() - 40)
         H = min(int(860 * sc), top.winfo_screenheight() - 80)
         x = parent.winfo_rootx() + max(0, (parent.winfo_width() - W) // 2)
-        top.geometry(f"{W}x{H}+{max(0, x)}+{max(0, parent.winfo_rooty())}")
+        W, H, x, y = ui.fit_in_work_area(top, W, H, max(0, x), max(0, parent.winfo_rooty()))   # 12-04 按鈕不被工作列蓋住
+        top.geometry(f"{W}x{H}+{x}+{y}")
     except Exception:
         pass
     top.deiconify()
@@ -938,9 +939,9 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     W, H = min(W, sw - 40), min(H, sh - 80)
     try:                                       # 跟其他子程式一樣：佔主程式左邊的空間(主程式固定在右側 1/3)，不蓋住主程式
         rx = root.winfo_x()
-        if rx > 600:
-            W, H = rx - 10, sh - 80
-            win.geometry(f"{W}x{H}+0+0")
+        if rx > 600:                           # 12-04 從螢幕最上面排到工作列上緣
+            W, H, X, Y = ui.left_panel(win, rx - 10, rx, min_w=600, gap=10)
+            win.geometry(f"{W}x{H}+{X}+{Y}")
         else:
             raise ValueError
     except (tk.TclError, ValueError):

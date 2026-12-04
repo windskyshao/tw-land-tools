@@ -99,7 +99,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9x"
+VERSION = "1.1.9y"
 BUILD_DATE = "2026-12-04"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -183,12 +183,17 @@ def update_contacts_from_cloud():
     try:
         import requests, os as _os, shutil as _sh
         from base_dir_helper import get_base_dir
-        try:
-            r = requests.get(CONTACTS_BASE_URL + "/contacts/download", headers=_contacts_headers(), timeout=90)
-        except requests.exceptions.Timeout:
+        r = None
+        for _try in range(2):            # 12-04 伺服器剛睡醒第一次常逾時 → 自動再試一次，不讓使用者看到錯誤
+            try:
+                r = requests.get(CONTACTS_BASE_URL + "/contacts/download", headers=_contacts_headers(), timeout=90)
+                break
+            except requests.exceptions.Timeout:
+                continue
+            except requests.exceptions.ConnectionError:
+                return False, "連不上雲端，請確認網路正常後再試"
+        if r is None:
             return False, "雲端伺服器沒回應（可能剛睡醒），請過一分鐘再按一次"
-        except requests.exceptions.ConnectionError:
-            return False, "連不上雲端，請確認網路正常後再試"
         if r.status_code == 401:
             # 本機記著的登入已失效(在網頁登出、帳號被停用…)→清掉，讓按鈕回到「Google 登入」
             try:
@@ -277,6 +282,52 @@ def get_contacts_cloud_meta():
         return d.get('updated', ''), bool(d.get('exists'))
     except Exception:
         return None, False
+
+def contacts_cloud_status():
+    """開物件編輯器時在背景用(12-04)：回 (狀態, 雲端版本)。不跳任何視窗。
+    狀態：NEW(雲端有新版) / SAME(已是最新) / NONE(雲端沒有檔) /
+          LOGIN_REQUIRED(沒登入或登入失效) / NOT_STAFF(帳號不是公司同事) / OFFLINE(連不上)"""
+    try:
+        import requests
+        r = None
+        for _try in range(2):            # 伺服器剛睡醒會逾時 → 再試一次
+            try:
+                r = requests.get(CONTACTS_BASE_URL + "/contacts/meta", headers=_contacts_headers(), timeout=60)
+                break
+            except requests.exceptions.Timeout:
+                continue
+        if r is None:
+            return "OFFLINE", ""
+        if r.status_code == 401:
+            try:                          # 本機記著的登入已失效 → 清掉，按鈕回到「Google 登入」
+                import landmap_login
+                if landmap_login.token():
+                    landmap_login.logout(local_only=True)
+            except Exception:
+                pass
+            return "LOGIN_REQUIRED", ""
+        if r.status_code == 403:
+            try:
+                if r.json().get('status') == 'NOT_STAFF':
+                    return "NOT_STAFF", ""
+            except Exception:
+                pass
+            return "OFFLINE", ""
+        if r.status_code != 200:
+            return "OFFLINE", ""
+        d = r.json()
+        if not d.get('exists'):
+            return "NONE", ""
+        updated = d.get('updated', '') or ''
+        try:
+            from config_manager import load_config
+            synced = (load_config() or {}).get('contacts_synced_version', '')
+        except Exception:
+            synced = ''
+        return ("NEW" if updated != synced else "SAME"), updated
+    except Exception:
+        return "OFFLINE", ""
+
 
 def contacts_has_update():
     """雲端是否有比本機更新的通訊錄。回傳 (has_update:bool, cloud_updated:str)。"""
@@ -367,6 +418,7 @@ def setup_data_editor_module():
     data_editor.has_contacts_admin = has_contacts_admin
     data_editor.get_contacts_cloud_meta = get_contacts_cloud_meta
     data_editor.contacts_has_update = contacts_has_update
+    data_editor.contacts_cloud_status = contacts_cloud_status
     data_editor.load_urban_planning_data = load_urban_planning_data
     data_editor.get_city_from_district = get_city_from_district
     data_editor.extract_district_from_address = extract_district_from_address
@@ -10983,7 +11035,13 @@ def _dl_pick_dialog(files, groups):
     dlg.bind("<Escape>", lambda e: done(False))
     sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
     W, H = min(int(780 * k), sw - 40), min(int(620 * k), sh - 80)
-    dlg.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(0, (sh - H) // 3)}")
+    X, Y = (sw - W) // 2, max(0, (sh - H) // 3)
+    try:                                   # 12-04 整個放進工作列以上(按鈕不被蓋住)
+        import deal_ui as _dui
+        W, H, X, Y = _dui.fit_in_work_area(dlg, W, H, X, Y)
+    except Exception:
+        pass
+    dlg.geometry(f"{W}x{H}+{X}+{Y}")
     try:
         dlg.grab_set()
         dlg.focus_force()
@@ -11473,6 +11531,22 @@ def _cf_post591():
     threading.Thread(target=work, daemon=True).start()
 
 
+def _place_left_of_main(d):
+    """小對話框放主程式左邊、靠最上面，右邊貼著主程式(12-04 使用者：分享給同事的視窗以前置中蓋在案件畫面上)。
+    左邊放不下就照舊置中在主程式上"""
+    try:
+        frame_l = max(0, root.winfo_rootx() - root.winfo_x())
+        x = root.winfo_x() - (d.winfo_reqwidth() + 2 * frame_l) - 4
+        import deal_ui as _dui
+        y = _dui.work_area(root)[1]
+    except Exception:
+        x, y = -1, 0
+    if x < 0:
+        x = root.winfo_rootx() + (root.winfo_width() - d.winfo_width()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - d.winfo_height()) // 3
+    d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+
 def _fb_group_url(ask=True):
     """公司 FB 社團網址(12-02 使用者：不要寫在程式裡) → 存在自己電腦的 config.json「fb_group_url」(不進版控、不公開)。
     第一次用才請使用者貼上一次；不存臉書帳密(用電腦預設瀏覽器，已登入就直接進社團，沒登入臉書自己會要求登入)。"""
@@ -11525,9 +11599,7 @@ def _ask_fb_group_url():
     d.bind("<Return>", ok)
     d.bind("<Escape>", lambda _=None: d.destroy())
     d.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_width()) // 2
-    y = root.winfo_rooty() + (root.winfo_height() - d.winfo_height()) // 3
-    d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    _place_left_of_main(d)
     d.grab_set()
     e.focus_set()
     d.wait_window()
@@ -11709,9 +11781,7 @@ def _ask_colleague():
     d.bind("<Return>", ok)
     d.bind("<Escape>", lambda _=None: d.destroy())
     d.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_width()) // 2
-    y = root.winfo_rooty() + (root.winfo_height() - d.winfo_height()) // 3
-    d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    _place_left_of_main(d)
     d.grab_set()
     d.wait_window()
     return res[0]

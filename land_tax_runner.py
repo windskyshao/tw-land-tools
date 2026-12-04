@@ -137,7 +137,13 @@ def run_tax_window(master, json_path, base_dir, wait=True):
     W, H = int(760 * k), int(600 * k)
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
     W, H = min(W, sw - 40), min(H, sh - 80)
-    win.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(0, (sh - H) // 3)}")
+    X, Y = (sw - W) // 2, max(0, (sh - H) // 3)
+    try:                                   # 12-04 整個放進工作列以上(按鈕不被蓋住)
+        import deal_ui as _dui
+        W, H, X, Y = _dui.fit_in_work_area(win, W, H, X, Y)
+    except Exception:
+        pass
+    win.geometry(f"{W}x{H}+{X}+{Y}")
 
     head = tk.Label(win, text="💰 土地增值稅試算中…", font=(FAM, 18, "bold"), fg="#7C2D12", bg="#FFFFFF", anchor="w")
     head.pack(fill="x", padx=20, pady=(16, 4))

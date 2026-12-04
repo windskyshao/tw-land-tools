@@ -130,10 +130,14 @@ show_large_yesnocancel = None  # 顯示 Yes/No/Cancel 對話框
 
 
 # === 備用函數：當無法從 main.py 載入時使用 ===
-def _fallback_load_contacts_from_excel(file_path='通訊錄.xlsx'):
+_CONTACTS_MISSING_WARNED = [False]   # 12-04「這台還沒有通訊錄」一次開程式只跳一次(以前每讀一次就跳一次)
+
+
+def _fallback_load_contacts_from_excel(file_path='通訊錄.xlsx', quiet=False):
     """
     備用的通訊錄載入函數
     當 data_editor.py 被獨立執行時使用
+    quiet=True：沒檔案不跳視窗(物件編輯器自己在「承辦人」區顯示提示)；結果會有 missing=True
     """
     result = {
         'stores': [],
@@ -171,6 +175,10 @@ def _fallback_load_contacts_from_excel(file_path='通訊錄.xlsx'):
             error_msg = (f"這台電腦還沒有通訊錄：{file_path}\n\n"
                          "請按物件編輯器「承辦人」下面的「🔄 更新通訊錄」下載（要先 Google 登入一次）。")
             log_error(f"錯誤：{error_msg}")
+            result['missing'] = True
+            if quiet or _CONTACTS_MISSING_WARNED[0]:
+                return result
+            _CONTACTS_MISSING_WARNED[0] = True
             # 嘗試顯示錯誤訊息框（如果可用）
             try:
                 import tkinter.messagebox as messagebox
@@ -4191,14 +4199,19 @@ def open_data_editor():
     # 🔥 編輯視窗佔滿主視窗左側的所有空間
     available_width = main_window_x - 10  # 扣除少許邊距
     available_height = screen_height - 70  # 扣除工作列和標題列
-    
-    # 🔥 設定視窗大小（佔滿左側）
-    editor_window.geometry(f"{available_width}x{available_height}")
-    
-    # 🔥 置於螢幕左上角
     editor_x = 0
     editor_y = 0
-    editor_window.geometry(f"+{editor_x}+{editor_y}")
+    try:                                   # 12-04 從螢幕最上面排到工作列上緣(以前固定扣 70，下面被工作列蓋住)
+        import deal_ui as _dui
+        _l, _t, _r, _b = _dui.work_area(editor_window)
+        available_width = max(600, main_window_x - 10 - _l)
+        available_height = _b - _t - _dui.chrome_h()
+        editor_x, editor_y = _l, _t
+    except Exception:
+        pass
+
+    # 🔥 設定視窗大小（佔滿左側）、置於螢幕左上角
+    editor_window.geometry(f"{available_width}x{available_height}+{editor_x}+{editor_y}")
 
     # 🔥 移除 transient 以恢復最小化按鈕
     # editor_window.transient(root)  # 移除：transient 會隱藏最小化按鈕
@@ -9256,7 +9269,8 @@ def open_data_editor():
 
     # 載入通訊錄（按店別分組）
     # 🔥 臨時強制使用備用函數以獲取詳細日誌
-    load_func = _fallback_load_contacts_from_excel  # 強制使用備用函數
+    def load_func(fp):                 # 12-04 沒檔案不跳視窗，改在承辦人區下面顯示一行提示(_contacts_auto)
+        return _fallback_load_contacts_from_excel(fp, quiet=True)
     # load_func = load_contacts_from_excel if load_contacts_from_excel else _fallback_load_contacts_from_excel
 
     # 記錄載入狀態到檔案（已停用）
@@ -9278,17 +9292,9 @@ def open_data_editor():
     total_contacts = sum(len(contacts) for contacts in contacts_by_store.values())
     write_log(f"  總聯絡人數：{total_contacts}")
 
-    # 如果沒有載入任何資料，顯示警告
-    _bd = BASE_DIR
-    _has_file = any(os.path.exists(p) for p in (os.path.join(_bd, '通訊錄.xlsx'), os.path.join(_bd, '_internal', '通訊錄.xlsx')))
-    if (not stores_list or total_contacts == 0) and _has_file:     # 沒檔案的話上面已經提示過怎麼下載
-        write_log("警告：通訊錄沒有載入任何資料！")
-        import tkinter.messagebox as messagebox
-        messagebox.showwarning("通訊錄警告",
-            f"通訊錄載入異常\n\n"
-            f"店別數量：{len(stores_list)}\n"
-            f"聯絡人數量：{total_contacts}\n\n"
-            f"請檢查 通訊錄.xlsx 檔案是否存在且格式正確")
+    # 沒有檔案或讀不到人：不跳視窗，下面「通訊錄雲端同步」那裡顯示一行提示＋自動下載(12-04)
+    _contacts_missing = bool(contacts_data.get('missing'))
+    _contacts_empty = not stores_list or total_contacts == 0
 
     # 取得已儲存的承辦人列表
     saved_agents = data.get("承辦人列表", [])
@@ -9446,6 +9452,11 @@ def open_data_editor():
         if ok:
             _refresh_agent_dropdowns()
             try:
+                _reresolve_agents()
+                _set_contacts_status("")
+            except Exception:
+                pass
+            try:
                 update_contacts_btn.config(text="🔄 更新通訊錄", bg="#4CAF50")
             except Exception:
                 pass
@@ -9473,13 +9484,15 @@ def open_data_editor():
             _refresh_login_btn()
             if acc and retry:
                 _on_update_contacts()
+            elif acc:
+                _contacts_auto()           # 12-04 按上面的登入鈕登入後：一樣自動檢查/下載
         _login(contacts_sync_row.winfo_toplevel(), _done)
 
     def _refresh_login_btn():
         try:
             _acc = (globals().get('contacts_account') or (lambda: None))()
             if _acc:
-                login_btn.config(text=f"👤 {_acc.get('name', '') or '已登入'}", bg="#E8F5E9", fg="#1B5E20")
+                login_btn.config(text=f"👤 {_acc.get('name', '') or '已登入'}（按這裡登出）", bg="#E8F5E9", fg="#1B5E20")
             else:
                 login_btn.config(text="🔑 Google 登入（11/15 起更新通訊錄要登入）", bg="#FFF3E0", fg="#7A3E00")
         except Exception:
@@ -9489,33 +9502,175 @@ def open_data_editor():
               font=("Microsoft JhengHei", 10, "bold"),
               bg='#4CAF50', fg='white')
     update_contacts_btn.pack(side=tk.LEFT, padx=5)
-    login_btn = tk.Button(contacts_sync_row, text="", command=lambda: _do_contacts_login(False),
+    def _on_login_btn():
+        """12-04 已登入時按「👤 名字」→ 問要不要登出(以前只會再登入一次)；沒登入 → 登入"""
+        _acc = (globals().get('contacts_account') or (lambda: None))()
+        if not _acc:
+            _do_contacts_login(False)
+            return
+        if not show_large_yesno("阿生地圖帳號", f"目前登入：{_acc.get('name', '')}（{_acc.get('email', '')}）\n\n"
+                                              "要登出嗎？\n登出後通訊錄就不會自動更新，要用時再按「🔑 Google 登入」。"):
+            return
+        try:
+            import landmap_login
+            landmap_login.logout()
+        except Exception:
+            pass
+        _refresh_login_btn()
+        try:
+            _contacts_auto()               # 顯示「要先登入」那一行
+        except Exception:
+            pass
+
+    login_btn = tk.Button(contacts_sync_row, text="", command=_on_login_btn,
                           font=("Microsoft JhengHei", 10, "bold"), relief="groove")
     login_btn.pack(side=tk.LEFT, padx=5)
     _refresh_login_btn()
 
-    # 背景偵測雲端有無新版通訊錄（Render 可能冷啟動→用執行緒，不卡編輯器開啟）
-    def _check_contacts_update_bg():
-        _chk = globals().get('contacts_has_update', None)
+    # ── 12-04 通訊錄狀態一行(大字)＋自動處理：錯誤不跳視窗，寫在這裡、旁邊給一個按鈕 ──
+    #   沒登入 → 提示登入(登入完自動下載)；已登入 → 背景查雲端，有新版自動下載；
+    #   這台沒有通訊錄＋已登入 → 直接自動下載；伺服器剛睡醒逾時 → main 那邊自動再試一次
+    import threading as _th
+    contacts_status_row = tk.Frame(agent_frame)
+    contacts_status_lbl = tk.Label(contacts_status_row, text="", font=("Microsoft JhengHei", 11, "bold"),
+                                   justify="left", anchor="w", wraplength=620)
+    contacts_status_lbl.pack(side=tk.LEFT, padx=5)
+    contacts_status_btn = tk.Button(contacts_status_row, text="", font=("Microsoft JhengHei", 10, "bold"),
+                                    bg="#FF9800", fg="white", relief="groove")
+
+    def _set_contacts_status(text="", color="#7A3E00", action=None, action_text=""):
+        try:
+            if not text:
+                contacts_status_row.pack_forget()
+                return
+            contacts_status_lbl.config(text=text, fg=color)
+            if action:
+                contacts_status_btn.config(text=action_text, command=action)
+                contacts_status_btn.pack(side=tk.LEFT, padx=5)
+            else:
+                contacts_status_btn.pack_forget()
+            contacts_status_row.pack(fill=tk.X, pady=(2, 4), after=contacts_sync_row)
+        except Exception:
+            pass
+
+    def _on_ui(fn):
+        """背景執行緒做完回到畫面；編輯器已關就算了"""
+        try:
+            editor_window.after(0, fn)
+        except Exception:
+            pass
+
+    def _reresolve_agents():
+        """下載前找不到的承辦人(標「通訊錄中無此人」)，下載後重新對到店別、電話"""
+        for _i in range(len(agent_name_vars)):
+            _nm = agent_name_vars[_i].get()
+            try:
+                if not _nm or agent_phone_labels[_i].cget("text") != "(通訊錄中無此人)":
+                    continue
+            except Exception:
+                continue
+            for _st, _cs in contacts_by_store.items():
+                _hit = next((c for c in _cs if c['name'] == _nm), None)
+                if _hit:
+                    agent_store_vars[_i].set(_st)          # 會清掉姓名 → 稍後再填回
+                    editor_window.after(100, lambda i=_i, n=_nm, p=_hit.get('phone', ''): (
+                        agent_name_vars[i].set(n), agent_phone_labels[i].config(text=p, fg="blue")))
+                    break
+
+    def _login_then_download():
+        _login = globals().get('contacts_login', None)
+        if _login is None:
+            return
+
+        def _done(acc):
+            _refresh_login_btn()
+            if acc:
+                _download_bg()
+        _login(contacts_sync_row.winfo_toplevel(), _done)
+
+    def _show_need_login():
+        _refresh_login_btn()
+        if _contacts_missing or _contacts_empty:
+            _set_contacts_status("⚠ 這台電腦還沒有通訊錄，承辦人選不到人。\n通訊錄只給公司同事，要先用 Google 登入阿生地圖一次，"
+                                 "登入後會自動下載，以後也會自動更新。", action=_login_then_download, action_text="🔑 登入並下載")
+        else:
+            _set_contacts_status("通訊錄沒辦法自動更新：要先用 Google 登入阿生地圖（登入一次就會記住）。",
+                                 action=_login_then_download, action_text="🔑 登入並更新")
+
+    def _show_not_staff():
+        _acc = (globals().get('contacts_account') or (lambda: None))() or {}
+        _set_contacts_status(f"⚠ 你登入的阿生地圖帳號（{_acc.get('name', '')}）還沒被認定是公司同事，通訊錄沒辦法更新。\n"
+                             "請跟管理者說一聲，在阿生地圖「會員管理」設成富住通成員；或把 Google 帳號名稱改成本名。")
+
+    def _download_bg():
+        fn = globals().get('update_contacts_from_cloud', None)
+        if fn is None:
+            return
+        _set_contacts_status("⏳ 正在下載最新通訊錄…（雲端剛睡醒的話要等約一分鐘）", color="#555555")
+
+        def work():
+            try:
+                ok, msg = fn()
+            except Exception as e:
+                ok, msg = False, str(e)
+
+            def ui():
+                nonlocal _contacts_missing, _contacts_empty
+                if ok:
+                    _refresh_agent_dropdowns()
+                    _contacts_missing = False
+                    _contacts_empty = not stores_list
+                    _reresolve_agents()
+                    try:
+                        update_contacts_btn.config(text="🔄 更新通訊錄", bg="#4CAF50")
+                    except Exception:
+                        pass
+                    _set_contacts_status("✓ 通訊錄已自動更新到最新版。", color="#1B5E20")
+                elif msg == "LOGIN_REQUIRED":
+                    _show_need_login()
+                elif msg == "NOT_STAFF":
+                    _show_not_staff()
+                elif _contacts_missing or _contacts_empty:
+                    _set_contacts_status(f"⚠ 這台電腦還沒有通訊錄，自動下載沒成功：{msg}",
+                                         action=_download_bg, action_text="🔄 再試一次")
+                else:
+                    _set_contacts_status(f"通訊錄暫時沒辦法自動更新（{msg}），先用這台電腦上的；下次開編輯器會再試。",
+                                         color="#777777")
+            _on_ui(ui)
+        _th.Thread(target=work, daemon=True).start()
+
+    def _contacts_auto():
+        _acc = (globals().get('contacts_account') or (lambda: None))()
+        if not _acc:                       # 沒登入：雲端一定會擋(不用連)，直接提示
+            _show_need_login()
+            return
+        if _contacts_missing or _contacts_empty:
+            _download_bg()
+            return
+        _chk = globals().get('contacts_cloud_status', None)
         if _chk is None:
             return
-        try:
-            has_new, _ = _chk()
-        except Exception:
-            has_new = False
-        if has_new:
-            def _mark():
-                try:
-                    update_contacts_btn.config(text="🔄 更新通訊錄 ⚠有新版", bg="#FF9800")
-                except Exception:
-                    pass
+
+        def work():
             try:
-                editor_window.after(0, _mark)
+                st, _ver = _chk()
             except Exception:
-                pass
+                st = "OFFLINE"
+
+            def ui():
+                if st == "NEW":
+                    _download_bg()
+                elif st == "LOGIN_REQUIRED":
+                    _show_need_login()
+                elif st == "NOT_STAFF":
+                    _show_not_staff()
+            _on_ui(ui)
+        _th.Thread(target=work, daemon=True).start()
+
+    if _contacts_missing or _contacts_empty:
+        _CONTACTS_MISSING_WARNED[0] = True   # 這裡已經提示了，產生報告時不再跳視窗
     try:
-        import threading as _th
-        _th.Thread(target=_check_contacts_update_bg, daemon=True).start()
+        _contacts_auto()
     except Exception:
         pass
 

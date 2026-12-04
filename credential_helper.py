@@ -234,11 +234,17 @@ def open_credential_manager(parent=None):
         owns_root = False
 
     dlg.title("帳密管理")
-    dlg.geometry("820x580")
+    _W, _H = 860, 680                      # 12-04 上面多了「阿生地圖帳號(Google 登入)」一列
+    dlg.geometry(f"{_W}x{_H}")
     dlg.update_idletasks()
-    x = (dlg.winfo_screenwidth() - 820) // 2
-    y = (dlg.winfo_screenheight() - 580) // 2
-    dlg.geometry(f"+{x}+{y}")
+    x = (dlg.winfo_screenwidth() - _W) // 2
+    y = (dlg.winfo_screenheight() - _H) // 2
+    try:                                   # 整個放進工作列以上
+        import deal_ui as _dui
+        _W, _H, x, y = _dui.fit_in_work_area(dlg, _W, _H, x, y)
+    except Exception:
+        pass
+    dlg.geometry(f"{_W}x{_H}+{x}+{y}")
 
     tk.Label(dlg, text="帳密管理（Windows 認證管理員）",
              font=("Microsoft JhengHei", 13, "bold"),
@@ -249,14 +255,11 @@ def open_credential_manager(parent=None):
     list_frame = tk.Frame(dlg)
     list_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
 
-    # 表頭
-    tk.Label(list_frame, text="服務", font=("Microsoft JhengHei", 10, "bold"),
-             anchor='w').grid(row=0, column=0, sticky='w', pady=(0, 6))
-    tk.Label(list_frame, text="目前帳號", font=("Microsoft JhengHei", 10, "bold"),
-             anchor='w').grid(row=0, column=1, sticky='w', pady=(0, 6), padx=10)
-
     # 每一行的 widget 用 dict 儲存，方便 refresh
     rows = {}
+    extra = []            # 表頭、未登入提示這些不屬於某一列的 widget
+    # 12-04 不提供「看密碼」：查過這台筆電沒有 Windows PIN/指紋、開機免密碼，沒辦法確認坐在電腦前的是本人；
+    #       密碼維持原本的設計「永遠不顯示」(修改時也不預填)，忘了就重設
 
     def _mask_for_display(svc, user):
         """個資遮蔽：自然人憑證（身分證號）等敏感欄位顯示時遮蔽中間段
@@ -321,36 +324,126 @@ def open_credential_manager(parent=None):
 
         rows[svc] = widgets
 
-    # 初始化所有行（從 row=1 開始，row=0 是表頭）
-    # 同事限定的項目(富住通)先不列；背景向阿生地圖確認是同事後再補上，不讓視窗卡著等網路
     def _saved(s):
         try:
             return bool(get_credentials(s)[0])
         except Exception:
             return False
-    shown = visible_services(False, _saved)
-    for i, (svc, label) in enumerate(shown, start=1):
-        refresh_row(svc, label, i)
-    pending = [x for x in KNOWN_SERVICES if x not in shown]
-    if pending:
-        import threading
 
-        def _add_staff_rows():
-            try:
-                if not dlg.winfo_exists():
-                    return
-            except Exception:
-                return
-            for j, (svc, label) in enumerate(pending, start=len(shown) + 1):
-                refresh_row(svc, label, j)
+    import threading
+    state = {"shown": [], "pending": [], "gen": 0}
 
-        def _check():
-            if is_fzt_staff():
+    def _clear_list():
+        for ws in list(rows.values()):
+            for w in ws:
                 try:
-                    dlg.after(0, _add_staff_rows)
+                    w.destroy()
                 except Exception:
                     pass
-        threading.Thread(target=_check, daemon=True).start()
+        rows.clear()
+        for w in extra:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        extra.clear()
+
+    def _build_list():
+        """列出帳密(帳號名稱；密碼不顯示)。同事限定的那列背景確認後補上"""
+        _clear_list()
+        state["gen"] += 1
+        for col, t in ((0, "服務"), (1, "目前帳號")):
+            w = tk.Label(list_frame, text=t, font=("Microsoft JhengHei", 10, "bold"), anchor='w')
+            w.grid(row=0, column=col, sticky='w', pady=(0, 6), padx=10 if col == 1 else 0)
+            extra.append(w)
+        # 同事限定的項目(富住通)先不列；背景向阿生地圖確認是同事後再補上，不讓視窗卡著等網路
+        shown = visible_services(False, _saved)
+        state["shown"] = shown
+        state["pending"] = [x for x in KNOWN_SERVICES if x not in shown]
+        for i, (svc, label) in enumerate(shown, start=1):
+            refresh_row(svc, label, i)
+        if state["pending"]:
+            gen = state["gen"]
+
+            def _add_staff_rows():
+                try:
+                    if not dlg.winfo_exists() or gen != state["gen"]:
+                        return
+                except Exception:
+                    return
+                for j, (svc, label) in enumerate(state["pending"], start=len(state["shown"]) + 1):
+                    refresh_row(svc, label, j)
+
+            def _check():
+                if is_fzt_staff():
+                    try:
+                        dlg.after(0, _add_staff_rows)
+                    except Exception:
+                        pass
+            threading.Thread(target=_check, daemon=True).start()
+
+    # ── 12-04 阿生地圖帳號(Google 登入)：按了自動開瀏覽器到 Google 登入，這裡不存 Google 帳號密碼 ──
+    G_BG = "#FFF8E1"
+    g = tk.Frame(dlg, bg=G_BG, highlightbackground="#F0B47A", highlightthickness=1)
+    g.pack(fill=tk.X, padx=15, pady=(8, 0), before=list_frame)
+    g_btn = tk.Button(g, text="", font=("Microsoft JhengHei", 11, "bold"), relief="groove", cursor="hand2",
+                      width=12)
+    g_btn.pack(side=tk.RIGHT, padx=10, pady=6)          # 先放按鈕，名字太長也不會把按鈕擠扁
+    g_lbl = tk.Label(g, text="", font=("Microsoft JhengHei", 12, "bold"), bg=G_BG, anchor="w", justify="left")
+    g_lbl.pack(side=tk.LEFT, padx=10, pady=8, fill=tk.X, expand=True)
+    tk.Label(dlg, text="登入後：通訊錄自動更新、看得到同事限定的項目（富住通）、行銷簡報可放你的電子名片。\n"
+                       "按了會開瀏覽器到 Google 網頁登入，程式不會存你的 Google 密碼；登入一次就會記住。",
+             font=("Microsoft JhengHei", 10), fg="#3A3A3C", justify="left", anchor="w"
+             ).pack(fill=tk.X, padx=17, pady=(2, 0), before=list_frame)
+
+    def _acct():
+        try:
+            import landmap_login
+            return landmap_login.account()
+        except Exception:
+            return None
+
+    def _g_refresh():
+        try:
+            a = _acct()
+            if a:
+                g_lbl.config(text=f"阿生地圖帳號（Google 登入）：👤 {a.get('name', '')}\n{a.get('email', '')}",
+                             fg="#1B5E20")
+                g_btn.config(text="登出", bg="#E0E0E0", fg="#1C1917", command=_g_logout)
+            else:
+                g_lbl.config(text="阿生地圖帳號（Google 登入）：未登入", fg="#7A3E00")
+                g_btn.config(text="🔑 Google 登入", bg="#F28C28", fg="white", command=_g_login)
+        except Exception:
+            pass
+
+    def _g_login():
+        try:
+            import landmap_login
+        except Exception as e:
+            messagebox.showerror("Google 登入", f"無法登入：{e}", parent=dlg)
+            return
+
+        def _done(acc):
+            _g_refresh()
+            if acc:
+                _build_list()                  # 登入了 → 重排(同事限定的那列背景確認後補上)
+        landmap_login.login(dlg, _done)
+
+    def _g_logout():
+        a = _acct() or {}
+        if not messagebox.askyesno("登出", f"目前登入：{a.get('name', '')}（{a.get('email', '')}）\n\n要登出嗎？\n"
+                                           "登出後通訊錄不會自動更新，富住通那一列也會先藏起來。", parent=dlg):
+            return
+        try:
+            import landmap_login
+            landmap_login.logout()
+        except Exception:
+            pass
+        _g_refresh()
+        _build_list()
+
+    _g_refresh()
+    _build_list()
 
     tk.Button(dlg, text="關閉", font=("Microsoft JhengHei", 11),
               width=10, command=dlg.destroy).pack(pady=10)

@@ -45,9 +45,59 @@ THEMES = {
 }
 
 
+def work_area(root):
+    """桌面可用範圍(不含工作列)：(左, 上, 右, 下)，座標跟這支程式的 tk 一樣(有沒有開高 DPI 都對)"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):   # SPI_GETWORKAREA
+            if r.right > r.left and r.bottom > r.top:
+                return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48
+
+
+def chrome_h():
+    """視窗標題列＋上下外框的高度：geometry 設的高度只算內容，外框要另外扣，不然下面會被工作列蓋住"""
+    try:
+        import ctypes
+        gm = ctypes.windll.user32.GetSystemMetrics
+        return gm(4) + 2 * (gm(33) + gm(92))      # SM_CYCAPTION + 2×(SM_CYSIZEFRAME + SM_CXPADDEDBORDER)
+    except Exception:
+        return 40
+
+
+def left_panel(root, W, mx=None, min_w=600, gap=12):
+    """主程式左邊的面板：從螢幕最上面排到工作列上緣(12-04 使用者：面板沒頂到上面、下面的按鈕被工作列蓋住)。
+    mx＝主程式視窗左緣(同一套座標)；左邊放不下 min_w 寬就置中。回 (W, H, X, Y)，W/H 是內容寬高(geometry 用)"""
+    l, t, r, b = work_area(root)
+    H = b - t - chrome_h()
+    if mx is not None and mx - gap - l >= min_w:
+        W = min(W, mx - gap - l)
+        X = l + max(0, (mx - gap - l - W) // 2)
+    else:
+        W = min(W, r - l - 20)
+        X = l + max(0, (r - l - W) // 2)
+    return W, H, X, t
+
+
+def fit_in_work_area(root, W, H, X, Y):
+    """對話框整個放進可用範圍：太高就縮、超出下緣就往上移(不被工作列蓋住按鈕)"""
+    l, t, r, b = work_area(root)
+    ch = chrome_h()
+    H = min(H, b - t - ch)
+    W = min(W, r - l - 10)
+    Y = max(t, min(Y, b - H - ch))
+    X = max(l, min(X, r - W - 10))
+    return W, H, X, Y
+
+
 def place_window(root, W, H, min_w=860):
     """子程式主視窗的位置：主程式固定在螢幕右邊 1/3 → 放在它左邊的空間，不被主程式壓住；
-    左邊放不下 min_w 寬才照舊置中。主程式位置讀程式資料夾的 window_config.json(主程式啟動時寫的)"""
+    左邊放不下 min_w 寬才照舊置中。主程式位置讀程式資料夾的 window_config.json(主程式啟動時寫的)
+    12-04：高度改成從螢幕最上面排到工作列上緣(以前置中又沒扣標題列，下面按鈕被工作列蓋住)"""
     import os
     import sys
     import json
@@ -64,11 +114,8 @@ def place_window(root, W, H, min_w=860):
             break
         except Exception:
             mx = None
-    if mx and mx - 12 >= min_w and mx < sw:
-        W = min(W, mx - 12)
-        root.geometry(f"{W}x{H}+{max(0, (mx - 12 - W) // 2)}+{max(0, (sh - H) // 2 - 20)}")
-    else:
-        root.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(10, (sh - H) // 2 - 30)}")
+    W, H, X, Y = left_panel(root, W, mx if (mx and mx < sw) else None, min_w=min_w)
+    root.geometry(f"{W}x{H}+{X}+{Y}")
     return W                            # 實際寬度(可能被主程式擠窄)：版面的換行寬度要用這個算
 
 
