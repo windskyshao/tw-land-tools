@@ -64,21 +64,34 @@ def case_of(path):
     return None
 
 
-def mark(case_dir, kind):
-    """產生完 kind(物調表/行銷簡報/業績分配表/申報書)後呼叫：記下目前物件資料的指紋。失敗不影響主流程"""
+DECK = "行銷簡報"
+DECK_LAYOUTS = ("A4橫式", "16：9", "A4直式")      # 跟 marketing_deck.PAGE_TAG 一樣(這裡只用標準函式庫，不 import 它)
+_DECK_LEGACY = {"16比9": "16：9"}
+
+
+def mark(case_dir, kind, layout=None):
+    """產生完 kind(物調表/行銷簡報/業績分配表/申報書)後呼叫：記下目前物件資料的指紋。失敗不影響主流程
+    12-05：行銷簡報三種版面各記各的(layout＝A4橫式/16：9/A4直式)。以前三種共用一個「行銷簡報」戳記，
+    只重做直式，另外兩份舊價格的提醒也一起消失。第一次分版面記時，其他版面先抄一份舊的共用戳記(保留它們原本的狀態)"""
     try:
         d = _load_df(case_dir)
         if d is None:
             return
         st = _stamps(case_dir)
-        st[kind] = fingerprint(d)
+        if kind == DECK and layout:
+            if DECK in st:
+                for t in DECK_LAYOUTS:
+                    st.setdefault(f"{DECK}/{t}", st[DECK])
+            st[f"{DECK}/{layout}"] = fingerprint(d)
+        else:
+            st[kind] = fingerprint(d)
         with open(os.path.join(case_dir, "4.其他相關", STAMP_NAME), "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
 
 
-def _newest(roots, pats):
+def _hits(roots, pats):
     hits = []
     for r in roots:
         if not r:
@@ -87,7 +100,49 @@ def _newest(roots, pats):
             hits += [h for h in glob.glob(os.path.join(r, p), recursive=True)
                      if not os.path.basename(h).startswith("~$") and "-分享版" not in os.path.basename(h)
                      and os.sep + "舊版" + os.sep not in h]
-    return max((os.path.getmtime(h) for h in hits), default=None)
+    return hits
+
+
+def _newest(roots, pats):
+    return max((os.path.getmtime(h) for h in _hits(roots, pats)), default=None)
+
+
+def _deck_layout(path):
+    """簡報檔名裡的版面(A4橫式/16：9/A4直式)；以前沒分版面的回 None"""
+    b = os.path.basename(path)
+    for t in DECK_LAYOUTS + tuple(_DECK_LEGACY):
+        if f"_{t}" in b:
+            return _DECK_LEGACY.get(t, t)
+    return None
+
+
+def _is_old(st, key, fp, t, df_t, fallback=None):
+    if key in st:
+        return st[key] != fp
+    if fallback and fallback in st:
+        return st[fallback] != fp
+    return t < df_t - 60
+
+
+def stale_deck_layouts(case_dir, extra_roots=()):
+    """行銷簡報裡，還是舊資料做的版面(照 A4橫式、16：9、A4直式 的順序；以前沒分版面的檔叫「舊檔」)"""
+    d = _load_df(case_dir)
+    if d is None:
+        return []
+    fp, st = fingerprint(d), _stamps(case_dir)
+    try:
+        df_t = os.path.getmtime(_df_path(case_dir))
+    except OSError:
+        return []
+    newest = {}
+    for h in _hits([case_dir, *extra_roots], KINDS[DECK]):
+        lay = _deck_layout(h)
+        newest[lay] = max(newest.get(lay, 0), os.path.getmtime(h))
+    out = [t for t in DECK_LAYOUTS if t in newest
+           and _is_old(st, f"{DECK}/{t}", fp, newest[t], df_t, fallback=DECK)]
+    if None in newest and _is_old(st, DECK, fp, newest[None], df_t):
+        out.append("舊檔")
+    return out
 
 
 def stale(case_dir, extra_roots=()):
@@ -103,12 +158,24 @@ def stale(case_dir, extra_roots=()):
         return []
     out = []
     for kind, pats in KINDS.items():
+        if kind == DECK:                        # 12-05：三種版面各自判斷，有一種是舊的就算
+            if stale_deck_layouts(case_dir, extra_roots):
+                out.append(kind)
+            continue
         t = _newest([case_dir, *extra_roots], pats)
         if t is None:
             continue
-        if kind in st:
-            if st[kind] != fp:
-                out.append(kind)
-        elif t < df_t - 60:
+        if _is_old(st, kind, fp, t, df_t):
             out.append(kind)
+    return out
+
+
+def describe(case_dir, extra_roots=()):
+    """給人看的清單：行銷簡報寫出是哪幾種版面，例：["物調表", "行銷簡報（A4橫式、16：9）"]"""
+    out = []
+    for k in stale(case_dir, extra_roots):
+        if k == DECK:
+            lays = stale_deck_layouts(case_dir, extra_roots)
+            k = f"{DECK}（{'、'.join(lays)}）" if lays else k
+        out.append(k)
     return out

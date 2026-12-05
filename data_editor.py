@@ -358,7 +358,7 @@ def _stale_outputs(data_final_path, fp_before):
                 roots.append(ex["path"])
         except Exception:
             pass
-        return data_stamp.stale(case_dir, roots)
+        return data_stamp.describe(case_dir, roots)     # 12-05：簡報寫出是哪幾種版面要重做
     except Exception:
         return []
 

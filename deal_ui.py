@@ -339,9 +339,10 @@ def button(parent, text, command, kind="primary", color=None, **kw):
     return RoundButton(parent, text, command, kind, color, **kw)
 
 
-def message(parent, title, text, kind="info", ok="確定", cancel="取消"):
+def message(parent, title, text, kind="info", ok="確定", cancel="取消", cancel_color=None, center_screen=False):
     """取代系統 messagebox(系統的字很小、跟這些大字視窗不成比例)。
-    kind="info"：只有確定，回 True；kind="ask"：確定/取消，回 True/False。字 16 起跳、置中於 parent。"""
+    kind="info"：只有確定，回 True；kind="ask"：確定/取消，回 True/False。字 16 起跳、置中於 parent。
+    cancel_color：取消鈕也上色(例：「沒有了」也是正常的選擇，不是放棄)；center_screen：放螢幕正中間"""
     top = tk.Toplevel(parent)
     top.withdraw()
     top.title(title)
@@ -365,17 +366,26 @@ def message(parent, title, text, kind="info", ok="確定", cancel="取消"):
         top.destroy()
     button(bar, ok, lambda: done(True), kind="primary", font=(FAMILY, 15, "bold")).pack(side="right")
     if kind == "ask":
-        button(bar, cancel, lambda: done(False), kind="ghost", font=(FAMILY, 15)).pack(side="right", padx=(0, 10))
+        if cancel_color:
+            button(bar, cancel, lambda: done(False), kind="primary", color=cancel_color,
+                   font=(FAMILY, 15, "bold")).pack(side="right", padx=(0, 10))
+        else:
+            button(bar, cancel, lambda: done(False), kind="ghost", font=(FAMILY, 15)).pack(side="right", padx=(0, 10))
     top.bind("<Return>", lambda e: done(True))
     top.bind("<Escape>", lambda e: done(False if kind == "ask" else True))
     top.protocol("WM_DELETE_WINDOW", lambda: done(False if kind == "ask" else True))
     top.update_idletasks()
-    try:   # 置中在父視窗上
-        px, py = parent.winfo_rootx(), parent.winfo_rooty()
-        pw, ph = parent.winfo_width(), parent.winfo_height()
+    try:
         w, h = top.winfo_reqwidth(), top.winfo_reqheight()
-        x = min(max(0, px + (pw - w) // 2), top.winfo_screenwidth() - w)     # 不要超出螢幕右邊
-        top.geometry(f"+{max(0, x)}+{max(0, py + (ph - h) // 3)}")
+        if center_screen:                  # 螢幕正中間(工作列以上)
+            l, t, r, b = work_area(top)
+            x, y = l + (r - l - w) // 2, t + (b - t - h) // 2
+        else:                              # 置中在父視窗上
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            x = min(max(0, px + (pw - w) // 2), top.winfo_screenwidth() - w)     # 不要超出螢幕右邊
+            y = py + (ph - h) // 3
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
     except Exception:
         pass
     top.deiconify()
@@ -423,6 +433,104 @@ def choice(parent, title, text, buttons, kind="ask", default=0):
         w, h = top.winfo_reqwidth(), top.winfo_reqheight()
         x = min(max(0, px + (pw - w) // 2), top.winfo_screenwidth() - w)     # 不要超出螢幕右邊
         top.geometry(f"+{max(0, x)}+{max(0, py + (ph - h) // 3)}")
+    except Exception:
+        pass
+    top.deiconify()
+    top.grab_set()
+    top.focus_set()
+    parent.wait_window(top)
+    return res["v"]
+
+
+def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0):
+    """有標題色帶、資訊卡、大選項卡的詢問框(12-04 使用者：「已經有同名的案件」那個彈窗好素)。
+    rows＝[(標題, 內容)]；options＝[(圖示, 標題, 說明, 主題色 key)]；badge＝資訊卡右上角的綠色標籤(例：看起來是同一戶)；
+    default＝建議的那個(加框＋「建議」標籤，Enter 選它)。回選項索引；取消/關閉回 None"""
+    top = tk.Toplevel(parent)
+    top.withdraw()
+    top.title(title)
+    top.configure(bg=BG)
+    top.resizable(False, False)
+    top.transient(parent)
+    res = {"v": None}
+    header(top, title, subtitle)
+    body = tk.Frame(top, bg=BG, padx=24, pady=16)
+    body.pack(fill="both", expand=True)
+
+    # 資訊卡
+    info = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=18, pady=12)
+    info.pack(fill="x")
+    head = tk.Frame(info, bg=CARD)
+    head.pack(fill="x")
+    tk.Label(head, text="📁 原本的案件資料夾", font=FT, fg=PRIMARY, bg=CARD).pack(side="left")
+    if badge:
+        tk.Label(head, text=f" ✓ {badge} ", font=FB, fg="white", bg=OK).pack(side="right")
+    for k, v in rows:
+        r = tk.Frame(info, bg=CARD)
+        r.pack(fill="x", pady=(6, 0))
+        tk.Label(r, text=k, font=F, fg=SUB, bg=CARD, width=9, anchor="w").pack(side="left", anchor="n")
+        tk.Label(r, text=v, font=FB, fg=TEXT, bg=CARD, anchor="w", justify="left", wraplength=680).pack(side="left")
+
+    tk.Label(body, text="要怎麼做？", font=FT, fg=TEXT, bg=BG, anchor="w").pack(fill="x", pady=(16, 6))
+
+    def done(v):
+        res["v"] = v
+        top.destroy()
+
+    for i, (icon, ttl, desc, theme) in enumerate(options):
+        main, light, edge = THEMES.get(theme, THEMES["blue"])
+        rec = i == default
+        card = tk.Frame(body, bg=light, highlightbackground=main if rec else edge,
+                        highlightthickness=3 if rec else 1, cursor="hand2")
+        card.pack(fill="x", pady=5)
+        bar = tk.Frame(card, bg=main, width=8)
+        bar.pack(side="left", fill="y")
+        d = tkfont.Font(root=top, font=(FAMILY, 20, "bold")).metrics("linespace") + 16
+        ic = tk.Canvas(card, width=d, height=d, bg=light, highlightthickness=0, cursor="hand2")
+        ic.create_oval(2, 2, d - 2, d - 2, fill=main, outline="")         # 彩色圓形＋白字(emoji 在這裡只有黑白)
+        ic.create_text(d // 2, d // 2, text=icon, font=(FAMILY, 20, "bold"), fill="white")
+        ic.pack(side="left", padx=(14, 12), pady=10)
+        txt = tk.Frame(card, bg=light, cursor="hand2")
+        txt.pack(side="left", fill="x", expand=True, pady=10, padx=(0, 14))
+        line = tk.Frame(txt, bg=light)
+        line.pack(fill="x")
+        t1 = tk.Label(line, text=ttl, font=(FAMILY, 17, "bold"), fg=main, bg=light, anchor="w", cursor="hand2")
+        t1.pack(side="left")
+        if rec:
+            tk.Label(line, text=" 建議 ", font=(FAMILY, 12, "bold"), fg="white", bg=ACCENT).pack(side="left", padx=10)
+        t2 = tk.Label(txt, text=desc, font=F, fg=TEXT, bg=light, anchor="w", justify="left", wraplength=680,
+                      cursor="hand2")
+        t2.pack(fill="x", pady=(2, 0))
+        ws = (card, ic, txt, line, t1, t2)
+        for w in ws:
+            w.bind("<Button-1>", lambda e, i=i: done(i))
+
+        def hover(on, ws=ws, light=light, edge=edge, main=main, rec=rec):
+            bg = _mix(light, main, 0.12) if on else light
+            for w in ws:
+                try:
+                    w.configure(bg=bg)
+                except tk.TclError:
+                    pass
+            card.configure(highlightbackground=main if (on or rec) else edge)
+        for w in ws:
+            w.bind("<Enter>", lambda e, h=hover: h(True))
+            w.bind("<Leave>", lambda e, h=hover: h(False))
+
+    foot = tk.Frame(top, bg=CARD, padx=20, pady=12, highlightthickness=1, highlightbackground=BORDER)
+    foot.pack(fill="x")
+    button(foot, "取消", lambda: done(None), kind="ghost", font=(FAMILY, 15)).pack(side="right")
+    top.bind("<Return>", lambda e: done(default))
+    top.bind("<Escape>", lambda e: done(None))
+    top.protocol("WM_DELETE_WINDOW", lambda: done(None))
+    top.update_idletasks()
+    try:
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        x = min(max(0, px + (pw - w) // 2), top.winfo_screenwidth() - w)
+        _W, _H, x, y = fit_in_work_area(top, w, h, x, max(0, py + (ph - h) // 4))
+        top.geometry(f"+{x}+{y}")
     except Exception:
         pass
     top.deiconify()

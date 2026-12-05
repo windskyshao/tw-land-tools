@@ -150,15 +150,38 @@ def _text_frames(shapes):
                     yield cell.text_frame
 
 
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _rel_ids(el):
+    """el 底下所有用到的關聯編號(圖片 r:embed、連結 r:id/r:link…)"""
+    return {v for e in el.iter() for k, v in e.attrib.items() if k.startswith(_R_NS)}
+
+
+def _remove_card_qr(slide):
+    """拿掉名片 QR：只拿掉圖形不夠，圖檔還留在 pptx 裡(解壓縮看得到)。
+    12-05 外部檢查發現 → 圖形拿掉後，這頁沒人再用的關聯也一起拆，存檔時圖檔就不會被寫進去。
+    (python-pptx 的 drop_rel 只數 r:id、不數圖片的 r:embed，不能用)"""
+    gone = set()
+    for sh in list(slide.shapes):
+        if sh.name == "card_qr":
+            gone |= _rel_ids(sh._element)
+            sh._element.getparent().remove(sh._element)
+    still = _rel_ids(slide._element)
+    for rid in gone - still:
+        try:
+            slide.part.rels.pop(rid)
+        except KeyError:
+            pass
+
+
 def replace_in_pptx(src, dst, olds, new):
     """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處"""
     from pptx import Presentation
     prs = Presentation(src)
     total = 0
     for slide in prs.slides:                 # 📇 12-03：個人版的電子名片 QR 是你的，給同事的要拿掉(不然客戶掃到的是你)
-        for sh in list(slide.shapes):
-            if sh.name == "card_qr":
-                sh._element.getparent().remove(sh._element)
+        _remove_card_qr(slide)
     for slide in prs.slides:
         for tf in _text_frames(slide.shapes):
             for para in tf.paragraphs:

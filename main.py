@@ -99,8 +99,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9y"
-BUILD_DATE = "2026-12-04"
+VERSION = "1.1.9z"
+BUILD_DATE = "2026-12-05"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -5311,7 +5311,15 @@ def handle_read_json_function():
                     f"• 否（N）：只是單獨處理 PDF（與 data.json 無關）\n"
                     f"           → 不需載入"
                 )
-                result = show_large_yesno("確認", prompt_text)
+                # 12-04 使用者：剛轉好、內容就是目前這件 → 不問直接載入(畫面被蓋住時問題看不到，流程會卡住)，
+                #   但要有過場訊息；對不上、或不是剛轉的舊檔，才照舊問
+                _mine = _trans_is_this_case(latest_json) and latest_time >= time.time() - 900
+                if _mine:
+                    update_message(f"✓ 謄本轉好了，是目前這件的 → 自動載入：{file_name}")
+                    _flash_notice("✓ 謄本轉好了", "是目前這件的謄本，\n自動載入、接著往下做…")
+                    result = True
+                else:
+                    result = show_large_yesno("確認", prompt_text)
                 if result:
                     # 🔥 NEW：使用者點「是」→ 把 trans 複製一份到案件資料夾 4.其他相關/
                     _copied = _copy_trans_to_case_folder(latest_json)
@@ -5389,6 +5397,41 @@ def handle_read_json_function():
     if continuous_mode_active:
         # 模擬子程序結束，觸發下一個腳本
         root.after(2000, schedule_next_script)  # 2秒後執行下一個
+
+def _trans_is_this_case(path):
+    """結構化 JSON 確定是目前案件的(地段地號對得上，順序不同也算) → True；判斷不了或不是 → False"""
+    try:
+        ok, _w, d, t, order = check_data_consistency(transcript_file=path)
+        return bool(d and t and (ok or order))
+    except Exception:
+        return False
+
+
+def _flash_notice(title, text, ms=2500):
+    """過場訊息：主程式拉到前面＋螢幕中間一張小卡，幾秒後自己消失(不用按)"""
+    try:
+        if root.state() == "iconic":
+            root.deiconify()
+        root.lift()
+        w = tk.Toplevel(root)
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        f = tk.Frame(w, bg="#55B092", padx=3, pady=3)
+        f.pack(fill="both", expand=True)
+        inner = tk.Frame(f, bg="white", padx=34, pady=22)
+        inner.pack(fill="both", expand=True)
+        tk.Label(inner, text=title, bg="white", fg="#2E7D5B", font=("Microsoft JhengHei UI", 20, "bold")).pack()
+        tk.Label(inner, text=text, bg="white", fg="#333333", font=("Microsoft JhengHei UI", 15),
+                 justify="center").pack(pady=(10, 0))
+        w.update_idletasks()
+        x = (w.winfo_screenwidth() - w.winfo_reqwidth()) // 2
+        y = (w.winfo_screenheight() - w.winfo_reqheight()) // 3
+        w.geometry(f"+{x}+{y}")
+        w.update()
+        w.after(ms, lambda: w.winfo_exists() and w.destroy())
+    except Exception:
+        pass
+
 
 def _trans_other_case(path):
     """結構化 JSON 是別的案件的 → 回那個案件名(例：左營區果貿段17)；是這個案件或判斷不了 → 回 \"\""""
@@ -8453,6 +8496,192 @@ def _recheck_transcript_link(unlink=True):
     update_divider()
 
 
+# ===================== 📥 建好新案件後接謄本(12-04) =====================
+# 問「這件的謄本調了嗎？」→ 還沒調：帶去調(電子/電傳)；已經調好：開使用者常放謄本的資料夾(記住)，
+# 讀 PDF 上的地段地號挑出是這件的 → 複製進 0.謄本 → 接著結構化。比對邏輯在 transcript_intake.py
+_intake = {"pending": False}
+
+
+def _intake_case():
+    """(data.json 主檔內容, 案件資料夾, 案件名)；沒有回 (None, None, "")"""
+    try:
+        with open(os.path.join(PROGRAM_DIR, 'data.json'), 'r', encoding='utf-8') as f:
+            dl = json.load(f)
+        d0 = dl[0]
+        name = f"{d0.get('area', '')}{d0.get('section', '')}-{d0.get('lot_number', '')}"
+        return dl, get_work_folder(name), name
+    except Exception:
+        return None, None, ""
+
+
+def _intake_scan(paths, targets):
+    import transcript_intake as TI
+    infos = [TI.read_pdf(p) for p in paths]
+    return infos, TI.expand_targets(targets, infos)
+
+
+def _transcript_intake(force=False):
+    """建好新案件後：這件的謄本調了嗎？(force＝手動叫出來，已經都有也照樣問)。
+    沒問的時候在訊息欄說原因；出錯也寫出來(使用者 12-04：選「接著用舊的」後沒問，看不出為什麼)"""
+    try:
+        _transcript_intake_run(force)
+    except Exception as e:
+        update_message(f"[提醒] 問謄本調了沒的時候出錯：{e}")
+
+
+def _transcript_intake_run(force=False):
+    if is_running or continuous_mode_active:
+        if is_running:
+            root.after(3000, lambda: _transcript_intake(force))     # 有功能在跑 → 等它結束再問
+        return
+    import transcript_intake as TI
+    dl, case_dir, name = _intake_case()
+    if not dl or not case_dir:
+        return
+    targets = TI.case_targets(dl)
+    if not targets:
+        return
+    tdir = os.path.join(case_dir, "0.謄本")
+    have, tg = _intake_scan(TI.pdfs_in(tdir, limit=300), targets)
+    cov = TI.coverage(tg, have)
+    if not force:
+        if cov and all(ok for _t, ok in cov):
+            update_message(f"📄 【{name}】每一筆都已經有謄本（在「0.謄本」）")
+            return                              # 每一筆都有謄本了(例：同名舊案件接著用)
+        if selected_json_path and not _structured_problem():
+            update_message(f"📄 【{name}】已經接上這件的謄本結構化資料")
+            return                              # output 已經自動接上這件的結構化資料
+    missing = [t for t, ok in cov if not ok]
+    ans = show_large_choice(
+        "這件的謄本調了嗎？",
+        f"案件【{name}】\n\n{TI.checklist_text(cov)}\n\n"
+        "還沒調 → 帶你去調（電子或電傳）。\n已經調好、放在電腦裡 → 從那個資料夾拿進來，程式會幫你看是不是這件的。",
+        [("📥 還沒調，現在調", "#55B092"), ("📂 已經調好了，從資料夾拿進來", "#1976D2"), ("先不用", "#9E9E9E")])
+    if ans == 0:
+        _intake_fetch()
+    elif ans == 1:
+        _intake_import(dl, case_dir, name, targets)
+    else:
+        update_message(f"📄 謄本先不處理（{len(missing)} 筆還沒有謄本）。要調：【謄本與土增稅】全國地政電子謄本／電傳資訊系統")
+
+
+def _intake_fetch(missing_note=""):
+    """帶去調謄本：選電子或電傳 → 開調閱程式(調完會自動問要不要轉成資料＋算土增稅)"""
+    ans = show_large_choice(
+        "要用哪一種調謄本？",
+        (missing_note + "\n\n" if missing_note else "") +
+        "全國地政電子謄本：用帳密管理裡存的 HiNet 帳號（或自然人憑證）申請電子謄本。\n"
+        "電傳資訊（光特）：用電傳帳號查標示部、所有權部、他項權利部。\n\n"
+        "調完會自動問你要不要轉成資料、算土增稅。",
+        [("全國地政電子謄本", "#B8860B"), ("電傳資訊（光特）", "#00838F"), ("取消", "#9E9E9E")])
+    if ans == 0:
+        update_message("歡迎使用【全國地政電子謄本】小程式，模組加載中...")
+        toggle_buttons(hinet_button, "全國地政電子謄本", "hinet.py")
+    elif ans == 1:
+        toggle_buttons(qpt_hinet_button, "電傳資訊系統(光特)", "qpt_hinet.py")
+
+
+def _intake_import(dl, case_dir, name, targets):
+    # 12-04 使用者：不用自己做的清單面板，直接開檔案總管選謄本；選完再檢查是不是這件的
+    import transcript_intake as TI
+    global _struct_with_tax
+    try:
+        cfg = load_config() or {}
+    except Exception:
+        cfg = {}
+    init = cfg.get("transcript_import_last_dir")
+    if not init or not os.path.isdir(init):
+        init = os.path.join(os.path.expanduser("~"), "Downloads")
+        if not os.path.isdir(init):
+            init = os.path.expanduser("~")
+    picked = filedialog.askopenfilenames(
+        title=f"選【{name}】的謄本（可以一次選好幾份，按住 Ctrl 點）",
+        initialdir=init, parent=root,
+        filetypes=[("PDF 謄本", "*.pdf"), ("所有檔案", "*.*")])
+    picked = list(picked or [])
+    if not picked:
+        update_message("📂 沒有拿謄本進來")
+        return
+    try:                                        # 記住這次的資料夾(每個人放的地方不一樣)
+        cfg["transcript_import_last_dir"] = os.path.dirname(picked[0])
+        save_config(cfg, show_message=False)
+    except Exception:
+        pass
+    update_message(f"📂 檢查選的 {len(picked)} 份謄本是不是這件的…")
+    root.update_idletasks()
+    infos, tg = _intake_scan(picked, targets)
+    info_of = dict(zip(picked, infos))
+    stat_of = {p: TI.file_status(i, tg) for p, i in zip(picked, infos)}
+    keep = []
+    for p in picked:
+        st, inf = stat_of.get(p), info_of.get(p) or {}
+        if st == TI.MISMATCH:
+            a = show_large_choice(
+                "這份不是這件的謄本",
+                f"{os.path.basename(p)}\n\n謄本上寫的是：{TI.describe(inf)}\n這個案件是：{name}\n\n要怎麼處理？",
+                [("我確定要放", "#F28C28"), ("放棄這份", "#9E9E9E"), ("重新查詢、建立新案件", "#1976D2")])
+            if a == 0:
+                keep.append(p)
+            elif a == 2:
+                _intake_copy(keep, case_dir)
+                q = TI.lookup_text(inf)
+                update_message(f"🔎 為「{TI.describe(inf)}」建新案件；建好後再從同一個資料夾拿這份謄本")
+                root.after(300, lambda: open_quick_lookup(q) if q else show_quick_intro(force=True, intent="new"))
+                return
+        elif st == TI.UNKNOWN:
+            if show_large_choice(
+                    "看不出是不是這件的",
+                    f"{os.path.basename(p)}\n\n這份讀不出地段地號（可能是掃描或拍照的），看不出是不是【{name}】的。\n要放進來嗎？",
+                    [("放進來", "#55B092"), ("不要", "#9E9E9E")]) == 0:
+                keep.append(p)
+        else:
+            keep.append(p)
+    if not keep:
+        update_message("📂 沒有拿謄本進來")
+        return
+    _intake_copy(keep, case_dir)
+    # 拿完再對一次清單：還缺的帶去調
+    tdir = os.path.join(case_dir, "0.謄本")
+    have, tg = _intake_scan(TI.pdfs_in(tdir, limit=300), targets)
+    cov = TI.coverage(tg, have)
+    missing = [t for t, ok in cov if not ok]
+    if missing:
+        if show_large_choice(
+                "還有幾筆沒有謄本",
+                f"已放進「0.謄本」：{len(keep)} 份。\n\n{TI.checklist_text(cov)}\n\n缺的要現在去調嗎？",
+                [("📥 去調缺的", "#55B092"), ("先不用，用現有的轉資料", "#1976D2")]) == 0:
+            _intake_fetch("缺：" + "、".join(t["label"] for t in missing))
+            return
+    tools = [info_of[p].get("tool") for p in keep if info_of.get(p, {}).get("tool")]
+    kind = max(set(tools), key=tools.count) if tools else None
+    _struct_with_tax = True
+    if kind:
+        _offer_structuring(f"已把 {len(keep)} 份謄本放進【{name}】的「0.謄本」。", kind_hint=kind, auto=True)
+    else:
+        _offer_structuring(f"已把 {len(keep)} 份謄本放進【{name}】的「0.謄本」，還沒轉成資料。")
+    if not is_running:
+        _struct_with_tax = False
+
+
+def _intake_copy(paths, case_dir):
+    if not paths:
+        return
+    tdir = os.path.join(case_dir, "0.謄本")
+    os.makedirs(tdir, exist_ok=True)
+    n = 0
+    for p in paths:
+        try:
+            _copy_into(p, tdir)
+            n += 1
+        except Exception as e:
+            update_message(f"[複製失敗] {os.path.basename(p)}：{e}")
+    update_message(f"📥 已複製 {n} 份謄本到「{tdir}」")
+    try:
+        _cf_refresh(force=True)
+    except Exception:
+        pass
+
+
 def open_quick_lookup(text):
     """萬用查詢欄：沒有子程式在跑時，下方輸入欄打地址/地號 → 查地號、建號、社區 → 建立案件"""
     try:
@@ -8488,6 +8717,9 @@ def open_quick_lookup(text):
             update_title_from_data_json()
         except Exception:
             pass
+        # 12-04 建好／接著用舊的／加進目前案件(問完還有沒有要加的)→ 接著問謄本調了沒
+        #       (使用者：選「接著用舊的」沒問；舊資料夾也可能還沒有謄本。每一筆都有謄本的話 _transcript_intake 自己會略過)
+        _intake["pending"] = True
         root.after(400, _ask_more_lots)
 
     def _ask_more_lots():
@@ -8496,12 +8728,15 @@ def open_quick_lookup(text):
         name = quick_case.case_name(os.path.join(PROGRAM_DIR, 'data.json')) or "這個案件"
         if deal_ui.message(root, "還有要加的嗎？",
                            f"已存進【{name}】。\n\n這個案子還有其他地號或門牌要加進來嗎？",
-                           kind="ask", ok="還有，繼續查", cancel="沒有了"):
+                           kind="ask", ok="還有，繼續查", cancel="沒有了",
+                           cancel_color="#55B092", center_screen=True):   # 12-04 使用者：放正中間、「沒有了」也上色
             quick_case.set_intent("add", name)
             update_message(f"➕ 接著查下一筆，查好按「加入 {name}」")
             open_quick_panel()
         else:
             quick_case.set_intent(None)
+            if _intake.pop("pending", False):
+                root.after(300, _transcript_intake)
 
     update_message(f"🔎 查詢「{text}」…（結果會開新視窗）")
     # 🔥 寫「程式資料夾的 data.json 主檔」(跟地籍便民一樣)，再由 quick_case 備份到案件資料夾/4.其他相關。

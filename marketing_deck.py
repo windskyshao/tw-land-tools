@@ -2975,12 +2975,13 @@ def main():
         o = make_one(a, d, exp, chosen, page_out(out, pg), pg, template, show_agents, back_cover, sel)
         if o:
             outs.append(o)
-    if outs:                                    # 12-03：記下用哪一版物件資料做的(之後改了租金/售價會提醒重做)
-        try:
-            import data_stamp
-            data_stamp.mark(a.case_dir, "行銷簡報")
-        except Exception:
-            pass
+            # 12-03：記下用哪一版物件資料做的(之後改了租金/售價會提醒重做)
+            # 12-05：每種版面各記各的，只重做直式時，橫式/16:9 還是舊的就繼續提醒
+            try:
+                import data_stamp
+                data_stamp.mark(a.case_dir, "行銷簡報", layout=PAGE_TAG[pg])
+            except Exception:
+                pass
     if not a.no_open and outs:
         try:
             os.startfile(outs[0] if len(outs) == 1 else (deck_root_of(outs[0]) or os.path.dirname(os.path.abspath(outs[0]))))

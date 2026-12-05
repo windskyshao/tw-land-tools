@@ -375,6 +375,11 @@ class QuickCaseWindow:
         self.res = out
 
     def _poll(self):
+        try:                                        # 視窗已被關掉(例：又查了一次，舊的自動關)→ 不用再更新
+            if not self.top.winfo_exists():
+                return
+        except tk.TclError:
+            return
         if self.res is None and self.err is None:
             try:
                 self.top.after(200, self._poll)
@@ -914,19 +919,19 @@ class QuickCaseWindow:
             return mode
         same = bool(info["builds"] & {b["build_no"] for e in entries for b in e.get("builds") or []})
         doors = "、".join(info["doors"][:3]) + (f" 等 {len(info['doors'])} 戶" if len(info["doors"]) > 3 else "")
-        idx = ui.choice(
-            self.top, "已經有同名的案件",
-            f"已經有同一個地號的案件資料夾「{name}」\n\n"
-            f"上次動過：{time.strftime('%Y-%m-%d', time.localtime(info['mtime']))}　　裡面有 {info['n']} 個檔案\n"
-            f"門牌／建號：{doors or '（沒有指定建號）'}\n"
-            + ("→ 看起來是同一戶\n" if same else "") + "\n"
-            "●接著用舊的：這次查的加進原本那個案件\n"
-            "●舊的留存，開全新的：新案件從頭開始；舊資料夾改名成\n"
-            f"　「{name}_舊{time.strftime('%Y%m%d')}」，檔案都在",
-            [("取消", "ghost"), ("接著用舊的", "primary" if same else "ghost"),
-             ("舊的留存，開全新的", "ghost" if same else "primary")], default=1 if same else 2)
-        if not idx:
+        # 12-04 使用者：這個彈窗好素 → 標題色帶＋資訊卡＋兩張大選項卡(建議的加框)
+        pick = ui.pick_cards(
+            self.top, "已經有這個地號的案件", f"「{name}」已經有資料夾了",
+            [("上次動過", time.strftime('%Y-%m-%d', time.localtime(info['mtime']))),
+             ("裡面有", f"{info['n']} 個檔案"),
+             ("門牌／建號", doors or "（沒有指定建號）")],
+            [("舊", "接著用舊的", "這次查的加進原本那個案件，裡面的檔案、謄本接著用。", "green"),
+             ("新", "舊的留存，開全新的",
+              f"新案件從頭開始；舊資料夾改名成「{name}_舊{time.strftime('%Y%m%d')}」，檔案都還在。", "blue")],
+            badge="看起來是同一戶" if same else None, default=0 if same else 1)
+        if pick is None:
             return None
+        idx = pick + 1                      # 1＝接著用舊的、2＝舊的留存開全新的(下面照舊)
         if idx == 1:
             if not info["has_data"]:
                 return "new"                # 舊資料夾沒有地號清單：直接用這個資料夾
@@ -2174,5 +2179,17 @@ def open_panel(root, input_widget, flag_dir, on_query, tab=None, restore=None, c
                       case_info=case_info)
 
 
+_QC = {"w": None}      # 目前開著的「快速建立案件」視窗
+
+
 def open_quick_case(root, text, data_json_path, base_dir, on_saved=None, log=None, input_widget=None):
-    return QuickCaseWindow(root, text, data_json_path, base_dir, on_saved, log, input_widget)
+    # 12-04 使用者：地址打錯出現「查不到」的視窗沒關，在下方輸入欄重查建好案件後，舊視窗還留著
+    #       → 開新的之前先把上一個關掉(同一時間只留一個)
+    old = _QC["w"]
+    try:
+        if old is not None and old.top.winfo_exists():
+            old.top.destroy()
+    except Exception:
+        pass
+    _QC["w"] = QuickCaseWindow(root, text, data_json_path, base_dir, on_saved, log, input_widget)
+    return _QC["w"]
