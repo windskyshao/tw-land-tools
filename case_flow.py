@@ -228,13 +228,20 @@ def scan(case, stage="委託", running=None, account=None):
     req_n = len(docs)
     if dev:
         docs.append(perf + (True,))
+    # 12-11 使用者：物調表做好了，大按鈕(和「歡迎回來」彈窗)還是「物件編輯器」→ 改成下一份要做的(照順序 物調表→簡報→業績分配表)
+    _miss = [d_ for d_ in docs[:req_n] if not d_[1]]
+    _acts = [("物件編輯器", "editor", not fin and not dev)]
+    if fin and done_n and _miss:
+        _n = _miss[0][0]
+        _acts = [((f"重做{_n.replace(OLD, '')}" if OLD in _n else f"做{_n}"), _miss[0][2], True),
+                 ("物件編輯器", "editor", False)]
     # 租賃申報書是成交、簽好租約才做：列出來可以點，但不算進這步有沒有做完
     if rent:
         _rr = bool(_glob(f, "**/實價登錄申報書*.pdf"))
         docs.append(("申報書(成交時)" + (OLD if _rr and "申報書" in old else ""), _rr and "申報書" not in old, "doc_rent", True))
     add("editor", "做", "物件資料與文件", "done" if done_n == req_n else ("skip" if dev and not done_n else "todo"),
         "　".join(f"{n}\u00a0{'✓' if ok else '□'}" for n, ok, _ in (d[:3] for d in docs[:req_n])) if (done_n or not dev) else later,
-        [("物件編輯器", "editor", not fin and not dev)],
+        _acts,
         tip=f"物件編輯器：謄本、分區、使照的資料會自動帶進來，補上{'租金' if rent else '售價'}、格局、車位等。\n"
             "物調表、簡報、業績分配表做好這步就打勾（業績分配表呈報公司時要附）；\n申報書成交、簽好租約再做，不影響打勾。",
         items=docs if (done_n or not dev) else None)
@@ -260,13 +267,16 @@ def scan(case, stage="委託", running=None, account=None):
     SHARE_TIP = ("選一位同事（跟物件編輯器的承辦人同一份通訊錄），\n"
                  "把你個人版簡報裡的姓名電話換成他的，另存到「7.行銷簡報\\分享給同事\\他的名字」，\n"
                  "PPT、PDF、每頁圖都有，直接用 LINE 傳給他。")
-    if fin:
+    # 12-07 使用者：行銷簡報按鈕要等物調表產生了才出現(簡報用物調表同一份資料，先把物調表做好)；
+    #   以前做過簡報的照樣出現(要重做、分享給同事)
+    survey_made = bool(_glob(f, "物件個案調查表*.docx", "物件個案調查表*.pdf"))
+    if fin and (survey_made or my_deck):
         acts = [("🎞 重做行銷簡報" if my_deck else "🎞 做行銷簡報", "doc_deck", True, DECK_TIP)]
         if my_deck:
             acts.append(("👥 分享給同事", "deck_share", True, SHARE_TIP))
         add("deck", "做", "行銷簡報", "extra",
             ("⚠ 物件資料改過了，簡報還是舊的，請按「重做行銷簡報」" if "行銷簡報" in old else "已做好，可以重做或分享給同事")
-            if my_deck else "物件資料存好了，可以做簡報",
+            if my_deck else "物調表做好了，可以做簡報",
             acts, tip=DECK_TIP)
         steps[-1]["icon"] = "🎞"
 
@@ -921,8 +931,8 @@ class BigButton(tk.Canvas):
 SOLO_TOOLS = [
     ("🗺", "地籍圖處理工具", "標邊長、路名路寬、多頁接圖", "solo_cadastral"),
     ("📥", "調謄本", "自己打地號調，調完自動建資料夾", "solo_fetch"),
-    ("📄", "謄本結構化", "選謄本 PDF 轉成資料，自動建資料夾", "solo_struct"),
-    ("💰", "謄本結構化＋土增稅", "轉好順便算稅；轉過的直接算", "solo_tax"),
+    ("📄", "謄本結構化（已有謄本）", "轉成資料、自動建資料夾", "solo_struct"),   # 12-08 使用者：括弧註明「已有謄本」
+    # 12-07 使用者：「謄本結構化＋土增稅」拿掉——結構化程式裡就有「💰 轉好後順便算土增稅」，不用兩顆
 ]
 
 TOOLBOX = [   # 只放「步驟」裡沒有的：各項查詢在第 2 步「清單」(連續模式)可以單跑，謄本/土增稅/物件編輯器在各步驟
@@ -1288,6 +1298,10 @@ class Guide(tk.Frame):
         auto = todo[0] if todo else None
         cur = next((s for s in main if s["key"] == self.pick), None) or auto
         done = {s["key"] for s in main if s["state"] == "done"}
+        # 12-09 使用者：清單收起來時，做好一步、或子程式跑完 → 自動展開(才看得到下一步，或改去做別的/重做前面的)
+        if (self._prev_done is not None and done - self._prev_done) or (getattr(self, "_was_busy", None) and not self.busy):
+            self.list_open = True
+        self._was_busy = self.busy
         if self._prev_done is not None and auto:
             new = [s for s in main if s["key"] in done - self._prev_done]
             if new:                         # 剛做好一步 → 打勾、自動換到下一步
@@ -1330,7 +1344,8 @@ class Guide(tk.Frame):
                 "deliver": "owner_pack" if self.stage == "開發" else "merge",   # 合併列印會先讓你勾選、預覽
                 "struct": "struct" if st != "done" else None,
                 "tax": "tax_fin" if st != "done" else None,
-                "export": "export_open" if st == "done" else None,
+                # 12-09 使用者：清單點「10. 匯出」就要動作，不用再點上面大按鈕(匯出不花錢，只是複製一份到公司共用的地方)
+                "export": "export_open" if st == "done" else "export",
                 }.get(k)
 
     def _open_step(self, s):
@@ -1399,10 +1414,12 @@ class Guide(tk.Frame):
         row = self.items_row = tk.Frame(box, bg=ORANGE_BG)
         row.pack(fill=tk.X, pady=(M.px(6), 0), **pad)
         cols = len(items) if len(items) <= 3 else 2          # 4 格(租件多申報書)排成 2×2，字才不會被切
+        # 12-10 使用者：跟物件編輯器下面同一套順序——第一個還沒做的(必做)那格標「👉」＝下一份
+        nxt = next((j for j, it in enumerate(items) if not it[1] and not (len(it) > 3 and it[3])), None)
         for i, it in enumerate(items):
             name, ok, key = it[:3]
             opt = len(it) > 3 and it[3]             # 選做(如租賃申報書，成交時才做)：灰框，不算進這步做完沒
-            c = tk.Label(row, text=("✓ " if ok else "□ ") + name, font=(FAM, 14, "bold"), cursor="hand2",
+            c = tk.Label(row, text=("✓ " if ok else ("👉 " if i == nxt else "□ ")) + name, font=(FAM, 14, "bold"), cursor="hand2",
                          bg=GREEN_BG if ok else "white", fg=GREEN if ok else (INK2 if opt else ORANGE_DK),
                          highlightbackground=GREEN if ok else ("#C9C2B8" if opt else ORANGE), highlightthickness=2,
                          pady=M.px(4))
@@ -1623,9 +1640,10 @@ class Guide(tk.Frame):
     def _ask_stage(self, box, pad):
         self.stage_box = box                         # 功能提示要指這裡
         self._head(box, "先問一下：這件已經委託了嗎？")
-        _autowrap(tk.Label(box, text="●已委託：" + STAGE_HELP["委託"].split("：", 1)[1] + "\n\n"     # ● 後面不空格：不然換行會把 ● 單獨留一行
-                                     "●開發中：" + STAGE_HELP["開發"].split("：", 1)[1] + "\n\n"
-                                     "選錯沒關係，之後隨時可以在最上面「已委託／開發中」切換。",
+        # 12-10 使用者：說明簡單些，讓下面訊息欄多幾行(詳細說明留在最上面切換鈕的滑鼠提示 STAGE_HELP)
+        _autowrap(tk.Label(box, text="●已委託：屋主已簽約，資料全部備齊交公司。\n"     # ● 後面不空格：不然換行會把 ● 單獨留一行
+                                     "●開發中：還在爭取委託，先做免費查詢。\n"
+                                     "選錯沒關係，之後可在最上面切換。",
                            font=(FAM, 14), bg=ORANGE_BG, fg=INK, anchor="w", justify="left")).pack(
             fill=tk.X, pady=(M.px(2), 0), **pad)
         row = tk.Frame(box, bg=ORANGE_BG)
@@ -1655,11 +1673,13 @@ class Guide(tk.Frame):
             _autowrap(tk.Label(box, text="不用先建案件，也不用選委託或開發，直接用：\n（跟謄本有關的，做完會照地號自動建好資料夾）", font=(FAM, 14), bg="#F4EEF8", fg=INK,
                                anchor="w", justify="left")).pack(fill=tk.X, padx=M.px(14))
         # 一行一顆(主程式視窗窄，三顆並排「地籍圖處理工具」會被切掉)
-        for i, (icon, name, desc, key) in enumerate(SOLO_TOOLS):
+        # 12-08 使用者：謄本結構化跟上面「📄 已經有謄本？」重覆 → 這裡不列
+        tools = [t for t in SOLO_TOOLS if t[3] != "solo_struct"]
+        for i, (icon, name, desc, key) in enumerate(tools):
             b = BigButton(box, f"{icon} {name}" if small else f"{icon} {name}　{desc}", (lambda k=key: self.on_action(k)),
                           height=M.px(34 if small else 44), size=13 if small else 14, color="#E4D7EE", fg=INK)
             b.pack(fill=tk.X, padx=M.px(14), pady=(M.px(6 if small else 8) if i == 0 else M.px(4 if small else 6),
-                                                   M.px(8 if small else 12) if i == len(SOLO_TOOLS) - 1 else 0))
+                                                   M.px(8 if small else 12) if i == len(tools) - 1 else 0))
 
     def show_empty(self, text, btn_text, command, account=None):
         """還沒有案件：第 1 步 建立案件"""
@@ -1675,7 +1695,10 @@ class Guide(tk.Frame):
         _autowrap(tk.Label(box, text=GUIDE_HELP["case"], font=(FAM, 14), bg=ORANGE_BG, fg=INK, anchor="w",
                            justify="left")).pack(fill=tk.X, padx=M.px(14), pady=(M.px(4), 0))
         BigButton(box, btn_text, command, height=M.px(58), size=18).pack(fill=tk.X, padx=M.px(14),
-                                                                          pady=(M.px(10), M.px(12)))
+                                                                          pady=(M.px(10), M.px(4)))
+        # 12-08 手上已經有謄本的人不知道從哪裡開始 → 直接選謄本，結構化後照地號自動建案件
+        BigButton(box, "📄 已經有謄本？直接選謄本建案件", lambda: self.on_action("solo_struct"), height=M.px(44),
+                  size=15, color="#A9D2F0", fg=INK).pack(fill=tk.X, padx=M.px(14), pady=(M.px(4), M.px(12)))
         self._draw_solo(self.cur)
         self._draw_foot(stage=False)
         self.card._fit()

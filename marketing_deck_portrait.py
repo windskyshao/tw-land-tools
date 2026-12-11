@@ -332,7 +332,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                 plans = hits[:3]
                 break
     plans = M.plan_pages(M.sel_paths(sel, "plan", plans))
-    cad = first(os.path.join("0.謄本", "*地籍圖*標註*.pdf")) or first(os.path.join("0.謄本", "*地籍圖*.pdf"))
+    cad = (M.cadastral_pdfs(roots) or [None])[0]
     cad_pages = M.sel_paths(sel, "cadastral", [cad] if cad else [])
     layouts = [p["path"] for p in by[M.LAYOUT_CAT]]
     names = {os.path.basename(x).lower() for x in layouts}
@@ -350,7 +350,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             pass
     if not f["dims_show"] and cad_pages:
         try:
-            dm = M.parcel_dims(cad_pages[0])
+            dm = M.parcel_dims(next((p for p in cad_pages if "_行銷" not in os.path.basename(p)), cad_pages[0]))
             if dm:
                 f["dims_show"] = f"約 {dm['frontage']:g}／{dm['depth']:g} 米（地籍圖量測）"
         except Exception:

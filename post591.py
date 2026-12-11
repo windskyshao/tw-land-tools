@@ -86,6 +86,38 @@ def parse_door(door, city, area):
     return out
 
 
+_CN = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def cn_int(t):
+    """國字/阿拉伯數字 → int：十一→11、二十三→23、一百零五→105、12→12；看不懂回 None"""
+    t = to_half(str(t or "")).strip()
+    if t.isdigit():
+        return int(t)
+    if not t or any(ch not in _CN and ch not in "十百" for ch in t):
+        return None
+    n, cur = 0, 0
+    for ch in t:
+        if ch == "百":
+            n += (cur or 1) * 100
+            cur = 0
+        elif ch == "十":
+            n += (cur or 1) * 10
+            cur = 0
+        else:
+            cur = _CN[ch]
+    return n + cur
+
+
+def floor_of(door):
+    """門牌的樓層 → (樓, 之)。例：OO路123號十一樓之２ → ("11", "2")；沒寫樓層回 ("", "")"""
+    m = re.search(r"號(?:之\d+)?([0-9０-９零〇一二兩三四五六七八九十百]+)樓(?:之([0-9０-９零〇一二三四五六七八九十]+))?", str(door or ""))
+    if not m:
+        return "", ""
+    fl, zhi = cn_int(m.group(1)), cn_int(m.group(2)) if m.group(2) else None
+    return (str(fl) if fl is not None else ""), (str(zhi) if zhi is not None else "")
+
+
 def roc_date(s):
     """「民國066年01月19日」→ ('66','1','19')；看不懂回 None"""
     m = re.search(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", to_half(s))
@@ -757,6 +789,23 @@ def _click_option(c, text):
     return bool(p)
 
 
+def _settle(c, sec=20):
+    """等刊登頁定下來：回 "login"(被轉到登入頁) / "form"(看得到刊登選項，再等 2 秒確定沒被轉走) / ""(逾時)"""
+    end = time.time() + sec
+    while time.time() < end:
+        try:
+            u = c.js("location.href") or ""
+            if "/login" in u:
+                return "login"
+            if "post/" in u and c.js("!!document.body&&document.body.innerText.includes('房屋法定用途')"):
+                time.sleep(2)                       # 「登錄已過期」可能慢一點才轉走
+                return "login" if "/login" in (c.js("location.href") or "") else "form"
+        except Exception:
+            pass                                # 換頁中 js 會失敗：等一下再看
+        time.sleep(.5)
+    return ""
+
+
 def open_form(c, options):
     """options＝第 1 步依序要點的選項，例：("出售","住家用","住宅","透天厝") 或 ("出售","農業用","土地")"""
     try:
@@ -767,23 +816,42 @@ def open_form(c, options):
             c.call("Browser.setWindowBounds", windowId=wid, bounds={"windowState": "maximized"})
     except Exception:
         pass
-    c.call("Page.navigate", url=POST_URL)
-    time.sleep(3)
-    if not login_if_needed(c):
-        raise RuntimeError("591 登入失敗，請在 Chrome 視窗自己登入後再按一次")
-    if "post/first" not in (c.js("location.href") or ""):
+    for attempt in range(2):
         c.call("Page.navigate", url=POST_URL)
-        time.sleep(3)
-    c.wait("document.body.innerText.includes('房屋法定用途')", 20)
-    for t in options:
-        if "post/two" in (c.js("location.href") or ""):
-            break
-        for _ in range(10):                     # 等選項出現(點了上一個才會長出下一排)
-            if _click_option(c, t):
+        # 12-09 使用者：登入過期時 591 先在刊登頁跳「登錄已過期」，過一下才轉到登入頁。
+        # 以前固定等 3 秒就判斷 → 那時還不是登入頁 → 沒自動登入，後來被轉走 → 「沒有進到填寫資料頁」
+        # → 等頁面定下來(看到刊登選項、或轉到登入頁)才判斷
+        st, tries = _settle(c), 0
+        while st == "login":
+            # 12-09 實測：第一次登入後回刊登頁又被轉回登入頁一次(591 還沒記住登入)，第二次才好 → 最多登入兩次
+            tries += 1
+            if tries > 2:
+                raise RuntimeError("591 登入沒成功(還在登入頁)，請在 Chrome 視窗自己登入後再按一次")
+            if tries > 1:
+                say("591 又轉回登入頁，再登入一次…")
+            if not login_if_needed(c):
+                raise RuntimeError("591 登入失敗，請在 Chrome 視窗自己登入後再按一次")
+            time.sleep(3)                           # 登入後 591 要一下才記住
+            if "post/first" not in (c.js("location.href") or ""):
+                c.call("Page.navigate", url=POST_URL)
+            st = _settle(c)
+        for t in options:
+            u = c.js("location.href") or ""
+            if "post/two" in u or "/login" in u:
                 break
-            time.sleep(.5)
-        time.sleep(1.2)
-    if not c.wait("location.href.includes('post/two')", 15):
+            for _ in range(10):                     # 等選項出現(點了上一個才會長出下一排)
+                if _click_option(c, t):
+                    break
+                time.sleep(.5)
+            time.sleep(1.2)
+        if c.wait("location.href.includes('post/two')||location.href.includes('/login')", 15) and \
+                "post/two" in (c.js("location.href") or ""):
+            break
+        if attempt == 0 and "/login" in (c.js("location.href") or ""):
+            say("591 中途要求重新登入，登入後再試一次…")
+            if not login_if_needed(c):
+                raise RuntimeError("591 登入失敗，請在 Chrome 視窗自己登入後再按一次")
+            continue
         raise RuntimeError("沒有進到 591 填寫資料頁")
     c.wait("document.getElementById('are-wrapper')&&document.querySelectorAll('.ant-form-item').length>20", 25)
     time.sleep(1.5)
@@ -797,10 +865,17 @@ def fill(c, d, photos, city, area, floorplan, kind):
     shape = SHAPE_MAP.get(g("型式"), "")
     # 地址
     door = parse_door(g("建物門牌"), city, area)
-    f.pick("出售地址", 0, city)
-    time.sleep(1.2)
-    f.pick("出售地址", 1, area)
-    time.sleep(1.5)
+    # 12-09 實測：第一次進刊登頁(網址 #first_enter)591 會先蓋一層新手導覽，第一下點縣市被它吃掉 →
+    # 縣市、鄉鎮沒選到，街道跟著選不了。→ 選不到就按 Esc、等一下再試(最多 3 次)
+    for k, val, wait in ((0, city.replace("臺", "台"), 1.2), (1, area, 1.5)):
+        for t in range(3):
+            if f.pick("出售地址", k, val):
+                break
+            if t < 2:
+                f.miss.pop()
+                c.key("Escape", "Escape", 27)
+                time.sleep(1.5)
+        time.sleep(wait)
     f.street(door["street"])
     f.typ("出售地址", 0, door["lane"])
     f.typ("出售地址", 1, door["alley"])
@@ -816,7 +891,28 @@ def fill(c, d, photos, city, area, floorplan, kind):
             time.sleep(.15)
             c.text("0")
     else:
-        f.miss.append("出售樓層（不是整棟，請自己填）")
+        # 12-09 使用者：大樓的樓層沒填 → 從門牌拿(十一樓之２ → 11 樓 之 2)
+        fl, fzhi = floor_of(g("建物門牌"))
+        c.js("window.__it2=()=>{const a=[...document.querySelectorAll('.ant-form-item')].filter(e=>e.offsetParent);return a[a.indexOf(__it('出售地址'))+1]};true")
+        done = False
+        for i, v in ((0, fl), (1, fzhi)):
+            if not v:
+                continue
+            el = f"[...__it2().querySelectorAll('input[type=text]')].filter(e=>e.offsetParent)[{i}]"
+            for _ in range(2):                      # 實測偶爾打了沒進去(頁面還在動)→ 檢查值，不對再打一次
+                p = f.xy(el)
+                if not p:
+                    break
+                c.click(*p)
+                time.sleep(.3)
+                c.js(f"(()=>{{const e={el};e&&e.select()}})()")
+                c.text(v)
+                time.sleep(.4)
+                if str(c.js(f"({el}||{{}}).value") or "") == v:
+                    done = done or i == 0
+                    break
+        if not done:
+            f.miss.append("出售樓層（門牌看不出幾樓，請自己填）")
     f.typ("出售總樓層", 0, num(g("地上層數")))
     # ★社區名稱一律照阿生地圖(main 先查好放 d["_社區"])；查不到填「無」。不要拿街道名(例：○○新村)當社區名
     com = d.get("_社區") or "無"
@@ -826,6 +922,8 @@ def fill(c, d, photos, city, area, floorplan, kind):
     lay = d.get("格局") or {}
     for i, k in enumerate(("房", "廳", "衛")):
         f.typ("格局", i, num(lay.get(k)))
+    if "開放式" in (d.get("格局選項") or []):   # 12-09 使用者：物件編輯器勾了開放式，591 的「開放式格局」要跟著勾
+        f.radio("格局", "開放式格局")
     dt = roc_date(g("竣工日期"))
     if dt:
         f.radio("建築完工時間", "成屋")
@@ -1196,6 +1294,10 @@ def main(argv):
         return 1
     is_land = g("型式") == "土地"
     shape = SHAPE_MAP.get(g("型式"))
+    if not g("型式"):
+        # 12-09 使用者：跳出「型式「 」目前還不支援」看不懂 → 型式沒填就直接說沒填
+        say("FAIL:物件編輯器的「型式」還沒選，請先在物件編輯器選好型式（透天、大樓、公寓、華廈、土地…）、存檔，再按刊登到 591。")
+        return 1
     if not shape and not is_land:
         say(f"FAIL:型式「{g('型式')}」目前還不支援（先做透天、別墅、公寓、華廈、大樓、土地）")
         return 1

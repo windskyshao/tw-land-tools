@@ -129,22 +129,143 @@ LINE = "#C9D1DC"
 WEEK = "一二三四五六日"
 
 
+def _fg_state():
+    """(前景視窗是不是本程式的, 前景視窗 hwnd)；拿不到(非 Windows)回 None"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        h = u.GetForegroundWindow()
+        if not h:
+            return None
+        pid = ctypes.c_ulong()
+        u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        return pid.value == os.getpid(), h
+    except Exception:
+        return None
+
+
+def _hwnd(w):
+    try:
+        return int(w.wm_frame(), 16)
+    except Exception:
+        return 0
+
+
+def raise_now(w):
+    """放到一般視窗的最上面(不是「永遠最上層」)，不搶焦點、不移動位置(用 lift 無邊框視窗會跑到左上角)"""
+    try:
+        import ctypes
+        ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(_hwnd(w)), ctypes.c_void_p(0), 0, 0, 0, 0,
+                                          0x0001 | 0x0002 | 0x0010)        # HWND_TOP, NOSIZE|NOMOVE|NOACTIVATE
+    except Exception:
+        try:
+            w.lift()
+        except Exception:
+            pass
+
+
+def keep_above_main(root, wins_fn, every=400):
+    """12-11 使用者：彈窗還是在最上面、點別的程式還被擋 → 這些視窗完全不設「最上層」(Windows 自己會讓你點的程式蓋過去，
+    就算主程式在忙也一樣)；只有主程式(或這些視窗自己)在最前面時，把它們放回主程式上面。
+    wins_fn() → 目前要顧的視窗(由下到上)；回空的就停"""
+    def tick():
+        try:
+            wins = [w_ for w_ in (wins_fn() or []) if w_ is not None and w_.winfo_exists()]
+        except Exception:
+            wins = []
+        if not wins:
+            return
+        r = _fg_state()
+        if r is not None and r[0]:
+            fg = r[1]
+            mine = {_hwnd(root)} | {_hwnd(w_) for w_ in wins}
+            if fg in mine:
+                for w_ in wins:
+                    try:
+                        if w_.attributes("-topmost"):
+                            w_.attributes("-topmost", False)
+                    except Exception:
+                        pass
+                    raise_now(w_)
+        try:
+            root.after(every, tick)
+        except Exception:
+            pass
+    try:
+        root.after(100, tick)
+    except Exception:
+        pass
+
+
+def _put_below(w):
+    """把 Tk 視窗放到所有視窗最下面，不搶焦點
+    (★實測「插在前景視窗正下方」SetWindowPos 回成功但沒效；HWND_BOTTOM 才有用)"""
+    try:
+        import ctypes
+        ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(int(w.wm_frame(), 16)), ctypes.c_void_p(1),
+                                          0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+    except Exception:
+        pass
+
+
+def _follow_foreground(tw, ov):
+    """12-09 使用者：開始面板出現時去點 LINE，LINE 浮不上來、一直被它擋著
+    → 本程式在前面才設最上層；切到別的程式就退到那個程式下面，切回來再放回最上面"""
+    st = {"top": True}
+    wins = [w_ for w_ in (ov, getattr(ov, "_bn", None), tw) if w_ is not None]   # 由下到上
+
+    def tick():
+        try:
+            if not tw.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        r = _fg_state()
+        if r is not None:
+            ours, fg = r
+            try:
+                # 12-11 使用者：彈窗還在最上面、點別的程式被擋 → 完全不設「最上層」(主程式在忙、計時停住也不會卡在最上面)；
+                #   點別的程式 Windows 自己會蓋過去；主程式(或面板)在前面時才把面板、半透明層放回主程式上面
+                if ours and not st["top"]:
+                    st["top"] = True
+                    ov.fit(raise_=True)          # 會放回原位(無邊框視窗換層級可能跑到左上角)
+                    try:
+                        tw.grab_set()            # 主程式又點不到了(要先選)
+                    except tk.TclError:
+                        pass
+                elif not ours and st["top"]:
+                    st["top"] = False
+                    # ★實測抓著 grab 的視窗 Tk 會一直把它拉到最上面 → 先放掉 grab 才退得下去
+                    tw.grab_release()
+                if ours and fg in ({_hwnd(tw.master)} | {_hwnd(w_) for w_ in wins}):
+                    for w_ in wins:              # 由下到上：半透明層 → 提示條 → 開始面板
+                        raise_now(w_)
+            except tk.TclError:
+                return
+        tw.after(400, tick)
+    tw.after(400, tick)
+
+
 def _dim(root):
     """主程式蓋一層半透明深色：看得到、點不到；跟著主程式移動"""
     ov = tk.Toplevel(root)
+    # 12-08 一建立就放到主程式上(不然第一次畫出來會先閃在螢幕左上角)
+    _g = f"{max(1, root.winfo_width())}x{max(1, root.winfo_height())}+{root.winfo_rootx()}+{root.winfo_rooty()}"
+    ov.geometry(_g)
     ov.overrideredirect(True)
     ov.configure(bg="#1C1C1E", cursor="arrow")
     ov.transient(root)
-    ov.attributes("-topmost", True)     # ★實測主程式還是會壓在它上面(transient 擋不住)→ 跟開始面板一樣設最上層，卡片關掉就一起消失
+    # ★實測主程式還是會壓在它上面(transient 擋不住)→ 12-11 起不設最上層，由 _follow_foreground 放回主程式上面
     try:
         ov.attributes("-alpha", 0.35)   # 淡一點：進度還看得清楚
     except tk.TclError:
         pass
     # 提示條另開一個不透明的小視窗(放在半透明層上字會變淡)
     bn = tk.Toplevel(ov)
+    bn.geometry(f"+{root.winfo_rootx()}+{root.winfo_rooty() + root.winfo_height() // 2}")
     bn.overrideredirect(True)
     bn.transient(ov)
-    bn.attributes("-topmost", True)
+    ov._bn = bn
     bn.configure(bg="#FFF4E5", highlightthickness=2, highlightbackground="#E58135")
     ov.msg = tk.Label(bn, text="請先選擇要從哪裡開始", font=(FAM, 15, "bold"), bg="#FFF4E5", fg="#7C2D12",
                       justify="center", padx=M.px(14), pady=M.px(10))
@@ -166,7 +287,9 @@ def _dim(root):
                 ov.lift()
                 bn.lift()
                 if c is not None:
-                    c.attributes("-topmost", True)       # 開始面板放回最上面
+                    raise_now(c)                         # 開始面板放回上面(不設最上層)
+                    if getattr(c, "_pos", None):         # 12-08 馬上放回原位：不然下一行重畫時會先閃到左上角
+                        c.geometry("%dx%d+%d+%d" % c._pos)
                 bn.update_idletasks()
             w, h, x, y = root.winfo_width(), root.winfo_height(), root.winfo_rootx(), root.winfo_rooty()
             bw = max(M.px(200), w - M.px(40))            # 提示條固定比主程式窄一點，字太長就換行(不會超出螢幕)
@@ -218,12 +341,12 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
     bg = "#FFFFFF"
     ov, bid = _dim(root)
     tw = tk.Toplevel(root)
+    tw.withdraw()                             # 12-08 先藏起來，位置算好才出現(不然會先閃在螢幕左上角)
     ov._card = tw
     _STATE["win"] = tw
     tw.title("請問目前我們要從哪裡開始？")
     tw.overrideredirect(True)                 # 自己畫標題列(正式一點，也不會被當成一般小視窗關掉)
     tw.configure(bg=LINE)
-    tw.attributes("-topmost", True)
     frame = tk.Frame(tw, bg=bg)
     frame.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
     pad = M.px(20)
@@ -333,13 +456,17 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
              anchor="w").pack(fill=tk.X)
     BigButton(body, "＋ 建立新案件", lambda: close(on_new), height=M.px(46), size=17,
               color="#E58135", fg=INK).pack(fill=tk.X, pady=(M.px(6), 0))
+    # 12-08 手上已經有謄本 PDF 的人：直接選謄本，結構化後照地號自動建案件
+    if on_tool:
+        BigButton(body, "📄 我手上已經有謄本 PDF（直接選謄本建案件）", lambda: close(lambda: on_tool("solo_struct")),
+                  height=M.px(42), size=15, width=M.px(60), color="#A9D2F0", fg=INK).pack(fill=tk.X, pady=(M.px(6), 0))
+        # 12-08 使用者：上面這顆跟下面③的「謄本結構化(已有謄本)」重覆 → ③不再列它
+        tools = [t for t in tools if t[3] != "solo_struct"]
 
     # ③ 直接用單項工具(不用先建案件；跟謄本有關的做完會自己建資料夾)：tools=[(圖示, 名稱, 說明, key)]，點了 on_tool(key)
     if on_tool and tools:
-        _section(body, n, "直接用工具，不用先建案件", bg)
+        _section(body, n, "直接用工具，不用先建案件", bg)   # 12-08 使用者：下面的說明字拿掉
         n += 1
-        tk.Label(body, text="不用先查地籍便民，也不用選委託或開發。\n跟謄本有關的工具，做完會照地號自動建好資料夾。", font=(FAM, 14), bg=bg, fg=INK2, justify="left",
-                 anchor="w").pack(fill=tk.X)
         for i, (icon, name, desc, key) in enumerate(tools):
             # 一行一顆；width 給小的：Canvas 預設很寬，並排會把卡片撐出螢幕(11-17 第三顆被切掉)
             b = BigButton(body, f"{icon} {name}　{desc}", (lambda k=key: close(lambda: on_tool(k))), height=M.px(40),
@@ -417,13 +544,21 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
     y = max(0, min(ry, sh - H - M.px(48)))
     tw.geometry(f"{W}x{H}+{x}+{y}")
     tw._pos = (W, H, x, y)
+    tw.deiconify()                      # 位置設好了才顯示
+    tw.geometry(f"{W}x{H}+{x}+{y}")     # 無邊框視窗顯示時 Tk 可能重設位置 → 再設一次
     tw.after(50, lambda: ov.fit(raise_=True))      # 提示字換了(←左邊/右邊→)：重新置中
     tw.bind("<Escape>", lambda e: close(on_cancel))   # Esc＝右上 ✕：先不選
     ov.bind("<Button-1>", lambda e: (tw.lift(), tw.focus_force()))
     tw.lift()
+    tw.geometry(f"{W}x{H}+{x}+{y}")     # lift 也會把無邊框視窗搬到左上角(見 _dim 的 fit)
     tw.focus_force()
-    try:
-        tw.grab_set()
-    except tk.TclError:
-        pass
+
+    def grab(n=0):
+        try:
+            tw.grab_set()
+        except tk.TclError:             # 剛顯示還沒畫好(not viewable)→ 等一下再試
+            if n < 10:
+                tw.after(100, grab, n + 1)
+    grab()
+    _follow_foreground(tw, ov)
     return tw

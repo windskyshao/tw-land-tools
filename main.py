@@ -36,6 +36,11 @@ from datetime import datetime
 # 不設 AppUserModelID：設了之後「釘選在工作列」會跟 exe 對不起來，釘選留不住、顯示舊圖
 root = tk.Tk()
 root.title("地籍資料查詢系統 - 載入中...")
+try:            # 12-09 使用者：白白小小的系統彈窗 → 全部換成有色帶標題的大字視窗(物件編輯器、帳密管理…都吃得到)
+    import deal_ui as _dui_mb
+    _dui_mb.install_messagebox(root)
+except Exception as _e_mb:
+    print(f"[彈窗樣式] 沒換成：{_e_mb}")
 for _ico_dir in (getattr(__import__("sys"), "_MEIPASS", ""), os.path.dirname(os.path.abspath(__import__("sys").argv[0])),
                  os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), "installer", "art")):
     if _ico_dir and os.path.exists(os.path.join(_ico_dir, "app.ico")):
@@ -99,8 +104,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.1.9z"
-BUILD_DATE = "2026-12-05"
+VERSION = "1.2.0"
+BUILD_DATE = "2026-12-11"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -428,6 +433,7 @@ def setup_data_editor_module():
     data_editor.show_large_message = show_large_message
     data_editor.show_large_yesno = show_large_yesno
     data_editor.show_large_yesnocancel = show_large_yesnocancel
+    data_editor.show_large_choice = lambda t, m, o: show_large_choice(t, m, o)   # 12-10 物調表做好帶下一步
     data_editor.root = root
     data_editor.on_tool_busy = lambda s, b: _cf_tool_busy(s, b)   # _cf_tool_busy 定義在後面(這裡先包起來)
     data_editor.choose_json_file = choose_json_file  # 🔥 加入 choose_json_file 函數
@@ -681,6 +687,7 @@ def _show_launch_popup(name, proc, timeout=90):
         win.configure(bg="white")
         try:
             win.attributes("-topmost", True)
+            win.after(600, lambda: win.winfo_exists() and win.attributes("-topmost", False))   # 12-11：不一直擋別的程式
         except Exception:
             pass
         box = tk.Frame(win, bg="white", padx=28, pady=20, highlightthickness=2, highlightbackground=M.BLUE)
@@ -1972,7 +1979,10 @@ def kill_subprocess_and_children(process):
         print(f"終止進程時發生錯誤: {e}", flush=True)
 
 # 🔒 子程式在問密碼／PIN／身分證時：輸入框打字遮成 ●，送出後訊息欄不顯示內容(以前會印「成功發送: 密碼」)
-_SENSITIVE_RE = re.compile(r"密碼|\bPIN\b|pin碼|身分證|身份證|統一編號|憑證碼", re.I)
+_SENSITIVE_RE = re.compile(r"密碼|\bPIN\b|pin碼|憑證碼", re.I)
+# 12-09 使用者：輸入統一編號時看不到打了什麼 → 身分證/統一編號不遮(打錯一碼謄本就調錯人、白付錢)，
+# 送出後訊息欄只顯示頭尾(A1*****789)；密碼、PIN、憑證碼照舊整個遮
+_ID_RE = re.compile(r"身分證|身份證|統一編號")
 _recent_out = []            # 子程式最近印的幾行(判斷現在在問什麼)
 _mask_input = False
 
@@ -1995,6 +2005,20 @@ def _is_secret_prompt(line):
     if (s.endswith(("?", "？")) and "請輸入" not in s and "請重新輸入" not in s) or re.search(r"[(（]\s*[YyＹ]\s*/\s*[NnＮ]", s):
         return False                                  # 「要記住密碼嗎？」「…密碼？(Y/N):」是問 Y/N，不用遮
     return _is_prompt(line) and bool(_SENSITIVE_RE.search(line))
+
+
+def _is_id_prompt(line):
+    """在問身分證／統一編號(要看得到，送出後訊息欄只顯示頭尾)"""
+    s = re.sub(r"\033\[[0-9;]*m", "", line).strip()
+    if re.search(r"[(（]\s*[YyＹ]\s*/\s*[NnＮ]", s):
+        return False
+    return _is_prompt(line) and bool(_ID_RE.search(line)) and not _SENSITIVE_RE.search(line)
+
+
+def _mask_id(v):
+    """A123456789 → A1*****789(太短就全遮)"""
+    v = v.strip()
+    return v[:2] + "*" * (len(v) - 5) + v[-3:] if len(v) >= 7 else "*" * len(v)
 
 
 def _apply_input_mask(on):
@@ -2067,6 +2091,7 @@ def read_output(process):
                         root.after(0, lambda v=_secret: _apply_input_mask(v))
                 update_message(output_str)
                 if "已完成執行" in output_str:
+                    _steplog_end("ok")
                     update_message("[完成] 該程序正常結束")
                     # 🔥 加上視覺分隔線
                     update_message("")
@@ -2116,6 +2141,7 @@ def read_output(process):
             else:
                 poll_result = process.poll()
                 if poll_result is not None:
+                    _steplog_end("ok" if poll_result == 0 else "fail")   # 按「關閉」的已先記成取消，這裡就不動
                     # 🔥 只在正常結束時顯示訊息（不是被手動關閉）
                     if is_running:
                         update_message(f"🔧 子程序已結束，返回碼: {poll_result}")
@@ -2180,6 +2206,7 @@ def read_output(process):
             # 🔥 只在非手動關閉的情況下顯示錯誤
             if is_running:
                 update_message(f"[錯誤] 讀取輸出時發生錯誤: {str(e)}")
+                _steplog_end("fail")
             is_running = False
             # 🔥 發生錯誤，隱藏進度條
             root.after(0, hide_task_progress)
@@ -5133,8 +5160,9 @@ def toggle_continuous_mode():
                                 on_line=update_message,          # 每項的過程提示也顯示在訊息欄
                                 tax_check=_structured_problem,   # 土增稅前跟按鈕一樣檢查結構化是不是這個案件
                                 json_path=lambda: selected_json_path,
-                                on_finish=lambda res: update_message(
-                                    "[連續模式] 完成：" + "、".join(f"{n}{'✓' if s == 'done' else '✗'}" for n, s, _m in res)))
+                                on_finish=lambda res: (update_message(
+                                    "[連續模式] 完成：" + "、".join(f"{n}{'✓' if s == 'done' else '✗'}" for n, s, _m in res)),
+                                    root.after(800, lambda: _cf_after_attach(res))))   # 12-10 帶到下一步
     except Exception as e:
         update_message(f"[錯誤] 無法開啟連續模式：{e}")
         start_continuous_mode()
@@ -5375,6 +5403,7 @@ def handle_read_json_function():
                         update_message("   • 可執行「土地增值稅」程式計算稅額")
                         update_message("   • 可點擊「編輯物件資料」補充其他資訊")
                         update_divider()
+                        root.after(1000, _cf_next_after_struct)   # 12-10 接著帶到附件查詢
                         # 🔥 流程結尾統一刷新狀態列（保險：避免重排/全選/過濾各分支漏更新）
                         try:
                             update_json_status_display()
@@ -5696,6 +5725,7 @@ def start_subprocess_internal(script_name):
             startupinfo=startupinfo
         )
         is_running = True
+        _steplog_start(button)   # 12-10 步驟紀錄：關掉程式/當掉沒跑完，回到案件時會提醒
         # 🔥 外部工具 exe(電子/電傳謄本結構化…)啟動要等好幾秒 → 跳「正在啟動…」小視窗
         if cmd and str(cmd[0]).lower().endswith(".exe") and "python" not in os.path.basename(str(cmd[0])).lower():
             _show_launch_popup(os.path.splitext(os.path.basename(str(cmd[0])))[0], process)
@@ -6394,6 +6424,7 @@ def choose_json_file():
             update_message("   • 可執行「土地增值稅」程式計算稅額")
             update_message("   • 可點擊「編輯物件資料」補充其他資訊")
             update_divider()
+            root.after(1000, _cf_next_after_struct)   # 12-10 接著帶到附件查詢
         else:
             update_message(f"[取消] {_msg2}")
 
@@ -6947,6 +6978,7 @@ def launch_cadastral_map_tool():
             pass
         update_message(f"啟動地籍圖處理工具：{os.path.basename(latest_exe)}" + (f"（開啟 {args[1]}）" if len(args) > 1 else ""))
         _p = subprocess.Popen(args)
+        _cfw.setdefault("ext_procs", []).append(_p)   # 12-10 工具關了才帶下一步(_cf_quiet)
         _show_launch_popup(os.path.splitext(os.path.basename(latest_exe))[0], _p)
 
     except Exception as e:
@@ -7495,6 +7527,7 @@ def start_subprocess(button, script_name):
             startupinfo=startupinfo
         )
         is_running = True
+        _steplog_start(button)   # 12-10 步驟紀錄：關掉程式/當掉沒跑完，回到案件時會提醒
         # 🔥 外部工具 exe(電子/電傳謄本結構化…)啟動要等好幾秒 → 跳「正在啟動…」小視窗
         if cmd and str(cmd[0]).lower().endswith(".exe") and "python" not in os.path.basename(str(cmd[0])).lower():
             _show_launch_popup(os.path.splitext(os.path.basename(str(cmd[0])))[0], process)
@@ -7506,6 +7539,7 @@ def start_subprocess(button, script_name):
 
 def exit_subprocess(button):
     global is_running, process, current_running_button
+    _steplog_end("cancel")
     # 🔥 先將 is_running 設為 False，讓 read_output 線程停止讀取新輸出
     is_running = False
 
@@ -7751,13 +7785,17 @@ def _big_dialog(title, message, buttons, enter=None, escape=None, keys=None, wai
     f_msg = tkfont.Font(family="Microsoft JhengHei", size=16)
     f_btn = tkfont.Font(family="Microsoft JhengHei", size=14, weight="bold")
     pad = int(0.2 * inch)
+    # 12-09 使用者：彈窗別白白一片 → 上面色帶標題、中間白色卡片(左邊藍條)、下面按鈕列
+    BG_, CARD_, LINE_, BLUE_ = "#F1F4F8", "#FFFFFF", "#D5DCE6", "#1565C0"
+    dlg.configure(bg=BG_)
 
     def done(v):
         result[0] = v
         dlg.destroy()
 
     # 按鈕先做好量寬度(中文字寬不等於字數，用實際量的)
-    btn_frame = tk.Frame(dlg)
+    foot = tk.Frame(dlg, bg=CARD_, highlightthickness=1, highlightbackground=LINE_)
+    btn_frame = tk.Frame(foot, bg=CARD_)
     btns = [tk.Button(btn_frame, text=t_, font=f_btn, bg=c_, fg='white', activebackground=c_, activeforeground='white',
                       relief=tk.FLAT, cursor="hand2", padx=int(0.18 * inch), pady=int(0.08 * inch),
                       command=lambda v=v_: done(v)) for t_, c_, v_ in buttons]
@@ -7775,18 +7813,22 @@ def _big_dialog(title, message, buttons, enter=None, escape=None, keys=None, wai
         b.configure(width=0)
     for c in range(per_row):
         btn_frame.grid_columnconfigure(c, minsize=bw, uniform='b')
-    btn_frame.pack(side=tk.BOTTOM, pady=(int(0.08 * inch), int(0.16 * inch)))
+    foot.pack(side=tk.BOTTOM, fill=tk.X)
+    btn_frame.pack(pady=(int(0.1 * inch), int(0.12 * inch)))
     btn_h = math.ceil(len(btns) / per_row) * (bh + gap) + int(0.24 * inch)
 
     head_h = 0
-    if heading:
-        hl = tk.Label(dlg, text=title, font=("Microsoft JhengHei", 20, "bold"), fg="#1976D2")
+    try:                                     # 色帶標題(跟開始面板、選謄本那些視窗同一款)
+        import deal_ui as _dui
+        hl = _dui.header(dlg, title)
+    except Exception:
+        hl = tk.Label(dlg, text=title, font=("Microsoft JhengHei", 20, "bold"), fg=BLUE_, bg=BG_)
         hl.pack(side=tk.TOP, pady=(int(0.12 * inch), 0))
-        dlg.update_idletasks()
-        head_h = hl.winfo_reqheight() + int(0.12 * inch)
+    dlg.update_idletasks()
+    head_h = hl.winfo_reqheight()
 
     # 文字區：先算換行後有幾行(逐字換行，跟 Text 的 wrap=char 一樣)
-    text_w = width - pad * 2 - int(0.35 * inch)
+    text_w = width - pad * 2 - int(0.5 * inch)   # 藍條＋文字左右留白
     msg = message.replace('<HR>', '\n' + '─' * 20 + '\n')
     lines = 0
     for ln in msg.split('\n'):
@@ -7795,11 +7837,12 @@ def _big_dialog(title, message, buttons, enter=None, escape=None, keys=None, wai
     need = lines * line_px + int(0.3 * inch)
     avail = int(sh * 0.85) - btn_h - head_h - int(0.6 * inch)
     text_h = max(line_px * 2, min(need, avail))
-    box = tk.Frame(dlg, width=width - pad * 2, height=text_h)
+    box = tk.Frame(dlg, width=width - pad * 2, height=text_h, bg=CARD_, highlightthickness=1, highlightbackground=LINE_)
     box.pack_propagate(False)
-    box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=pad, pady=(pad, 0))
+    box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=pad, pady=pad)
+    tk.Frame(box, bg=BLUE_, width=int(0.07 * inch)).pack(side=tk.LEFT, fill=tk.Y)
     txt = tk.Text(box, font=f_msg, wrap=tk.CHAR, relief=tk.FLAT, borderwidth=0, highlightthickness=0,
-                  bg=dlg.cget('bg'), padx=int(0.08 * inch), pady=int(0.08 * inch), cursor='arrow')
+                  bg=CARD_, fg="#1F2937", padx=int(0.14 * inch), pady=int(0.1 * inch), cursor='arrow')
     if need > avail:                                    # 太長才出現捲軸
         sb = tk.Scrollbar(box, command=txt.yview)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -7808,7 +7851,7 @@ def _big_dialog(title, message, buttons, enter=None, escape=None, keys=None, wai
     txt.insert('1.0', msg)
     txt.configure(state=tk.DISABLED)
 
-    height = min(text_h + btn_h + head_h + pad + int(0.1 * inch), int(sh * 0.9))
+    height = min(text_h + btn_h + head_h + pad * 2 + int(0.1 * inch), int(sh * 0.9))
     x = max(0, (sw - width) // 2)
     y = max(0, (sh - height) // 2 - int(0.2 * inch))
     dlg.geometry(f"{width}x{height}+{x}+{y}")
@@ -8826,6 +8869,7 @@ def send_input(event=None):
         if user_input == "請在此輸入...":
             user_input = ""
         secret = _mask_input or any(_is_secret_prompt(x) for x in _recent_out[-2:])
+        id_ask = not secret and any(_is_id_prompt(x) for x in _recent_out[-2:])
         _apply_input_mask(False)
         input_field.delete(0, tk.END)
         # 🔥 重新加上 placeholder
@@ -8835,6 +8879,7 @@ def send_input(event=None):
             process.stdin.write(user_input + '\n')
             process.stdin.flush()
             display_input = ("●" * min(len(user_input), 8) + "（內容不顯示）") if (secret and user_input) else (
+                _mask_id(user_input) if (id_ask and user_input.strip()) else
                 user_input if user_input.strip() else "(空白或預設)")
             _recent_out.clear()
             update_message(f"[完成] 成功發送: {display_input}")
@@ -8857,7 +8902,8 @@ def send_input(event=None):
         update_message(f"[錯誤] 發送輸入時發生未預期的錯誤: {str(e)}")
 
 def on_closing():
-    global is_running, process
+    global is_running, process, _steplog_closing
+    _steplog_closing = True   # 關掉主程式：正在跑的那步不記結束 → 下次回到案件會提醒「沒跑完」
     if is_running and process:
         for button in all_buttons:
             if hasattr(button, 'cget') and button.cget("text").startswith("關閉"):
@@ -10661,7 +10707,19 @@ def _after_drop_followup(sub, names):
             _offer_structuring("剛放進新的謄本，還沒做謄本結構化")
     elif sub == "2.照片":
         if any(n.endswith((".jpg", ".jpeg", ".png", ".heic", ".webp")) for n in low):
-            ans = show_large_choice("要做行銷簡報嗎？", "剛放進照片。要開「行銷簡報」挑照片做簡報嗎？",
+            # 12-10 使用者：要先做物調表(物件資料)，簡報才有資料可以做 → 物調表還沒做就先帶去物件編輯器
+            nxt = _cf_doc_next()
+            if nxt == "survey":
+                ans = show_large_choice("下一步：物件資料、物調表",
+                                        "剛放進照片。\n下一步先打開物件編輯器，補上售價（租件是租金）、格局、車位，"
+                                        "做好物調表；簡報會用這些資料，所以物調表做好再做簡報。",
+                                        [("打開物件編輯器", "#E58135"), ("先不要", "#9E9E9E")])
+                if ans == 0:
+                    _cf_open_editor()
+                return
+            if nxt != "deck":
+                return
+            ans = show_large_choice("要做行銷簡報嗎？", "剛放進照片。物調表已經做好了，要開「行銷簡報」挑照片做簡報嗎？",
                                     [("開啟行銷簡報", "#E58135"), ("先不要", "#9E9E9E")])
             if ans == 0:
                 try:
@@ -10825,20 +10883,44 @@ def _solo_struct_clear():
         shutil.rmtree(st["staging"], ignore_errors=True)
 
 
+def _solo_struct_cancel(what):
+    """「用手上的謄本建案件」按了取消(12-08 使用者：只有彈窗不見，主程式沒變化)：
+    從開始面板來的 → 回開始面板重選；其他地方來的 → 訊息框說一聲、之後要再轉從哪裡按"""
+    if _cfw.get("from_start"):
+        update_message(f"[取消] {what}，回到開始面板")
+        root.after(150, show_start_card)    # 等目前的對話框收完再開
+        return
+    update_message(f"[取消] {what}。之後要轉：按「📄 已經有謄本？」或「🧰 其他功能」→ 謄本結構化（已有謄本）")
+    try:
+        _cf_refresh(force=True)
+    except Exception:
+        pass
+
+
 def solo_structuring(then_tax=None):
     """單項工具：選謄本 PDF → 結構化 → 照謄本上的地號自己建案件資料夾。then_tax＝轉好接著算土增稅(fin/kh)"""
     if is_running:
         show_large_message("請稍等", "目前有功能正在執行，等它結束再轉謄本。")
         return
-    ans = show_large_choice(
-        "謄本結構化（不用先建案件）",
-        "選你手上的謄本 PDF，程式把它轉成資料（面積、持分、所有權人、前次移轉現值…）。\n"
-        "轉好後照謄本上的地段地號自動建好案件資料夾，不用先查地籍便民。\n\n"
-        "要轉哪一種謄本？\n"
-        "　• 全國地政電子謄本 → 電子謄本\n"
-        "　• 電傳資訊（光特）調的 → 電傳謄本",
-        [("電子謄本", "#1565C0"), ("電傳謄本", "#00838F"), ("取消", "#9E9E9E")])
+    # 12-08 使用者：原本的大字三按鈕太單調 → 改用有色帶、說明卡、大選項卡的 pick_cards
+    try:
+        import deal_ui as _dui
+        ans = _dui.pick_cards(
+            root, "📄 用手上的謄本建案件", "不用先建案件，也不用先查地籍便民",
+            [("會做什麼", "把謄本 PDF 轉成資料：面積、持分、所有權人、前次移轉現值…"),
+             ("轉好之後", "照謄本上的地段地號，自動建好案件資料夾"),
+             ("可以多選", "同一件的土地、建物謄本可以一次選")],
+            [("電", "電子謄本", "全國地政電子謄本網站調的謄本", "blue"),
+             ("傳", "電傳謄本", "電傳資訊系統（光特）調的謄本", "teal")],
+            default=None, info_title="📋 這個功能", ask="你的謄本是哪一種？", beside=True)   # 兩種沒有哪個比較好 → 不標「建議」
+    except Exception as e:                  # 新視窗出問題時退回原本的大字選單，功能不會斷
+        update_message(f"[謄本結構化] 選單視窗失敗，改用簡單版：{e}")
+        ans = show_large_choice(
+            "謄本結構化（不用先建案件）",
+            "選你手上的謄本 PDF，程式把它轉成資料，轉好後照地段地號自動建好案件資料夾。\n\n要轉哪一種謄本？",
+            [("電子謄本", "#1565C0"), ("電傳謄本", "#00838F"), ("取消", "#9E9E9E")])
     if ans is None:
+        _solo_struct_cancel("沒有轉謄本")
         return
     kind = ("電子", "電傳")[ans]
     display, script = _STRUCT_TOOLS[kind]
@@ -10852,7 +10934,7 @@ def solo_structuring(then_tax=None):
     files = filedialog.askopenfilenames(title=f"選{kind}謄本 PDF（可以多選）", initialdir=init_dir,
                                         filetypes=[("謄本 PDF", "*.pdf"), ("所有檔案", "*.*")])
     if not files:
-        update_message("[取消] 沒有選謄本")
+        _solo_struct_cancel("沒有選謄本")
         return
     try:
         cfg["transcript_import_last_dir"] = os.path.dirname(files[0])
@@ -11571,15 +11653,21 @@ def _cf_open_photos():
         return
     d = os.path.join(case["folder"], "2.照片")
     os.makedirs(d, exist_ok=True)
-    os.startfile(d)
-    update_message("📂 已打開「2.照片」：把現場照片複製進來（或直接拖進主程式視窗），我會自動打勾")
     exts = (".jpg", ".jpeg", ".png", ".heic", ".webp")
+
+    def _open_dir():
+        os.startfile(d)
+        update_message("📂 已打開「2.照片」：把現場照片複製進來（或直接拖進主程式視窗），我會自動打勾")
     if any(n.lower().endswith(exts) for n in os.listdir(d)):
+        _open_dir()
         return
-    # 還沒放照片：提示把照片複製進剛打開的資料夾，或直接挑照片來源資料夾幫他複製
-    ans = show_large_choice("還沒有放照片", "這個案件目前還沒有現場照片。\n\n已經幫你打開「2.照片」資料夾，"
-                            "請把現場照片複製到這個資料夾。\n\n也可以按「挑選照片」，到照片原本存放的資料夾選照片，我幫你複製進來。",
+    # 12-10 使用者：先開資料夾再問 → 檔案總管晚一步跳到最前面，把問題蓋住了 → 先問，選了再開
+    ans = show_large_choice("還沒有放照片", "這個案件目前還沒有現場照片。\n\n"
+                            "按「挑選照片」，到照片原本存放的資料夾選照片，我幫你複製進來。\n\n"
+                            "按「我自己複製」，我幫你打開「2.照片」資料夾，把現場照片複製進去就好。",
                             [("挑選照片", "#E58135"), ("我自己複製", "#9E9E9E")])
+    if ans == 1:
+        _open_dir()
     if ans != 0:
         return
     src_dir = _ui_pref().get("photo_src") or ""
@@ -11624,6 +11712,17 @@ def _cf_export_sync(way):
     if not ex or not os.path.isdir(ex.get("path") or ""):
         show_large_message("匯出", "找不到匯出的資料夾，請按「📤 匯出」重新匯出一次。")
         return
+    if way == "push":                        # 12-11：PPT 手動改過 → 送過去前先補轉 PDF/每頁圖
+        try:
+            import deck_refresh
+            if not deck_refresh.gate([case["folder"]], "送過去", show_large_choice, update_message, root.update,
+                                     __import__("base_dir_helper").get_base_dir()):
+                update_message("📤 先去改分享版，改好再按送過去")
+                return
+            if deck_refresh.stale(case["folder"]):
+                deck_refresh.run_pumped(case["folder"], update_message, root.update)
+        except Exception as _e:
+            update_message(f"簡報 PDF 沒更新成功：{_e}")
     push, pull = case_export.compare(case["folder"], ex["path"])
     if way == "push":
         n, errs = case_export.copy_files(case["folder"], ex["path"], push)
@@ -11664,6 +11763,375 @@ def _cf_open_attach(then=None):
     if w is not None and then:
         root.after(300, lambda: then(w))
     return w
+
+
+def _cf_next_after_struct():
+    """12-10 使用者：謄本結構化、載入 JSON、選完所有權人 → 下一步附件查詢：
+    自動打開附件清單，提醒先看哪些要查(沒有建物、門牌就不用查使用執照…)，再問要不要開始"""
+    if not _cfw.get("on") or is_running or continuous_mode_active:
+        return
+    case = _cf_case()
+    if not case:
+        return
+    try:
+        import case_flow as CF
+        import case_attach as CA
+        miss = [n for n, ok, no in CF._attach_items(case) if not ok and not no]
+        skip = []
+        for it in CA.ITEMS + [CA.LUZ]:
+            if CA.applicable(it, case.get("city", "")) and not CA.found_files(it, case):
+                why = CA.not_needed(it, case, selected_json_path)
+                if why:
+                    skip.append(f"{it['name'].split(' ', 1)[-1]}（{why}）")
+    except Exception as e:
+        print(f"[附件提醒] {e}")
+        return
+    if not miss:
+        return
+    text = (f"謄本轉好了，接著把免費的附件查一查（不用付費）。還沒查的有 {len(miss)} 項，建議要查的已經幫你勾好。\n"
+            "請先看一下清單：用不到的就把勾拿掉（例如沒有建物、門牌，就不用查使用執照）。")
+    if skip:
+        text += "\nⓘ 程式判斷可以不用：" + "；".join(skip)
+    update_message(f"👉 下一步：附件查詢（還沒查 {len(miss)} 項）。已打開附件清單，看好要查哪些再按「開始」。")
+    _cf_open_attach(lambda w: getattr(w, "_intro", None) and w._intro(text))
+
+
+def _cf_step_go(step):
+    """步驟的主要按鈕 → (按鈕字, 函式)；沒有回 None"""
+    acts = [a for a in (step.get("actions") or []) if not str(a[1]).startswith(("run_ok:", "pending_ok:", "say:"))]
+    a = next((a for a in acts if len(a) > 2 and a[2]), None) or (acts[0] if acts else None)
+    if not a:
+        return None
+    return a[0].replace("▶", "").strip(), (lambda k=a[1]: _cf_action(k))
+
+
+def _cf_popup(headline, step_line="", detail="", lines=(), go=None):
+    """12-10 使用者：提醒要用彈窗(跟開始面板同一套配色)"""
+    try:
+        import start_card
+        if start_card.is_open():             # 開始面板還開著(剛開程式)：不疊兩張
+            return
+        import next_step_popup
+        title = (_cf_case() or {}).get("title", "")
+
+        def _show():
+            next_step_popup.show(root, headline, title, step_line, detail, lines, go)
+        try:
+            import feature_tips
+            feature_tips.when_closed(_show)  # 新功能提示還在跳 → 看完再彈(不疊在一起)
+        except Exception:
+            _show()
+    except Exception as e:
+        print(f"[下一步彈窗] {e}")
+
+
+def _cf_guide_to(key, headline, step_line="", detail="", go=None):
+    """12-10 做完一步 → 帶到下一步：彈窗問要不要開始(綠色按鈕)＋大卡片換到那一步、阿生說一句、訊息欄寫一行。
+    go＝(按鈕字, 函式)；沒給就用那一步的主要按鈕；不會自己開始做"""
+    f = _cfw.get("flow")
+    update_message("👉 " + " ".join(x for x in (headline, step_line, detail) if x))
+    step = None
+    if _cfw.get("on") and f is not None:
+        try:
+            _cf_refresh(force=True)
+            if f._last:
+                step = next((s for s in f._last[0] if s["key"] == key), None)
+                f.pick = key
+                f.note = f"{headline}{step_line}"
+                f.list_open = True
+                f.show(*f._last)
+        except Exception as e:
+            print(f"[帶到下一步] {e}")
+    if go is None and step is not None:
+        go = _cf_step_go(step)
+    _cf_popup(headline, step_line, detail, (), go)
+
+
+def _cf_steps_now():
+    f = _cfw.get("flow")
+    return [s for s in ((f._last or ([],))[0] if f else []) if s.get("state") != "extra"]
+
+
+def _cf_after_attach(res):
+    """12-10 附件查完 → 有地籍圖就帶到「地籍圖標註」；沒有就帶到下一個還沒做的"""
+    if not _cfw.get("on") or is_running:
+        return
+    try:
+        _cf_refresh(force=True)
+    except Exception:
+        pass
+    steps = _cf_steps_now()
+    bad = [n for n, s, _m in (res or []) if s not in ("done", "nodata", "pending", "skipped")]
+    head = f"附件查完了（{len(bad)} 項沒成功）" if bad else "附件查好了！"
+    tail = "\n（沒成功的可以在附件清單單獨重跑）" if bad else ""
+    mp = next((s for s in steps if s["key"] == "map"), None)
+    if mp and mp["state"] == "todo":
+        _cf_guide_to("map", head, "下一步：地籍圖標註",
+                     "標出標的邊長、臨路路名路寬、附近地標。" + tail, ("開啟地籍圖工具", lambda: _cf_action("cadastral")))
+        return
+    nxt = next((s for s in steps if s["state"] == "todo" and s["key"] not in ("case", "query")), None)
+    if nxt:
+        _cf_guide_to(nxt["key"], head, f"下一步：第 {steps.index(nxt) + 1} 步 {nxt['title']}",
+                     (nxt.get("detail") or "") + tail)
+
+
+def _cf_deck_files(folder):
+    import glob as _g
+    out = []
+    for pat in ("7.行銷簡報/*不動產行銷報告*.pptx", "7.行銷簡報/*/*不動產行銷報告*.pptx", "*不動產行銷報告*.pptx"):
+        out += [p for p in _g.glob(os.path.join(folder, pat))
+                if "-分享版" not in os.path.basename(p) and "-給" not in os.path.basename(p)]
+    return out
+
+
+def _cf_open_editor():
+    try:
+        data_editor.open_data_editor()
+    except Exception as e:
+        update_message(f"[物件編輯器] 打不開：{e}")
+
+
+def _ext_tool_window():
+    """外部工具(地籍圖處理工具…)的視窗還開著 → True(從桌面直接開的也算)"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        hit = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def cb(h, _):
+            if u.IsWindowVisible(h):
+                n = u.GetWindowTextLengthW(h)
+                if n:
+                    b = ctypes.create_unicode_buffer(n + 1)
+                    u.GetWindowTextW(h, b, n + 1)
+                    if b.value.startswith(_EXT_TOOL_TITLES):
+                        hit.append(b.value)
+            return True
+        u.EnumWindows(cb, 0)
+        return bool(hit)
+    except Exception:
+        return False
+
+
+_EXT_TOOL_TITLES = ("地籍圖處理工具",)
+_QUIET_IGNORE = ("萬用查詢", "連續模式・案件附件")   # 常常一直開著的面板：不算「手上還在忙」
+
+
+def _cf_quiet():
+    """12-10 使用者：地籍圖工具的「成功／要接著做行銷圖嗎」還在，下一步的彈窗就跳出來了 →
+    手上的事都做完才帶下一步：沒有子程式在跑、外部工具(地籍圖處理工具)關了、
+    主程式沒有開著的視窗或對話框(物件編輯器、訊息框…；連續模式清單、開始面板以外)"""
+    if is_running or _cfw.get("case_tools"):
+        return False
+    procs = _cfw.setdefault("ext_procs", [])
+    for p in list(procs):
+        try:
+            if p.poll() is None:
+                return False
+        except Exception:
+            pass
+        procs.remove(p)
+    if _ext_tool_window():
+        return False
+    try:
+        import start_card
+        if start_card.is_open():
+            return False
+    except Exception:
+        pass
+    skip = {_cfw.get("attach")}
+    try:
+        import next_step_popup
+        skip.add(next_step_popup._STATE.get("win"))
+    except Exception:
+        pass
+    for w in root.winfo_children():
+        if isinstance(w, tk.Toplevel) and w not in skip:
+            try:
+                if w.winfo_viewable() and not w.overrideredirect() and w.title() not in _QUIET_IGNORE:
+                    return False
+            except tk.TclError:
+                pass
+    return True
+
+
+_ADV_ORDER = ("perf", "deck", "fin", "map")     # 好幾件一起做完(工具開著時)→ 只說最後面那一件
+
+
+def _cf_advance(case, steps, stage="委託"):
+    """12-10 使用者：每一步做完都要帶到下一步(彈窗提醒、問要不要開始)。看案件的變化決定：
+    地籍圖標好 → 物件資料(補售價/租金、格局、車位)；物件資料存好 → 物調表、簡報(委託要業績分配表)；
+    簡報做好 → 分享給同事、刊 591、PO 社團。第一次看到這個案件只記下現況，不提醒(載入舊案件不要一直跳)。
+    做完先記著，等 _cf_quiet()(工具關了、對話框都關了)才彈，彈之前再看一次現況還要不要說"""
+    folder = case["folder"]
+    by = {s["key"]: s for s in steps}
+    fin = os.path.join(folder, "4.其他相關", "data_final.json")
+    try:
+        fin_t = os.path.getmtime(fin)
+    except OSError:
+        fin_t = 0
+    now = {"map": (by.get("map") or {}).get("state") == "done", "fin": fin_t,
+           "deck": bool(_cf_deck_files(folder)),
+           "perf": _cf_has_perf(folder), "ed": _cf_editor_open()}
+    prev = _cfw.get("adv")
+    _cfw["adv"] = dict(now, folder=folder)
+    q = _cfw.setdefault("adv_q", set())
+    if not prev or prev.get("folder") != folder:
+        q.clear()
+        return
+    if now["map"] and not prev["map"]:
+        q.add("map")
+    # 12-11 使用者：第 4 步(土增稅)做完也跳「物件資料存好了」→ 謄本結構化/土增稅也會寫 data_final.json；
+    # 要物件編輯器開著(這次或上次看的時候)時改的，才算「你在編輯器存檔了」
+    if (now["fin"] and now["fin"] != prev["fin"] and (now["ed"] or prev.get("ed"))
+            and (folder, "fin") not in _cfw.setdefault("adv_said", set())):
+        q.add("fin")
+    if now["deck"] and not prev["deck"]:
+        q.add("deck")
+    if now["perf"] and not prev.get("perf"):
+        q.add("perf")
+    if not q:
+        return
+    kind = next(k for k in _ADV_ORDER if k in q)
+    msg = _cf_adv_msg(kind, case, by, stage)
+    if not _cf_quiet():
+        # 12-10 使用者：編輯器、工具還開著 → 先不跳彈窗(免得點到)，改在主程式大卡片上用綠字說；都關了才彈
+        f = _cfw.get("flow")
+        if msg and f is not None and f.note != msg[1] + msg[2]:
+            f.note = msg[1] + msg[2]
+            _cfw["sig"] = None                 # 讓這次 _cf_refresh 重畫卡片
+        return
+    q.clear()
+    if not msg:
+        return
+    if kind == "fin":
+        _cfw.setdefault("adv_said", set()).add((folder, "fin"))
+    key, headline, step_line, detail, go = msg
+    if key:
+        root.after(300, lambda: _cf_guide_to(key, headline, step_line, detail, go))
+    else:
+        root.after(300, lambda: _cf_popup(headline, step_line, detail))
+
+
+def _cf_editor_open():
+    """物件編輯器開著(含縮小)→ True"""
+    try:
+        w = data_editor._EDITOR_WIN[0]
+        return bool(w is not None and w.winfo_exists())
+    except Exception:
+        return False
+
+
+def _cf_has_perf(folder):
+    import glob as _g
+    return bool(_g.glob(os.path.join(folder, "**", "業績分配表_*.pdf"), recursive=True))
+
+
+def _cf_adv_msg(kind, case, by, stage):
+    """做完一步要說的話 → (步驟 key 或 None, 標題, 下一步, 說明, 綠色按鈕)；不用說回 None"""
+    ed = by.get("editor") or {}
+    rent = "租" in str(case.get("deal", ""))
+    if kind == "map" and ed.get("state") != "done":
+        photo = ("\n現場照片還沒放：拍好直接拖進主程式視窗，簡報會用到。"
+                 if (by.get("photo") or {}).get("state") == "todo" else "")
+        return ("editor", "地籍圖標好了！", "下一步：物件資料",
+                f"謄本、分區、使照的資料已經自動帶進來，請補上{'租金' if rent else '售價'}、格局、車位，"
+                f"存檔後就能做物調表和簡報。{photo}", ("打開物件編輯器", _cf_open_editor))
+    if kind == "fin" and ed.get("state") != "done":
+        miss = [it for it in (ed.get("items") or []) if len(it) < 4 and not it[1]]
+        if not miss:
+            return None
+        # 12-10 使用者：照順序帶——物調表 → 簡報(要用物調表的資料) → 業績分配表(簡報做好或跳過都可以)
+        it = miss[0]
+        name = it[0].replace("⚠要重做", "")
+        if name != "物調表":        # 物調表做好時，「物調表做好了！」視窗已經帶過下一步 → 關編輯器不再問一次
+            return None
+        why = {"物調表": "先做物調表，簡報會用物調表的資料。",
+               "簡報": "物調表做好了，接著挑照片做行銷簡報。",
+               "業績分配表": "呈報公司時要附（簡報做好或不做簡報都可以做）。"}.get(name, "")
+        rest = [x[0].replace("⚠要重做", "") for x in miss[1:]]
+        return ("editor", "物件資料存好了！", f"下一步：做{name}",
+                why + (f"\n之後還有：{'、'.join(rest)}" if rest else ""),
+                (f"做{name}", lambda k=it[2]: _cf_action(k)))
+    if kind == "perf":
+        # 12-10 業績分配表做好：委託的文件都齊了 → 帶到第 9 步呈報公司(還缺物調表/簡報就說還缺哪一份)
+        if ed.get("state") == "done":
+            dl = by.get("deliver") or {}
+            keys = [k for k, v in by.items() if v.get("state") != "extra"]
+            n = keys.index("deliver") + 1 if "deliver" in keys else None
+            return ("deliver", "✓ 文件都做好了！",
+                    f"下一步：第 {n} 步 {dl.get('title', '呈報公司')}" if n else "下一步：呈報公司",
+                    dl.get("detail") or "", None)
+        miss = [x[0].replace("⚠要重做", "") for x in (ed.get("items") or []) if len(x) < 4 and not x[1]]
+        if miss:
+            return ("editor", "業績分配表做好了！", f"還缺：{'、'.join(miss)}", "", None)
+        return None
+    if kind == "deck":
+        more = "👥 分享給同事（換成同事的姓名電話）\n📤 刊 591\n📣 PO 公司社團\n要做再按主程式右邊的按鈕。"
+        perf = next((x for x in (ed.get("items") or []) if x[2] == "doc_perf" and not x[1]), None)
+        if perf and stage != "開發":
+            return ("editor", "行銷簡報做好了！", "下一步：做業績分配表",
+                    "呈報公司時要附。\n另外也可以：\n" + more, ("做業績分配表", lambda: _cf_action("doc_perf")))
+        return (None, "行銷簡報做好了！", "接下來可以：", more, None)
+    return None
+
+
+def _cf_tool_open():
+    """點清單打開的工具還開著：地籍圖處理工具(外部程式)、附件清單(連續模式)"""
+    for p in _cfw.get("ext_procs") or []:
+        try:
+            if p.poll() is None:
+                return True
+        except Exception:
+            pass
+    if _ext_tool_window():
+        return True
+    w = _cfw.get("attach")
+    try:
+        return bool(w is not None and w.winfo_exists() and w.winfo_viewable())
+    except tk.TclError:
+        return False
+
+
+def _cf_back_after_tool(steps, skipped=()):
+    """12-10 使用者：在清單點「6. 地籍圖標註」開工具、做完關了，大卡片還停在第 6 步 →
+    工具一關，停著的那一步本來就做好了，就回到真正的下一步(物件編輯器開著也照回)。有改回 True"""
+    f = _cfw.get("flow")
+    now = _cf_tool_open()
+    was, _cfw["tool_open"] = _cfw.get("tool_open"), now
+    if not (was and not now) or f is None or not getattr(f, "pick", None):
+        return False
+    main = [s for s in steps if s.get("state") != "extra"]
+    ps = next((s for s in main if s["key"] == f.pick), None)
+    if not ps or ps.get("state") != "done":
+        return False
+    todo = [s for s in main if s.get("state") in ("todo", "next", "run", "wait") and s["key"] not in skipped]
+    f.pick = None
+    if todo:
+        f.note = f"回到第 {main.index(todo[0]) + 1} 步：{todo[0]['title']}"
+    return True
+
+
+def _cf_doc_next():
+    """目前案件文件的下一份：survey(物調表還沒做)／deck(簡報還沒做)／perf(委託的業績分配表還沒做)／None"""
+    case = _cf_case()
+    if not case:
+        return None
+    import glob as _g
+    f = case["folder"]
+    if not _g.glob(os.path.join(f, "物件個案調查表*.docx")) and not _g.glob(os.path.join(f, "物件個案調查表*.pdf")):
+        return "survey"
+    if not _cf_deck_files(f):
+        return "deck"
+    try:
+        stage = _cf_state(case)["stage"]
+    except Exception:
+        stage = "委託"
+    if stage != "開發" and not _g.glob(os.path.join(f, "**", "業績分配表_*.pdf"), recursive=True):
+        return "perf"
+    return None
 
 
 def _cf_map(kind):
@@ -11731,6 +12199,12 @@ def _cf_post591():
     if _post591_busy[0]:
         update_message("📤 591 還在填，請稍等")
         return
+    try:                                    # 12-10 ⚠ 分區待確認(跨分區、界線未分割)→ 刊登前先確認
+        import zone_check as _ZC
+        if not _ZC.ask_before(root, case["folder"], _ZC.read_records(os.path.dirname(get_data_json_path())), "591 刊登"):
+            return
+    except Exception as e:
+        update_message(f"[分區待確認] 檢查失敗：{e}")
     _post591_busy[0] = True
     import case_attach as CA
     exe_dir, internal, py, env = CA._paths()
@@ -11855,6 +12329,17 @@ def _cf_fbpost():
     exe_dir, internal, py, env = CA._paths()
     args = [py, "-u", os.path.join(internal, "fb_post.py"), case["folder"], "--area", case["area"],
             "--base-dir", get_base_dir()]
+    try:                                    # 12-11：個人版手改過、分享版沒跟著改 → 先問(PO 的是分享版)
+        import case_export
+        import deck_refresh
+        ex = case_export.find(case["folder"]) or {}
+        exp = ex.get("path") if os.path.isdir(ex.get("path") or "") else None
+        if not deck_refresh.gate([case["folder"], exp], "PO", show_large_choice, update_message, root.update,
+                                     __import__("base_dir_helper").get_base_dir()):
+            update_message("📣 先去改分享版，改好再按 PO 到公司社團")
+            return
+    except Exception:
+        pass
     group_url = _fb_group_url()             # 第一次會請使用者貼上(不寫在程式裡)
     update_message("📣 PO 到公司社團：整理貼文文字和行銷簡報圖…")
 
@@ -11948,8 +12433,28 @@ def _cf_fbpost():
     threading.Thread(target=work, daemon=True).start()
 
 
-def _ask_colleague():
-    """👥 分享給同事：大字選同事(店別 → 姓名，跟物件編輯器「承辦人」同一份通訊錄)。回 (姓名, 電話)；取消回 None"""
+DECK_LAYOUTS = [("A4橫式", "A4 橫式"), ("16：9", "螢幕 16:9"), ("A4直式", "A4 直式")]   # (檔名字樣, 顯示名)
+
+
+def _deck_layouts_made(folder):
+    """這個案件做過哪幾種版面的個人版簡報(7.行銷簡報 裡檔名有 _A4橫式/_16：9/_A4直式)；回檔名字樣清單"""
+    import glob
+    deck = os.path.join(folder, "7.行銷簡報")
+    files = []
+    for d in [deck] + [os.path.join(deck, t) for t, _ in DECK_LAYOUTS]:
+        files += [os.path.basename(f) for f in glob.glob(os.path.join(glob.escape(d), "*不動產行銷報告*.pptx"))]
+    files = [b for b in files if not b.startswith("~$") and "-分享版" not in b and "-給" not in b]
+    out = []
+    for t, _ in DECK_LAYOUTS:
+        alias = ("_16比9",) if t == "16：9" else ()
+        if any(f"_{t}" in b or any(a in b for a in alias) for b in files):
+            out.append(t)
+    return out
+
+
+def _ask_colleague(layouts=()):
+    """👥 分享給同事：大字選同事(店別 → 姓名，跟物件編輯器「承辦人」同一份通訊錄)。回 (姓名, 電話, [版面])；取消回 None
+    layouts＝這個案件做過的版面(12-09 使用者：上面加一排選哪種版面)；空的就不顯示、全部都做"""
     import tkinter as tk
     from tkinter import ttk
     try:
@@ -11965,13 +12470,47 @@ def _ask_colleague():
     cfg = load_config() or {}
     last = cfg.get("deck_share_last_store") or ""
     res = [None]
-    d = tk.Toplevel(root)
-    d.title("分享給同事")
-    d.transient(root)
-    d.configure(bg="white")
+    dd = tk.Toplevel(root)
+    dd.title("分享給同事")
+    dd.transient(root)
+    dd.configure(bg="#F1F4F8")
+    try:                         # 12-09 使用者：彈窗別白白一片 → 色帶標題
+        import deal_ui as _dui
+        _dui.header(dd, "👥 分享給同事", "簡報裡你的姓名電話會換成同事的")
+    except Exception:
+        pass
+    d = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#D5DCE6")
+    d.pack(fill="both", expand=True, padx=18, pady=16)
     F = ("Microsoft JhengHei", 16)
-    tk.Label(d, text="要分享給哪位同事？\n簡報裡你的姓名電話會換成他的。", font=F, bg="white",
-             justify="left").grid(row=0, column=0, columnspan=2, padx=24, pady=(20, 12), sticky="w")
+    tk.Label(d, text="要分享給哪位同事？", font=F, bg="white",
+             justify="left").grid(row=0, column=0, columnspan=2, padx=24, pady=(16, 8), sticky="w")
+    lay_vars = []
+    if layouts:
+        lc = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#D5DCE6")   # 放在選同事上面
+        lc.pack(fill="x", padx=18, pady=(16, 0), before=d)
+        d.pack_configure(pady=(10, 16))
+        tk.Label(lc, text="要分享哪種版面？", font=F, bg="white").pack(anchor="w", padx=24, pady=(14, 4))
+        lf = tk.Frame(lc, bg="white")
+        lf.pack(anchor="w", padx=24)
+        last_lay = [t for t in (cfg.get("deck_share_layouts") or []) if t in layouts] or list(layouts)
+        for t, nm in DECK_LAYOUTS:      # 三種都列(12-09 使用者：16:9 不要忘了)；這件還沒做的灰色不能勾
+            have = t in layouts
+            v = tk.BooleanVar(value=have and t in last_lay)
+            if have:
+                lay_vars.append((t, v))
+            try:                 # 大勾選框(系統的太小，不好點)
+                import deal_ui as _dui
+                _dui.big_check(lf, v, enabled=have).pack(side="left", padx=(0, 6))
+                lb = tk.Label(lf, text=nm if have else f"{nm}（還沒做）", font=F, bg="white",
+                              fg="#1F2937" if have else "#9CA3AF", cursor="hand2" if have else "arrow")
+                lb.pack(side="left", padx=(0, 22))
+                if have:
+                    lb.bind("<Button-1>", lambda e, v=v: v.set(not v.get()))
+            except Exception:
+                tk.Checkbutton(lf, text=nm, variable=v, font=F, bg="white", activebackground="white",
+                               state="normal" if have else "disabled", cursor="hand2").pack(side="left", padx=(0, 14))
+        tk.Label(lc, text="（灰色＝這件還沒做那種版面，要的話先到行銷簡報做）", font=("Microsoft JhengHei", 12),
+                 fg="#374151", bg="white").pack(anchor="w", padx=24, pady=(2, 12))
     d.option_add("*TCombobox*Listbox.font", F)
     tk.Label(d, text="店別", font=F, bg="white").grid(row=1, column=0, padx=(24, 8), pady=6, sticky="e")
     sv = tk.StringVar(value=last if last in stores else stores[0])
@@ -12001,24 +12540,33 @@ def _ask_colleague():
     def ok(_=None):
         if not nv.get().strip():
             return
-        res[0] = (nv.get().strip(), pv.get().strip())
+        lays = [t for t, v in lay_vars if v.get()]
+        if lay_vars and not lays:
+            show_large_message("分享給同事", "請至少勾一種版面。")
+            return
+        res[0] = (nv.get().strip(), pv.get().strip(), lays)
         try:
             c2 = load_config() or {}
             c2["deck_share_last_store"] = sv.get()
+            if lay_vars:
+                c2["deck_share_layouts"] = lays
             save_config(c2, show_message=False)
         except Exception:
             pass
-        d.destroy()
-    bf = tk.Frame(d, bg="white")
-    bf.grid(row=4, column=0, columnspan=2, pady=(14, 20))
-    tk.Button(bf, text="做給他", font=F, bg="#4CAF50", fg="white", width=8, command=ok).pack(side="left", padx=10)
-    tk.Button(bf, text="取消", font=F, bg="#9E9E9E", fg="white", width=8, command=d.destroy).pack(side="left", padx=10)
-    d.bind("<Return>", ok)
-    d.bind("<Escape>", lambda _=None: d.destroy())
-    d.update_idletasks()
-    _place_left_of_main(d)
-    d.grab_set()
-    d.wait_window()
+        dd.destroy()
+    bf = tk.Frame(dd, bg="#F1F4F8")
+    bf.pack(pady=(0, 16))
+    tk.Button(bf, text="做給他", font=F, bg="#4CAF50", fg="white", width=8, relief="flat", cursor="hand2",
+              command=ok).pack(side="left", padx=10)
+    tk.Button(bf, text="取消", font=F, bg="#9E9E9E", fg="white", width=8, relief="flat", cursor="hand2",
+              command=dd.destroy).pack(side="left", padx=10)
+    tk.Frame(d, bg="white", height=14).grid(row=7, column=0)
+    dd.bind("<Return>", ok)
+    dd.bind("<Escape>", lambda _=None: dd.destroy())
+    dd.update_idletasks()
+    _place_left_of_main(dd)
+    dd.grab_set()
+    dd.wait_window()
     return res[0]
 
 
@@ -12037,7 +12585,7 @@ def _cf_deck_share():
     if _deck_share_busy[0]:
         update_message("👥 上一份還在做，請稍等…")
         return
-    who = _ask_colleague()
+    who = _ask_colleague(_deck_layouts_made(case["folder"]))
     if not who:
         return
     import case_attach as CA
@@ -12045,19 +12593,46 @@ def _cf_deck_share():
     exe_dir, internal, py, env = CA._paths()
     args = [py, "-u", os.path.join(internal, "deck_share.py"), case["folder"], "--name", who[0], "--phone", who[1],
             "--base-dir", get_base_dir()]
+    if len(who) > 2 and who[2]:
+        args += ["--layouts", ",".join(who[2])]      # 12-09：只做勾選的版面
     update_message(f"👥 做一份給 {who[0]} 的行銷簡報（換姓名電話、轉 PDF 和每頁圖，約半分鐘）…")
     _deck_share_busy[0] = True
+    prog = {"w": None}               # 12-09 使用者：製作中要有好看一點的進度彈窗
+    try:
+        import deal_ui as _dui
+        prog["w"] = _dui.Progress(root, "👥 分享給同事製作中", f"做一份給 {who[0]} 的行銷簡報（約半分鐘）",
+                                  foot="做好會打開資料夾，這個視窗也會自己關掉")
+        prog["w"].step(f"把簡報裡的姓名電話換成 {who[0]}")
+    except Exception:
+        prog["w"] = None
+
+    def p_step(text):
+        if prog["w"]:
+            prog["w"].step(text)
+
+    def p_close():
+        if prog["w"]:
+            prog["w"].close()
+            prog["w"] = None
 
     def done(out_dir, warns):
+        p_close()
         try:
             os.startfile(out_dir)
         except Exception:
             pass
         warn = "\n".join("⚠ " + m for m in warns)
-        show_large_message("分享給同事",
-                           f"給 {who[0]} 的行銷簡報做好了，資料夾已經打開：\n\n"
-                           "PPT、PDF、每頁圖片都在裡面，\n用 LINE 傳 PDF（或圖片）給他就可以了。"
-                           + (f"\n\n{warn}" if warn else ""))
+        # 12-09 使用者：加一顆「打開資料夾」(資料夾視窗被蓋住、或關掉了還要再找)
+        while _big_dialog("分享給同事",
+                          f"給 {who[0]} 的行銷簡報做好了，資料夾已經打開：\n\n"
+                          "PPT、PDF、每頁圖片都在裡面，\n用 LINE 傳 PDF（或圖片）給他就可以了。"
+                          + (f"\n\n{warn}" if warn else ""),
+                          [(f"📂 打開 {who[0]} 的資料夾", "#1565C0", "open"), ("確定", "#4CAF50", None)],
+                          enter=None, escape=None) == "open":
+            try:
+                os.startfile(out_dir)
+            except Exception as e:
+                update_message(f"❌ 打不開資料夾：{e}")
 
     def work():
         out_dir = None
@@ -12073,17 +12648,20 @@ def _cf_deck_share():
                     warns.append(t[5:])
                     root.after(0, lambda m=t[5:]: update_message("⚠ " + m))
                 elif t.startswith("FAIL:"):
-                    root.after(0, lambda m=t[5:]: (update_message("❌ " + m.splitlines()[0]),
+                    root.after(0, lambda m=t[5:]: (p_close(), update_message("❌ " + m.splitlines()[0]),
                                                    show_large_message("分享給同事", m)))
                 elif t.startswith("OK:"):
                     root.after(0, lambda m=t[3:]: update_message("✅ " + m))
                 elif t:
                     root.after(0, lambda m=t: update_message("👥 " + m))
+                    if t.startswith("已把 "):
+                        root.after(0, lambda: p_step("轉成 PDF 和每頁圖片（要等一下）"))
             p.wait(timeout=600)
         except Exception as e:
             root.after(0, lambda: update_message(f"❌ 分享給同事失敗：{e}"))
         finally:
             _deck_share_busy[0] = False
+            root.after(0, lambda: out_dir or p_close())     # 沒做成(失敗、找不到檔)也要關掉進度視窗
         if out_dir:
             root.after(0, lambda: (done(out_dir, warns), _cf_refresh()))
     threading.Thread(target=work, daemon=True).start()
@@ -12152,6 +12730,18 @@ def _cf_action(key):
     if key.startswith("say:"):              # 灰色(還不能用)的按鈕：只用大字說明為什麼，不執行
         show_large_message("還不能用", key[4:])
         return
+    if key.startswith(("run_ok:", "pending_ok:")):   # 12-10「不用提醒了」「已經領了」
+        try:
+            import step_log
+            if key.startswith("run_ok:"):
+                step_log.dismiss_run((_cf_case() or {}).get("folder"), key.split(":", 1)[1])
+            else:
+                step_log.dismiss_pending(BASE_DIR, key.split(":", 1)[1])
+            update_message("好，這個提醒不會再出現了。")
+        except Exception as e:
+            update_message(f"[提醒] 清除失敗：{e}")
+        root.after(100, lambda: _cf_refresh(force=True))
+        return
     if key not in ("quick", "quick_new"):   # 新版大按鈕沒經過 ON_PRESS：一樣要收掉萬用查詢面板與箭頭
         _close_quick_panel()
     btn = _CF_BTN.get(key)
@@ -12169,10 +12759,165 @@ def _cf_action(key):
     root.after(800, lambda: _cf_refresh(force=True))
 
 
+_run_rec = None            # 正在跑、要記步驟紀錄的 (案件資料夾, key)
+_steplog_closing = False   # 主程式正在關 → 不記結束(留著「沒跑完」)
+# 舊版按鈕 → 步驟紀錄的 key；調謄本不記(常常領完件才按關閉，改用 step_log 的「待領件」判斷才準)
+_STEPLOG_KEY = {"struct_e": "struct", "struct_t": "struct", "tax_fin": "tax", "tax_kh": "tax",
+                "epaper": None, "telereport": None}
+
+
+def _steplog_start(button, key=None, title=None):
+    """12-10 步驟開始跑：記在案件的 4.其他相關/步驟紀錄.json"""
+    global _run_rec
+    _run_rec = None
+    try:
+        if key is None:
+            k = next((k for k, b in _CF_BTN.items() if b is button), None)
+            if not k:
+                return
+            key = _STEPLOG_KEY.get(k, "query")     # 其他都是附件查詢的項目
+            if not key:
+                return
+            title = (button.cget("text") or "").replace("關閉 ", "").strip()
+            if key == "query":
+                title = f"附件查詢（{title}）"
+        folder = _current_case_folder()[0]
+        if not folder or not os.path.isdir(folder):
+            return
+        import step_log
+        if step_log.start_run(folder, key, title):
+            _run_rec = (folder, key)
+    except Exception:
+        pass
+
+
+def _steplog_end(result):
+    global _run_rec
+    rec, _run_rec = _run_rec, None
+    if not rec or _steplog_closing:
+        return
+    try:
+        import step_log
+        step_log.end_run(rec[0], rec[1], result)
+    except Exception:
+        pass
+
+
+# 步驟紀錄的 key → 進度表哪一格(看那格做好了沒、提醒標在哪格)
+_STEPLOG_STEP = {"struct": "struct", "tax": "tax", "query": "query", "deck": "editor"}
+
+
+def _cf_reminders(case, steps):
+    """12-10 回到案件：上次沒做完的步驟、付了錢還沒領的謄本 → 標在那一格＋訊息欄說一次"""
+    try:
+        import step_log
+    except Exception:
+        return []
+    done = {s["key"] for s in steps if s.get("state") == "done"}
+    done_keys = [k for k, st in _STEPLOG_STEP.items() if st in done]
+    lines = []
+    by_key = {s["key"]: s for s in steps}
+    for u in step_log.unfinished(case["folder"], done_keys):
+        s = by_key.get(_STEPLOG_STEP.get(u["key"], u["key"]))
+        txt = step_log.run_text(u)
+        lines.append(txt + "，要接著做或重做嗎？")
+        if s is not None:
+            s["detail"] = "⏸ 上次沒做完・" + (s.get("detail") or "")
+            if s.get("state") in ("skip", "opt"):
+                s["state"] = "todo"
+            s["actions"] = list(s.get("actions") or []) + [
+                ("不用提醒了", f"run_ok:{u['key']}", False, "這一步不用再做／已經處理好了，就不再提醒。")]
+    for e in step_log.pending_for_case(BASE_DIR, case):
+        lines.append(step_log.pending_text(e))
+        s = by_key.get("trans")
+        if s is not None:
+            s["detail"] = ("💰 還沒領：" + "、".join(e.get("left", [])) + "・"
+                           + (s.get("detail") or ""))
+            if s.get("state") != "run":
+                s["state"] = "todo"
+            s["actions"] = [("去領件", "epaper", True, "打開電子謄本，選「領件」。"),
+                            ("已經領了", f"pending_ok:{e['id']}", False, "已經用別的方式領了，或不用了，就不再提醒。")] + \
+                [a for a in (s.get("actions") or []) if a[1] != "epaper"]
+    return lines
+
+
+def _cf_say_reminders(case, lines, steps=(), skipped=()):
+    """每個案件載入時說一次(換案件回來會再說)。
+    12-10 使用者：按「接著做這件」回來，要告訴我上次做到哪、下一步做什麼(不只「上次沒做完」的紀錄)"""
+    if not _cfw.get("started"):            # 12-10 開程式時開始面板還沒選 → 先不說(選好「接著做」才說，不然彈窗躲在面板後面)
+        return
+    if _cfw.get("remind_said") == case["folder"]:
+        return
+    _cfw["remind_said"] = case["folder"]
+    if lines:
+        update_message("[上次沒做完] " + "\n".join(lines))
+    main = [x for x in steps if x.get("state") != "extra"]
+    # 跟大卡片同一套判斷(case_flow.Guide.show)：「next」也算還沒做 → 不然彈窗說第 7 步、卡片是第 6 步
+    todo = [x for x in main if x.get("state") in ("todo", "next", "run", "wait") and x["key"] not in skipped]
+    done_n = sum(1 for x in main if x.get("state") == "done")
+    f = _cfw.get("flow")
+    if not todo:
+        if main:
+            update_message(f"👉 {case.get('title', '')} 的步驟都做好了（{done_n}/{len(main)}）。")
+        if lines:
+            root.after(500, lambda: _cf_popup("歡迎回來！", "", "", lines))
+        return
+    nxt = todo[0]
+    if done_n <= 1 and not lines:          # 剛建好的新案件(只有「建立案件」打勾)：不是「回來」，不跳彈窗(建好會另外問謄本調了沒)
+        return
+    det = (nxt.get("detail") or "").strip()
+    text = (f"歡迎回來！上次做到第 {main.index(nxt) + 1} 步「{nxt['title']}」" + (f"（{det}）" if det else "")
+            + "。要開始就按下面的大按鈕；想先做別的，點清單裡那一步。")
+    update_message("👉 " + text)
+    if f is not None:
+        f.note = f"歡迎回來！上次做到第 {main.index(nxt) + 1} 步「{nxt['title']}」"   # 阿生在大卡片上說(綠字)
+    # 12-10 使用者：要彈窗(配色跟開始面板一樣)
+    root.after(500, lambda: _cf_popup(
+        "歡迎回來！", f"上次做到：第 {main.index(nxt) + 1} 步 {nxt['title']}",
+        (det + "\n" if det else "") + f"（已做好{done_n}/{len(main)}步）想先做別的，按「等一下再做」再點清單裡那一步。",
+        lines, _cf_step_go(nxt)))
+
+
+def _startup_pending_check():
+    """12-10 主程式一開：掃所有案件有沒有付了錢還沒領的電子謄本(就算沒點進那個案件也不會漏掉)"""
+    try:
+        import step_log
+        pend = step_log.pending_list(BASE_DIR)
+    except Exception:
+        return
+    if not pend:
+        return
+    update_message(f"[💰 待領件] 有 {len(pend)} 筆電子謄本付了錢還沒領：")
+    for e in pend:
+        update_message("　" + step_log.pending_text(e))
+    hot = [e for e in pend if step_log.urgent(e)]
+    if hot:
+        show_large_message("💰 謄本快過領件期限",
+                           "\n\n".join(step_log.pending_text(e) for e in hot)
+                           + "\n\n官網只保留一週（含申請當天），過了要重新申請、再付一次錢。\n"
+                             "請打開「調謄本 → 電子謄本」選「領件」。")
+
+
 def _cf_tool_busy(script_name, busy):
     """12-03 使用者：做行銷簡報時「全部步驟」收起來，訊息區才看得到比較多行(知道它在跑)；做完再展開回原狀(不改記住的設定)"""
+    # 12-10 物件編輯器開的子程式(簡報、業績分配表、申報書)還開著 → 下一步的彈窗先不跳(_cf_quiet)
+    tb = _cfw.setdefault("case_tools", set())
+    (tb.add if busy else tb.discard)(script_name)
     if script_name != "marketing_deck.py":
         return
+    # 12-10 步驟紀錄：做簡報做到一半關掉程式 → 回到案件提醒(簡報是編輯器自己開的，不跟舊版按鈕共用 _run_rec)
+    try:
+        import step_log
+        folder = _current_case_folder()[0]
+        if busy:
+            if folder and os.path.isdir(folder) and step_log.start_run(folder, "deck", "製作行銷簡報"):
+                _cfw["deck_rec"] = folder
+        else:
+            folder = _cfw.pop("deck_rec", None)
+            if folder and not _steplog_closing:
+                step_log.end_run(folder, "deck", "ok")
+    except Exception:
+        pass
     f = _cfw.get("flow")
     if not f:
         return
@@ -12240,6 +12985,8 @@ def _start_continue():
     folder, name = _current_case_folder()
     if folder and os.path.isdir(folder):
         update_message(f"📂 接著做：{name}")
+    _cfw["started"] = True             # 12-10 開始面板選好了 → 這時才說做到哪(彈窗)
+    _cfw["remind_said"] = None
     _cf_refresh(force=True)
 
 
@@ -12251,6 +12998,8 @@ def _start_switch(data_json):
         _cf_blank_off()
         _, name = _current_case_folder()
         update_message(f"📂 已切到案件：{name}")
+        _cfw["started"] = True
+        _cfw["remind_said"] = None
         _cf_refresh(force=True)
 
 
@@ -12278,12 +13027,14 @@ def _start_tool(key):
     """開始面板選「只用工具」：不切換案件，直接開那個工具。
     11-17：開始面板一關，功能提示(最上層)同時跳出來蓋住「要轉哪一種謄本？」→ 工具的對話框問完前先擋住提示"""
     _cfw["tips_hold"] = True
+    _cfw["from_start"] = True           # 12-08 工具裡按取消 → 回開始面板(不然面板不見了、主程式沒反應)
     try:
         _cf_blank_off()
         _cf_refresh(force=True)
         _cf_action(key)
     finally:
         _cfw["tips_hold"] = False
+        _cfw["from_start"] = False
 
 
 def _start_cancel():
@@ -12365,6 +13116,16 @@ def _startup_guide():
     else:
         show_start_card()
     start_card.when_closed(_show_new_tips)      # 排在更新通知前面；提示看完更新通知才跳
+    start_card.when_closed(_cf_start_done)      # 12-10 開始面板關了(✕、建新案件…)才說做到哪
+
+
+def _cf_start_done():
+    """開始面板用 ✕ 或其他方式關掉(沒按「接著做」)→ 現在可以說做到哪了"""
+    if _cfw.get("started"):
+        return
+    _cfw["started"] = True
+    _cfw["remind_said"] = None
+    root.after(300, lambda: _cf_refresh(force=True))
 
 
 def _cf_import():
@@ -12433,10 +13194,15 @@ def _cf_refresh(force=False):
                              lambda: show_quick_intro(force=True, intent="new") if blank else open_quick_panel(),
                              account=_cfw["acct"])
             return
+        _cf_zone_check(case)
         import case_flow as CF
         st = _cf_state(case)
         stage = st["stage"]
         steps = CF.scan(case, stage, account=_cfw["acct"])
+        _cf_say_reminders(case, _cf_reminders(case, steps), steps, st["skip"])   # 12-10 上次沒做完／付了錢還沒領／做到哪
+        _cf_advance(case, steps, stage)                          # 12-10 做完一步 → 帶到下一步
+        if _cf_back_after_tool(steps, st["skip"]):               # 12-10 工具關了 → 卡片回到真正的下一步
+            force = True
         sig = (case["folder"], stage, st["stage_set"], busy, repr(_cfw["acct"]), repr(steps), tuple(st["skip"]))
         if force or sig != _cfw["sig"]:
             if _cfw["sig"] and _cfw["sig"][0] != case["folder"]:
@@ -12449,7 +13215,42 @@ def _cf_refresh(force=False):
         print(f"[新版介面] 更新失敗：{e}")
 
 
+def _cf_zone_check(case):
+    """12-10 ⚠ 分區待確認：案件一出現(建好/載入)就在背景問一次高雄核發系統預查(免費、7 天內記住)，
+    跨分區、界線未分割 → 訊息欄紅字提醒(物件編輯器也不會自動帶入圖資分區)"""
+    folder = case.get("folder") or ""
+    if not folder or folder in _cfw.setdefault("zone_checked", set()):
+        return
+    _cfw["zone_checked"].add(folder)
+
+    def run():
+        try:
+            import zone_check as ZC
+            pend = ZC.check(folder, ZC.read_records(os.path.dirname(get_data_json_path())))
+        except Exception:
+            return
+        if pend:
+            root.after(0, lambda: update_message("[⚠ 分區待確認] " + ZC.warn_text(pend).replace("\n", "")))
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _cf_open_list_on_close():
+    """12-09 使用者：步驟清單收起來時，關掉子程式的視窗(例：左邊的物件編輯器)→ 自動展開，才知道下一步/改做別的"""
+    f = _cfw.get("flow")
+    if not _cfw["on"] or f is None:
+        return
+    try:
+        n = sum(1 for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_viewable())
+    except tk.TclError:
+        return
+    prev, _cfw["n_tops"] = _cfw.get("n_tops"), n
+    if prev is not None and n < prev and not f.list_open and not f.busy:
+        f.list_open = True
+        f._redraw()
+
+
 def _cf_tick():
+    _cf_open_list_on_close()
     _cf_refresh()
     _show_new_tips(startup=False)        # 剛出現在畫面上的新功能(例如第一次走到第 8 步)才提示
     root.after(2500, _cf_tick)
@@ -12480,6 +13281,7 @@ def _cf_switch(on, announce=True):
         _cfw["sig"] = None
         _cf_refresh(force=True)
         if announce:
+            _cfw["started"] = True          # 使用中自己切到新版：不用等開始面板
             update_message("✨ 已切到新版介面（右上 🧰 工具箱最下面，或再按一次 ✨，可以切回舊版）")
             root.after(300, show_quick_intro)      # 按 ✨ 會順手關掉萬用查詢面板 → 叫回來(它是開始的地方)
     else:
@@ -12525,6 +13327,7 @@ if True:      # 新版介面開放給大家(原本只有管理者)；預設舊�
         except Exception as e:
             print(f"[新版介面] 啟動切換失敗：{e}")
     root.after(3000, _cf_tick)
+root.after(5000, lambda: _after_start_card(_startup_pending_check))   # 12-10 待領件謄本；開始面板/功能提示看完才說
 
 _reveal_main()
 root.mainloop()

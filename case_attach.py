@@ -32,7 +32,8 @@ ITEMS = [
          files=["1.基本資料/02_使用執照*"], note="同地號有好幾張使照會全部存"),
     dict(key="nbupic", name="02 使用執照（屏東、台南…）", script="nlma_nbupic.py", extra=["--until-found"], answers=["1", "a", "1"], timeout=900,
          skip="高雄市", city_arg=True, files=["1.基本資料/02_使用執照*"]),
-    dict(key="gbmap", name="03 重要設施", script="fulllife_facility.py", answers=["1"], timeout=180, files=["1.基本資料/03_重要設施*"]),
+    dict(key="gbmap", name="03 重要設施", script="fulllife_facility.py", answers=["1"], timeout=180, show_flag="--show",
+         files=["1.基本資料/03_重要設施*"]),   # 12-07：勾「顯示瀏覽器」要傳 --show，不然它一律在背景跑、看不到 Chrome
     dict(key="v523", name="04 V523 地籍資料", script="V523.py", answers=["", "n", ""], timeout=300, idle=20,
          only="高雄市|屏東縣", files=["1.基本資料/04_V523*"], note="自動登入（帳密在這台電腦）"),
     dict(key="easymap", name="05 地籍便民（新版自動截圖）", script="land_auto.py", extra=["--ver", "new"], answers=[""],
@@ -224,6 +225,26 @@ def zcert_record(case):
         return {}
 
 
+def _n_lots(exe_dir):
+    """這個案件有幾筆地號(data.json 幾筆)；讀不到當 1 筆"""
+    try:
+        with open(os.path.join(exe_dir, "data.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return max(1, len(d)) if isinstance(d, list) else 1
+    except Exception:
+        return 1
+
+
+def item_timeout(item, n_lots):
+    """時間上限：一筆地號跑一輪的項目(都市計畫、國土測繪…)依筆數加長。
+    12-07 同事：鼎金段 5 筆地號，高雄都市計畫超過 360 秒被中止(筆電剛好跑得完)。
+    整件只跑一次的(實價、土增稅、wrap 單筆、要人操作的)不加。每多一筆 +60%，最多 4 倍"""
+    base = item["timeout"]
+    if item.get("deal") or item.get("json") or item.get("wrap") or item["key"] in INTERACTIVE or n_lots <= 1:
+        return base
+    return int(base * min(4.0, 1 + 0.6 * (n_lots - 1)))
+
+
 def _paths():
     frozen = getattr(sys, "frozen", False)
     exe_dir = os.path.dirname(sys.executable) if frozen else os.path.dirname(os.path.abspath(__file__))
@@ -290,7 +311,7 @@ def _case():
     lot = str(d0.get("lot_number", ""))
     folder = os.path.join(exe_dir, f"{d0.get('area', '')}{d0.get('section', '')}-{lot}")
     return dict(city=d0.get("city", ""), area=d0.get("area", ""), section=d0.get("section", ""), lot=lot,
-                folder=folder, title=f"{d0.get('area', '')}{d0.get('section', '')}-{lot}")
+                folder=folder, door=d0.get("door", "") or "", title=f"{d0.get('area', '')}{d0.get('section', '')}-{lot}")
 
 
 def _deal_default(case):
@@ -350,9 +371,36 @@ def _ids_all_masked(json_path):
     return all("*" in x or "＊" in x for x in ids) if ids else None
 
 
+def _latest_case_json(case):
+    fs = glob.glob(os.path.join(case.get("folder") or "", "4.其他相關", "trans_*.json"))
+    return max(fs, key=os.path.getmtime) if fs else None
+
+
+def _no_building(case, json_path=None):
+    """12-10 使用者：已經知道沒有建物、門牌的，就不用查使用執照。
+    謄本結構化只有土地(沒有建物謄本)、案件也沒有門牌 → True；讀不到謄本(還不知道)→ False"""
+    if (case.get("door") or "").strip():
+        return False
+    p = json_path or _latest_case_json(case)
+    if not p:
+        return False
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    recs = [r for r in (data if isinstance(data, list) else [data]) if isinstance(r, dict)]
+    if not recs:
+        return False
+    return not any("建物" in str(r.get("謄本類型", "")) or "建號" in str((r.get("基本資訊") or {}).get("地號建號", ""))
+                   for r in recs)
+
+
 def not_needed(item, case, json_path=None):
     """這個案件可以不用查(或查不了)的原因；需要查回 ""(使用者 11-10：選用的項目別卡住進度)"""
     k = item["key"]
+    if k in ("nlma", "nbupic") and _no_building(case, json_path):
+        return "謄本只有土地、也沒有門牌，應該沒有建物，可以不用查（有蓋房子就勾起來）"
     if k == "luz":                      # 高雄有都市計畫(07)就夠了；其他縣市還是要
         c = (case.get("city") or "").replace("臺", "台")
         if c == "高雄市" and found_files(ITEMS[[i["key"] for i in ITEMS].index("urbangis")], case):
@@ -464,7 +512,8 @@ class Runner:
         threading.Thread(target=rd, daemon=True).start()
         answers, sent, hushed = list(item.get("answers") or []), 0, False
         tick = 0
-        while p.poll() is None and time.time() - t0 < item["timeout"] and not self.stop:
+        limit = item_timeout(item, _n_lots(exe_dir))
+        while p.poll() is None and time.time() - t0 < limit and not self.stop:
             time.sleep(0.25)
             if int(time.time() - t0) != tick:
                 tick = int(time.time() - t0)
@@ -517,7 +566,7 @@ class Runner:
         if "FAIL:" in txt:
             return "failed", txt[txt.rfind("FAIL:") + 5:].split("\n")[0].strip()[:60], sec
         if timed_out:
-            return "failed", f"超過 {item['timeout']} 秒沒完成，已中止", sec
+            return "failed", f"超過 {limit} 秒沒完成，已中止", sec
         return "failed", "沒有產生檔案（紀錄在 4.其他相關\\連續模式紀錄）", sec
 
     def _one(self, item, n, total, inter=False):
@@ -949,6 +998,9 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     win.transient(root)
     ui.header(win, "🧩 連續模式・案件附件", f"{case['title']}　勾選要抓的附件，按「開始」逐項自動完成")
     foot = ui.footer(win)
+    # 12-09 使用者：下面按鈕列、進度區跟上面清單分不出來 → 各上淡淡的底色(按鈕列淡米色、進度區淡薄荷綠)
+    FOOT_BG, PROG_BG, PROG_EDGE = "#EFE3CD", "#DCEFE5", "#A3CFBA"     # 12-09 第二次：太淡 → 再深一點點
+    foot.configure(bg=FOOT_BG, highlightbackground="#D9C5A3")
     body, canvas = ui.scroll_body(win)
     bg = ui.BG
 
@@ -973,6 +1025,10 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     ui.big_check(opt3, duplex_var).pack(side=tk.LEFT)
     tk.Label(opt3, text="合併列印時每份文件從新的一張紙開始", font=(FAM, 14, "bold"), fg=INK, bg=bg).pack(side=tk.LEFT, padx=(6, 4))
     tk.Label(opt3, text="（單數頁的文件後面會補空白頁；不勾＝直接接著印，不浪費紙）", font=(FAM, 12), fg=INK2, bg=bg).pack(side=tk.LEFT)
+
+    # 12-10 使用者：謄本轉好、選完所有權人 → 自動打開這裡，提醒先看哪些要查，再問要不要開始
+    intro_box = tk.Frame(body, bg=bg)
+    intro_box.pack(fill=tk.X, before=opt)
 
     rows = {}
 
@@ -1077,7 +1133,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         b = ui.button(fr, "單跑", lambda it=item: start([it]), "ghost", padx=10, pady=2)
         if ok:
             b.pack(side=tk.LEFT)
-        rows[item["key"]] = dict(var=v, status=sl, frame=fr, item=item, ok=ok, view=show_view)
+        rows[item["key"]] = dict(var=v, status=sl, frame=fr, item=item, ok=ok, view=show_view, btn=b)
         R = rows[item["key"]]
 
         def paint(bg, border, thick=2, R=R, fr=fr):
@@ -1218,14 +1274,14 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
              font=(FAM, 12), fg=INK2, bg=bg, wraplength=W - 80, justify="left").pack(anchor="w", pady=(10, 0))
 
     # ---- 進度區(固定在下方，背景執行時看得到在做什麼) ----
-    prog = tk.Frame(win, bg="#EEF4FF", highlightthickness=1, highlightbackground="#B9D4F5", padx=14, pady=10)
-    prog_lbl = tk.Label(prog, text="", font=(FAM, 15, "bold"), fg=INK, bg="#EEF4FF", anchor="w", justify="left")
+    prog = tk.Frame(win, bg=PROG_BG, highlightthickness=1, highlightbackground=PROG_EDGE, padx=14, pady=10)
+    prog_lbl = tk.Label(prog, text="", font=(FAM, 15, "bold"), fg=INK, bg=PROG_BG, anchor="w", justify="left")
     prog_lbl.pack(fill=tk.X)
     bar_item = ttk.Progressbar(prog, mode="indeterminate")
     bar_item.pack(fill=tk.X, pady=(6, 2))
     bar_all = ttk.Progressbar(prog, mode="determinate")
     bar_all.pack(fill=tk.X, pady=(2, 4))
-    line_lbl = tk.Label(prog, text="", font=(FAM, 11), fg=INK2, bg="#EEF4FF", anchor="w", justify="left", wraplength=W - 80)
+    line_lbl = tk.Label(prog, text="", font=(FAM, 11), fg=INK2, bg=PROG_BG, anchor="w", justify="left", wraplength=W - 80)
     line_lbl.pack(fill=tk.X)
     cont_btn = ui.button(prog, "畫面好了，截圖 ▶", lambda: runner_box[0] and runner_box[0].send(""), "primary")
     float_box = [None]
@@ -1240,7 +1296,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
             pass
         f = tk.Toplevel(root)
         f.title("連續模式：需要你操作")
-        f.attributes("-topmost", True)
+        f.attributes("-topmost", True)               # 一出現先頂到前面；12-11 使用者：不能一直在最上面擋別的程式
+        f.after(600, lambda: f.winfo_exists() and f.attributes("-topmost", False))
         f.configure(bg="#FFF4E5", highlightthickness=2, highlightbackground="#E58135")
         tk.Label(f, text=f"🖐 {name}", font=(FAM, 16, "bold"), fg="#7C2D12", bg="#FFF4E5").pack(anchor="w", padx=16, pady=(12, 4))
         tip = ("1. 程式會在左邊瀏覽器自動登入、填好、送出申請，帶你到繳費頁\n"
@@ -1370,6 +1427,24 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
             runner_box[0].stop = True
             prog_lbl.configure(text="正在停止…（等目前這一項結束）")
 
+    def row_stop_btn(key, on):
+        """12-07 使用者：單跑之後找不到地方停 → 正在跑的那一列，「單跑」直接變紅色「停止」"""
+        b = rows.get(key, {}).get("btn")
+        if b is None:
+            return
+        try:
+            if on:
+                if not hasattr(b, "_run_orig"):
+                    b._run_orig = (b.command, b.itemcget(b._text, "text"), b.itemcget(b._text, "fill"))
+                b.command = stop
+                b.itemconfigure(b._text, text="停止", fill=RED)
+            elif hasattr(b, "_run_orig"):
+                b.command, txt, fg = b._run_orig
+                del b._run_orig
+                b.itemconfigure(b._text, text=txt, fill=fg)
+        except tk.TclError:
+            pass
+
     def run_title():
         names = [rows[k]["item"]["name"] for k in state.get("running", [])]
         return f"已完成 {state.get('done', 0)}/{state.get('total', 0)} 項｜同時在跑：" + "、".join(names)
@@ -1390,6 +1465,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                     state["cur"] = key
                     state.setdefault("running", []).append(key)
                     rows[key]["status"].configure(text="⏳ 執行中…", fg=BLUE)
+                    row_stop_btn(key, True)
                     rows[key]["running"]()
                     rows[key]["frame"].configure(highlightbackground=BLUE, highlightthickness=2)
                     state["title"] = run_title()
@@ -1428,6 +1504,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                             pass
                 elif kind == "end":
                     _, key, st, msg, sec = m
+                    row_stop_btn(key, False)
                     if key in state.get("running", []):
                         state["running"].remove(key)
                     if state.get("running"):                  # 還有別項在跑
@@ -1470,6 +1547,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                     merged(*m[1:])
                 elif kind == "alldone":
                     runner_box[0] = ACTIVE[0] = None
+                    for k_ in rows:
+                        row_stop_btn(k_, False)
                     for r_ in rows.values():              # 保險：還在閃的(被停止的)恢復原狀
                         if r_.get("run"):
                             r_["plain"]()
@@ -1636,20 +1715,21 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         for w_ in warns:
             say("  ⚠ " + w_)
         open_or_focus(out)                           # 用預設的 PDF 程式(Acrobat 等)開來預覽
-        msg = (f"已合併並存成：\n1.基本資料\\{name}\n\n"
-               "已經用你的 PDF 程式打開，請先看一下內容：\n"
-               "• 沒問題 → 直接在 PDF 程式按列印（可選「雙面列印」，每頁已統一成 A4）\n"
-               "• 要調整 → 可在 PDF 程式裡刪頁、調順序後存檔；或補好附件再按一次「合併列印」")
+        # 12-11 使用者：原本的彈窗太白 → 改成有色帶標題＋彩色卡片(ui.notice)
+        cards = [("✅ 沒問題", ["直接在 PDF 程式按列印", "可選「雙面列印」，每頁已統一成 A4"], "#2E9E6B"),
+                 ("✏️ 要調整", ["在 PDF 程式裡刪頁、調順序後存檔",
+                              "或補好附件，再按一次「合併列印」"], "#497DAD")]
         if re.search(r"_\d{8}_\d{6}\.pdf$", name):
-            msg += ("\n\n（上一份合併檔還開在 PDF 程式裡，所以這次存成新檔名；"
-                    "請把舊的那個視窗關掉，下次合併時會自動清掉舊檔）")
+            cards.append(("📄 存成新檔名", ["上一份合併檔還開在 PDF 程式裡，所以這次存成新檔名",
+                                       "請把舊的那個視窗關掉，下次合併時會自動清掉舊檔"], "#D98A2B"))
         if warns:
-            msg += "\n\n⚠ 以下沒有合併進去：\n" + "\n".join("• " + w_ for w_ in warns)
-        ui.message(win, "合併列印", msg, kind="warn" if warns else "info")
+            cards.append(("⚠ 以下沒有合併進去", ["• " + w_ for w_ in warns], "#D9534F"))
+        ui.notice(win, "📑 合併列印", "已經用你的 PDF 程式打開，請先看一下內容",
+                  f"已合併並存成：\n1.基本資料\\{name}", cards, ok="確定")
 
     def tint_btn(b, main):                          # 跟主程式右邊彩色按鈕同一套(modern_ui tint)：主色淡底＋深字＋邊框
-        b.fill, b.hover = ui._mix(main, "#FFFFFF", 0.72), ui._mix(main, "#FFFFFF", 0.58)
-        b.itemconfigure(b._shape, fill=b.fill, outline=ui._mix(main, "#FFFFFF", 0.38), width=1)
+        b.fill, b.hover = ui._mix(main, "#FFFFFF", 0.62), ui._mix(main, "#FFFFFF", 0.50)   # 12-09：加深一點點
+        b.itemconfigure(b._shape, fill=b.fill, outline=ui._mix(main, "#FFFFFF", 0.28), width=1)
         b.itemconfigure(b._text, fill=ui._mix(main, "#000000", 0.52))
         return b
     BF = (FAM, 14, "bold")
@@ -1657,11 +1737,39 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         side=tk.LEFT, padx=(0, 8))
     merge_btn = tint_btn(ui.button(foot, "📑 合併列印", do_merge, "ghost", font=BF), "#0F8F84")         # 藍綠
     merge_btn.pack(side=tk.LEFT)
-    ui.button(btns, "關閉", on_close, "ghost").pack(side=tk.LEFT, padx=(0, 8))
-    ui.button(btns, "■ 停止", stop, "ghost").pack(side=tk.LEFT, padx=(0, 8))
+    tint_btn(ui.button(btns, "關閉", on_close, "ghost"), "#64748B").pack(side=tk.LEFT, padx=(0, 8))      # 灰藍(比原本淡灰深一點)
+    tint_btn(ui.button(btns, "■ 停止", stop, "ghost"), "#64748B").pack(side=tk.LEFT, padx=(0, 8))
     run_btn = run_box[0] = ui.button(btns, "▶ 開始", lambda: start(), "primary")
     refresh_run()
     win._start = start                              # 給測試/其他程式直接開始指定項目
+
+    def show_intro(text):
+        for c in intro_box.winfo_children():
+            c.destroy()
+        box = tk.Frame(intro_box, bg="#FFF4C2", highlightthickness=2, highlightbackground="#E0B300")
+        box.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(box, text="👉 下一步：附件查詢", font=(FAM, 16, "bold"), fg="#7A4B00", bg="#FFF4C2",
+                 anchor="w").pack(fill=tk.X, padx=12, pady=(10, 2))
+        lb = tk.Label(box, text=text, font=(FAM, 13), fg=INK, bg="#FFF4C2", justify="left", anchor="w")
+        lb.pack(fill=tk.X, padx=12)
+        box.bind("<Configure>", lambda e, lb=lb: lb.configure(wraplength=max(200, e.width - 30)))
+        row = tk.Frame(box, bg="#FFF4C2")
+        row.pack(fill=tk.X, padx=12, pady=(6, 10))
+
+        def go():
+            intro_box_clear()
+            start()
+        ui.button(row, "▶ 看好了，開始查", go, "primary", font=(FAM, 14, "bold")).pack(side=tk.LEFT)
+        ui.button(row, "先不要", intro_box_clear, "ghost").pack(side=tk.LEFT, padx=(10, 0))
+        try:
+            canvas.yview_moveto(0)
+        except Exception:
+            pass
+
+    def intro_box_clear():
+        for c in intro_box.winfo_children():
+            c.destroy()
+    win._intro = show_intro                         # 主程式：謄本轉好後帶到這一步時顯示提醒
     win._merge = do_merge                           # 新版主頁「合併列印」直接接這個
     run_btn.pack(side=tk.LEFT)
     win.after(300, pump)

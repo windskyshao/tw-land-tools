@@ -45,7 +45,7 @@ DIR_HINTS = [
 SYS_FILES = {"gui_map_screenshot.png", "photo_captions_cache.json"}
 SYS_JSON = re.compile(r"^(data|data_final|trans_.*|.*_tax_result|都市計畫資料彙整|行銷簡報設定|合併列印.*|V523資料.*|"
                       r"全國土地使用分區資料.*|業績分配表設定|.*設定)\.json$")
-LOT_RE = re.compile(r"([一-鿿]{1,6}段(?:[一-鿿]{1,3}小段)?)\s*0*(\d{1,4})-?0*(\d{0,4})\s*地號")
+LOT_RE = re.compile(r"([一-鿿]{1,6}段(?:[一-鿿]{1,5}小段)?)\s*0*(\d{1,4})-?0*(\d{0,4})\s*地號")
 
 
 # ───────────── 讀內容 ─────────────

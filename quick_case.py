@@ -600,6 +600,8 @@ class QuickCaseWindow:
                   "primary", CAT_ORANGE,
                   padx=14, pady=5, image=self.cat_small).pack(side=tk.LEFT)
 
+        self._zone_card()
+
         # 建物
         c2 = ui.card(self.body, "🏢 建物 / 建號", "電子、電傳謄本用", "green_strong")
         self.build_box = tk.Frame(c2, bg=c2.cget("bg"))
@@ -636,6 +638,50 @@ class QuickCaseWindow:
                      fg=INK2, bg=c3.cget("bg")).pack(anchor="w")
         self._footer(can_save=True)
 
+    ZONE_COLORS = {"red": ("#B42318", "#FDECEA", "#E8A39B"), "orange": ("#B54708", "#FFF4E5", "#F3C58B"),
+                   "green": ("#2E7D32", "#EAF6EC", "#B7DDBC"), "gray": ("#344054", "#F2F4F7", "#D0D5DD")}
+
+    def _zone_card(self):
+        """12-10 使用者：建案件前先看使用分區；圖資(只看一個點)和高雄核發系統預查不一樣 → 提醒調使用分區證明"""
+        c = ui.card(self.body, "🗺️ 使用分區", "都市計畫圖資＋高雄核發系統預查（免費）", "amber")
+        box = tk.Frame(c, bg=c.cget("bg"))
+        box.pack(fill=tk.X)
+        tk.Label(box, text="查詢中…", font=ui.F, fg=INK2, bg=c.cget("bg")).pack(anchor="w")
+        out = {}
+
+        def work():
+            try:
+                import zone_check as ZC
+                out["v"] = ZC.compare(*ZC.fetch_for_result(self.res))
+            except Exception as e:
+                out["v"] = ("gray", "查不到使用分區", [f"暫時查不到（{e}）"])
+
+        def poll():
+            if "v" not in out:
+                return self.top.after(300, poll)
+            try:
+                self._zone_fill(box, *out["v"])
+            except tk.TclError:
+                pass                        # 視窗已經關了
+        threading.Thread(target=work, daemon=True).start()
+        self.top.after(300, poll)
+
+    def _zone_fill(self, box, level, title, lines):
+        for w in box.winfo_children():
+            w.destroy()
+        fg, bg, edge = self.ZONE_COLORS.get(level, self.ZONE_COLORS["gray"])
+        f = tk.Frame(box, bg=bg, highlightthickness=1, highlightbackground=edge, padx=12, pady=8)
+        f.pack(fill=tk.X)
+        tk.Label(f, text=title, font=(ui.FAMILY, 18, "bold"), fg=fg, bg=bg, justify="left", anchor="w").pack(anchor="w")
+        for i, t in enumerate(lines):
+            if "尚未分割" in t:            # 12-10 使用者：「分區界線尚未分割」要明顯：加粗、放大、黃底紅字
+                tk.Label(f, text=t, font=(ui.FAMILY, 17, "bold"), fg="#B42318", bg="#FFE58A", padx=8, pady=3,
+                         justify="left", anchor="w", wraplength=self.W - 160).pack(anchor="w", pady=(4, 4))
+                continue
+            last = i == len(lines) - 1 and level in ("red", "orange")
+            tk.Label(f, text=t, font=ui.FB if last else ui.FS, fg=fg if last else INK, bg=bg, justify="left", anchor="w",
+                     wraplength=self.W - 140).pack(anchor="w", pady=(2, 0))
+
     def _render_builds(self, builds, note):
         for w in self.build_box.winfo_children():
             w.destroy()
@@ -647,8 +693,15 @@ class QuickCaseWindow:
                      wraplength=self.W - 120).pack(anchor="w")
             return
         # 複選：查到的建號預設全勾(都要建資料)，不要的自己取消；全不勾＝不指定建號
-        self.build_vars = [tk.BooleanVar(master=self.top, value=True) for _ in builds]
-        all_var = tk.BooleanVar(master=self.top, value=True)
+        # 12-09 使用者：門牌只寫到「11樓」沒寫之幾、這層有好幾戶 → 都先不勾，提醒自己挑(做資料要嚴謹，不替他猜)
+        amb = L.floor_ambiguous((self.res or {}).get("door", ""), builds)
+        self.build_vars = [tk.BooleanVar(master=self.top, value=not amb) for _ in builds]
+        all_var = tk.BooleanVar(master=self.top, value=not amb)
+        if amb:
+            zhis = [m.group(1) for m in (re.search(r"樓之\s*(\S+)$", b.get("door", "")) for b in builds) if m]
+            tk.Label(self.build_box, text=f"⚠ 這層有 {len(builds)} 戶" + (f"（之{'、之'.join(zhis)}）" if zhis else "")
+                     + "，你的門牌沒寫「之幾」，請勾你要的那一戶", font=ui.FB, fg="#C2410C", bg=bg, justify="left",
+                     wraplength=self.W - 120).pack(anchor="w", pady=(0, 6))
         top_row = tk.Frame(self.build_box, bg=bg)
         top_row.pack(anchor="w")
         all_cb = ui.big_check(top_row, all_var, teal)
@@ -880,6 +933,14 @@ class QuickCaseWindow:
         r = self.res
         builds = getattr(self, "cur_builds", []) or []
         chosen = [b for b, v in zip(builds, getattr(self, "build_vars", [])) if v.get()]
+        if builds and not chosen and getattr(self, "build_vars", None):
+            # 12-09 使用者：查到建物卻一戶都沒勾 → 先警告；除非他就是只要土地
+            if ui.choice(self.top, "還沒勾建物",
+                         f"這裡查到 {len(builds)} 戶建物，你一戶都沒勾。\n\n"
+                         "‧ 要建物資料 → 按「回去勾選」，勾你要的那一戶\n"
+                         "‧ 只要土地、不要建物 → 按「只要土地」",
+                         [("回去勾選", "primary"), ("只要土地，不要建物", "ghost")], kind="warn", default=0) != 1:
+                return
         entries = entries_from_result(r, chosen)
         entry = entries[0]
         if r.get("lot_uncertain") and not chosen:
@@ -928,7 +989,8 @@ class QuickCaseWindow:
             [("舊", "接著用舊的", "這次查的加進原本那個案件，裡面的檔案、謄本接著用。", "green"),
              ("新", "舊的留存，開全新的",
               f"新案件從頭開始；舊資料夾改名成「{name}_舊{time.strftime('%Y%m%d')}」，檔案都還在。", "blue")],
-            badge="看起來是同一戶" if same else None, default=0 if same else 1)
+            badge="看起來是同一戶" if same else None, default=0 if same else 1,
+            beside=self.top.nametowidget("."))      # 12-08 使用者：放主程式左邊(跟開始面板一樣)
         if pick is None:
             return None
         idx = pick + 1                      # 1＝接著用舊的、2＝舊的留存開全新的(下面照舊)
@@ -1015,8 +1077,20 @@ class QuickCaseWindow:
         self._footer(can_save=bool(ok))
 
     def _save_batch(self, mode):
+        # 12-09：門牌沒寫「之幾」、那層有好幾戶 → 不替使用者猜(全帶會混進別戶)；先提醒，照樣建立就只建土地
+        amb = [it["res"] for var, it in self.batch_vars if var.get() and it["res"] and it["res"].get("kind") == "address"
+               and L.floor_ambiguous(it["res"].get("door", ""), it["res"].get("builds"))]
+        if amb and not ui.message(self.top, "有門牌沒寫「之幾」",
+                                  "下面這些門牌只寫到樓層，那一層有好幾戶，不知道是哪一戶：\n\n"
+                                  + "\n".join(f"‧ {r.get('door', '')}（這層 {len(r['builds'])} 戶）" for r in amb[:8])
+                                  + "\n\n要建物資料 → 按「先不要」，把門牌補上「之幾」再查\n"
+                                    "照樣建立 → 這幾筆只建土地、不帶建號(之後可再補)",
+                                  kind="ask", ok="照樣建立", cancel="先不要"):
+            return
+        amb_ids = {id(r) for r in amb}
         entries = [e for var, it in self.batch_vars if var.get() and it["res"]
-                   for e in entries_from_result(it["res"], self._batch_build(it["res"]))]
+                   for e in entries_from_result(it["res"], None if id(it["res"]) in amb_ids
+                                                else self._batch_build(it["res"]))]
         if not entries:
             tk.Label(self.body, text="請至少勾選一筆", font=ui.FB, fg=ui.BAD, bg=ui.BG).pack(anchor="w")
             return

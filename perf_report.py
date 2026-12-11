@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 業績分配表 產生器(買賣、租賃都用)
-- 自動帶入：契約編號、物件編號、物件名稱、物件地址、租件/售件(契約起迄＝委託書期間，使用者自選)、
+- 自動帶入：契約編號、物件名稱、物件地址、租件/售件(契約起迄＝委託書期間，使用者自選)、
   賣方(出租方)經紀人 = 物件編輯器承辦人(通訊錄已選人員)
 - 確認視窗調整比例(賣方/買方合計 100%；賣方各經紀人加總 = 賣方%)→ 產生每格可編輯的 PDF
 用法：perf_report.py --case-dir <案件資料夾> [--base-dir <主程式目錄>]
@@ -67,7 +67,6 @@ def gather(case_dir):
     if not df:
         notes.append(("warn", "找不到物件資料(4.其他相關\\data_final.json)，請先在物件編輯器按「💾 儲存」"))
     v["契約編號"] = str(df.get("契約編號", "") or "")
-    v["物件編號"] = str(df.get("物件編號", "") or "")
     v["物件名稱"] = str(df.get("案名", "") or "")
     addr = rr.fw2hw(df.get("建物門牌", "") or "")
     land = df.get("土地標示", "") or ""
@@ -95,7 +94,10 @@ def gather(case_dir):
 # ---------------- 記憶：同案件全部記住；換案件也記住「上網、賣方%、買方經紀人、同一批賣方經紀人的%」
 CASE_MEM = "業績分配表設定.json"          # 案件資料夾 4.其他相關
 LAST_MEM = "perf_report_last.json"        # 主程式資料夾(換案件也帶)
-_MEM_KEYS = ("契約編號", "物件編號", "物件名稱", "物件地址", "起", "迄", "類型", "上網", "賣方%", "經紀人", "買方經紀人")
+_MEM_KEYS = ("契約編號", "物件名稱", "物件地址", "起", "迄", "類型", "上網", "賣方%", "經紀人", "買方經紀人")
+
+
+EDITOR_KEYS = ("契約編號", "物件名稱", "物件地址")   # 物件編輯器有資料就以它為準
 
 
 def _mem_paths(case_dir):
@@ -109,7 +111,9 @@ def apply_memory(case_dir, v, notes):
     if isinstance(cm, dict) and cm:
         editor_agents = [list(a) for a in v.get("經紀人") or []]
         for k in _MEM_KEYS:
-            if k in cm:
+            # 12-11 使用者：物調表、簡報都做好了，業績分配表卻沒帶契約編號、案名 → 上次開的時候物件資料還空白，
+            #   空白被記住、蓋掉後來在物件編輯器補的。基本資料以物件編輯器為準，記憶只補空白
+            if k in cm and not (k in EDITOR_KEYS and v.get(k)):
                 v[k] = cm[k]
         # 賣方經紀人以物件編輯器「現在的承辦人」為準：承辦人改過(加人/換人) → 用新名單，% 重新平均；
         #   名單一樣才沿用上次填的 %(否則上次只有 1 人的記憶會蓋掉後來補的承辦人)
@@ -274,7 +278,6 @@ def build_pdf(v, template_path, out_path):
                 rect_top = top
         fields.append((0, fitz.Rect(x0, rect_top, x1, base + 3), value, size, align))
 
-    tf(507, 557, 95, v.get("物件編號"), 14)
     tf(60, 153, 145, v.get("契約編號"), 16, 1)
     tf(443, 555, 131, _date_text(v.get("起")), 14, 1)
     tf(443, 555, 167, _date_text(v.get("迄")), 14, 1)
@@ -385,7 +388,7 @@ def run_dialog(case_dir, v, notes, template_path):
 
     # ---- 基本資料 ----
     c1 = ui.card(body, "基本資料", "自動帶入，可直接修改", "blue")
-    for r_, (key, lab, wdt) in enumerate((("契約編號", "契約編號", 22), ("物件編號", "物件編號", 22),
+    for r_, (key, lab, wdt) in enumerate((("契約編號", "契約編號", 22),
                                           ("物件名稱", "物件名稱", 52), ("物件地址", "物件地址", 52))):
         ui.label(c1, lab, color=ui.SUB).grid(row=r_, column=0, sticky="e", padx=(0, 12), pady=4)
         vars_[key] = tk.StringVar(value=v.get(key) or "")
@@ -601,7 +604,7 @@ def run_dialog(case_dir, v, notes, template_path):
 
     def collect():
         out = dict(v)
-        for k in ("契約編號", "物件編號", "物件名稱", "物件地址"):
+        for k in ("契約編號", "物件名稱", "物件地址"):
             out[k] = vars_[k].get().strip()
         for k in ("起", "迄"):
             d = {p: vars_[f"{k}_{p}"].get() for p in ("年", "月", "日")}

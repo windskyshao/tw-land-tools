@@ -1598,7 +1598,8 @@ def manage_config():
     window.title("配置管理")
     window.geometry("650x400")
     window.resizable(False, False)
-    window.attributes('-topmost', True)  # 🔥 視窗永遠在最前面
+    window.attributes('-topmost', True)  # 一出現頂到前面
+    window.after(600, lambda: window.attributes('-topmost', False))   # 12-11：之後不一直擋別的程式
 
     # 設定視窗置中
     window.update_idletasks()

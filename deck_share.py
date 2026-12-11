@@ -106,6 +106,8 @@ def _tidy(t):
     for ln in t.split("\n"):
         ln = re.sub("[ 　]{2,}", lambda m: "　" if "　" in m.group(0) else " ", ln).strip(_SEP)
         lines.append(ln)
+    # 12-11：擦掉姓名電話(用個人版做分享版)後只剩「專案人員：」這種空標籤 → 整行拿掉(只看有換到字的段落)
+    lines = ["" if re.fullmatch(r"[^：:\s]{2,6}[：:]", ln) else ln for ln in lines]
     while len(lines) > 1 and not lines[-1]:
         lines.pop()
     return "\n".join(lines)
@@ -212,6 +214,7 @@ def main(argv):
     ap.add_argument("--phone", default="")
     ap.add_argument("--base-dir", default="")
     ap.add_argument("--no-pdf", action="store_true", help="不轉 PDF/PNG(測試用)")
+    ap.add_argument("--layouts", default="", help="只做這幾種版面(檔名字樣，逗號分隔：A4橫式,16：9,A4直式)；空＝全部")
     a = ap.parse_args(argv)
     try:
         with open(os.path.join(a.folder, "4.其他相關", "data_final.json"), encoding="utf-8") as f:
@@ -223,6 +226,17 @@ def main(argv):
     if not srcs:
         say("FAIL:找不到個人版行銷簡報。\n請先按「🎞 行銷簡報」做一份（要勾「放業務人員」），再按分享給同事。")
         return 1
+    want = [t.strip() for t in a.layouts.split(",") if t.strip()]
+    if want:                                             # 12-09 使用者：分享時選哪種版面
+        try:
+            import marketing_deck as MD
+            pick = [p for p in srcs if MD.file_tag(p) in want]
+        except Exception:
+            pick = srcs
+        if not pick:
+            say("FAIL:找不到勾選的版面（" + "、".join(want) + "）的個人版簡報，請先到行銷簡報做那一種版面。")
+            return 1
+        srcs = pick
     names = [x for x in (d.get("承辦人列表") or []) if x][:3]
     if not names:
         say("FAIL:物件資料沒有承辦人，不知道簡報裡要換掉誰的姓名電話。\n請在物件編輯器選好承辦人、存檔，重做一次行銷簡報。")
@@ -239,9 +253,11 @@ def main(argv):
     made = 0
     for src in srcs:                                     # 每種版面各做一份
         stem = os.path.splitext(os.path.basename(src))[0]
-        stem = re.sub(r"-個人版$", "", stem)              # 12-03 個人版檔名結尾有「-個人版」，給同事的換成「-給某某」
+        stem = re.sub(r"-個人版$", "", stem)              # 12-03 個人版檔名結尾有「-個人版」，給同事的換成「-某某」
         stem = re.sub(r"_\d{4}_\d{4}$", "", stem)        # 舊檔被開著時加過的時間
-        dst = os.path.join(out_dir, f"{stem}-給{safe_name(new[0])}.pptx")
+        # 12-09 使用者：檔名不要「給」字(…_A4直式-給邵順進 → …_A4直式-邵順進)。放在 分享給同事\姓名\ 裡，
+        # 找個人版的地方都不會往下找到這層；以前做的「-給某某」舊檔各處照樣排除
+        dst = os.path.join(out_dir, f"{stem}-{safe_name(new[0])}.pptx")
         try:
             n = replace_in_pptx(src, dst, olds, new)
         except PermissionError:

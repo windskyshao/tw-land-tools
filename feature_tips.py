@@ -27,7 +27,7 @@ TIPS = [
          text="地籍圖處理工具、調謄本、謄本結構化、土增稅，不用先建案件也能用：\n"
               "🧰 其他功能 → 最上面「單項工具」，或開始面板的「直接用工具，不用先建案件」。\n"
               "謄本結構化轉好，會照謄本上的地號自動建好資料夾。\n"
-              "要算土增稅選「謄本結構化＋土增稅」：結構化程式裡勾「💰 轉好後順便算土增稅」，轉完就算好。"),
+              "要算土增稅：在謄本結構化程式裡勾「💰 轉好後順便算土增稅」，轉完就算好。"),
     dict(id="toolbox_help", ver="1.1.9n", target="toolbox", after=("start_card", "stage_ask", "doc_items"),
          title="💡 提示看過可以重看",
          text="這些提示看過就不會再跳。\n想再看一次：🧰 其他功能 →「說明」→ 💡 功能提示。"),
@@ -133,7 +133,6 @@ def _frame_around(root, w):
                            (x - g - t, y - g, t, hh + 2 * g), (x + ww + g, y - g, t, hh + 2 * g)):
         s = tk.Toplevel(root)
         s.overrideredirect(True)
-        s.attributes("-topmost", True)
         s.configure(bg=ORANGE)
         s.geometry(f"{max(1, gw)}x{max(1, gh)}+{gx}+{gy}")
         _STATE["wins"].append(s)
@@ -146,7 +145,6 @@ def _pointer(root, x, y, left):
     w, h = M.px(18), M.px(30)
     p = tk.Toplevel(root)
     p.overrideredirect(True)
-    p.attributes("-topmost", True)
     p.configure(bg=key)
     try:
         p.attributes("-transparentcolor", key)
@@ -164,7 +162,6 @@ def _card(root, tip, idx, total, on_next, on_prev, on_off, target):
     bg = "#FFFDF7"
     cw = tk.Toplevel(root)
     cw.overrideredirect(True)
-    cw.attributes("-topmost", True)
     _STATE["wins"].append(cw)
     box = tk.Frame(cw, bg=bg, highlightbackground=ORANGE, highlightthickness=3)
     box.pack(fill=tk.BOTH, expand=True)
@@ -250,6 +247,12 @@ def run(root, flag_dir, tips, resolve=None, mark=True, on_done=None):
         _card(root, t, i, len(tips), nxt, lambda: step(i - 1), off if mark else None, box)
 
     step(0)
+    # 12-11 使用者：彈窗還在最上面、點別的程式被擋 → 不設「最上層」，主程式在前面時才放回主程式上面
+    try:
+        from start_card import keep_above_main
+        keep_above_main(root, lambda: list(_STATE["wins"]) if _STATE["running"] else [])
+    except Exception:
+        pass
 
 
 def show_ready(root, flag_dir, version, resolve=None, startup=False):

@@ -633,7 +633,77 @@ def _open_login_fast(driver):
         return False
 
 
+_LOGIN_INFO = {}  # 12-10 只放記憶體：領件時網頁閒置被登出，自動重新登入用(不寫檔)
+
+DOCQUERY_URL = "https://ep.land.nat.gov.tw/EpaperDoc/DocQuery"
+STALE_LIST_SEC = 10 * 60  # 清單放超過 10 分鐘才按下載 → 先重新整理(網站閒置會登出)
+_LOGOUT_WORDS = ("閒置", "重新登入", "逾時", "登出", "請登入", "連線已中斷")
+
+
+def _session_lost(driver):
+    """網站是否已把我們登出(閒置過久)：跳出「閒置時間過久，請重新登入網頁」的框、或被帶回登入頁。
+    有框就順手按掉(不按掉其他 selenium 指令都會出錯)"""
+    t = _take_alert(driver, 1)
+    if t is not None:
+        print(f"\033[93m網站訊息：{t or '（警告框）'}\033[0m", flush=True)
+        if any(w in t for w in _LOGOUT_WORDS):
+            return True
+    try:
+        u = driver.current_url or ""
+    except Exception:
+        return True
+    return ("/Login" in u) or ("AAALogin" in u) or ("hinet.net" in u.lower())
+
+
+def _back_to_docquery(driver, date_text=None, pick_date=True):
+    """重新整理領件區：網站已登出就自動重新登入(領件用第二類登入、不用自然人憑證)，
+    再回【領件區】選回原本的日期。成功回 True"""
+    try:
+        driver.refresh()
+        time.sleep(3)
+    except UnexpectedAlertPresentException:
+        pass
+    except Exception:
+        pass
+    if not _session_lost(driver):
+        try:
+            if "/EpaperDoc/DocQuery" in (driver.current_url or ""):
+                return True
+        except Exception:
+            pass
+    print("\033[93m⏰ 網頁閒置太久，被網站登出了 → 程式自動重新登入，不用關掉重來。\033[0m", flush=True)
+    if not _LOGIN_INFO.get("username"):
+        print("\033[91m找不到登入資料，請回主選單重新進入領件。\033[0m", flush=True)
+        return False
+    if not login_attempt(driver, "2", _LOGIN_INFO["username"], _LOGIN_INFO["password"],
+                         _LOGIN_INFO.get("card_cert")):
+        print("\033[91m重新登入沒有成功，請回主選單重新進入領件。\033[0m", flush=True)
+        return False
+    try:
+        driver.get(DOCQUERY_URL)
+        WebDriverWait(driver, 10).until(EC.url_contains("/EpaperDoc/DocQuery"))
+    except Exception:
+        return False
+    print("\033[38;5;46m✓ 已重新登入，回到【領件區】\033[0m", flush=True)
+    if pick_date:
+        select_date(driver, preset=date_text)
+    return True
+
+
+def _not_ready_count(driver):
+    """這一頁還不能下載的資料列(沒有「預覽列印」，多半是還在調閱中)；抓不到就回 0"""
+    try:
+        rows = driver.find_elements(
+            By.XPATH,
+            "//tr[count(td)>=8 and not(.//table) and contains(., '/') "
+            "and not(contains(., '申請日期時間')) and not(.//a[contains(text(), '預覽列印')])]")
+        return len(rows)
+    except Exception:
+        return 0
+
+
 def login_attempt(driver, register_type, username, password, card_cert=None, max_retries=3):
+    _LOGIN_INFO.update(username=username, password=password, card_cert=card_cert)
     attempt = 0
     zoom_applied = False  # 🔥 標記是否已經執行過縮放，避免重複縮放
     # 🔥 不需要縮放的電腦直接開登入頁(快)；需要縮放的照舊先開首頁(縮放要套在電子謄本網站上)
@@ -1879,7 +1949,8 @@ def manage_config():
     window.title("配置管理")
     window.geometry("650x400")
     window.resizable(False, False)
-    window.attributes('-topmost', True)  # 🔥 視窗永遠在最前面
+    window.attributes('-topmost', True)  # 一出現頂到前面
+    window.after(600, lambda: window.attributes('-topmost', False))   # 12-11：之後不一直擋別的程式
 
     # 設定視窗置中
     window.update_idletasks()
@@ -1985,8 +2056,11 @@ def _close_driver_quietly(driver):
         pass
 
 def main():
-    global program_should_exit
-    
+    global program_should_exit, auto_confirm_all
+    # 回到主選單＝新的一次作業：上一次按的 [A]全部自動同意 不能帶到下一次送件
+    # （12-11 一類退出後改申請二類，竟沒問就直接送出）
+    auto_confirm_all = False
+
     try:
         # 清理控制台（適用於 Windows 和其他系統）
         os.system('cls' if os.name == 'nt' else 'clear')
@@ -2434,6 +2508,8 @@ def _stop_closed(reason):
 
 
 def after_login_success(driver, county, district, section, land_number_list, gland_number, ID_number, register_type, register_options, scenario, custom_dir_path):
+    global _CASE_TR_DIR
+    _CASE_TR_DIR = custom_dir_path  # 12-10 送件成功記「待領件」時，要知道是哪個案件
     # 成功登入並跳轉到 Index2 後的操作
     def handle_alerts(driver):
         print("檢查是否有警告框...", flush=True)
@@ -2660,21 +2736,28 @@ def after_login_success(driver, county, district, section, land_number_list, gla
             break # 如果使用者取消某筆，就不再往下跑
 
     # 處理完所有地號，再根據 scenario 判斷是否下載
+    # 12-10 原本這裡重複寫了兩次 → 第一次按 Enter 離開領件會「又重來一次」、第二次才真的離開
     if scenario == 2:
         download_document(driver, scenario, custom_dir_options=custom_dir_path)
 
-    # 處理完所有地號，再根據 scenario 判斷是否下載
-    if scenario == 2:
-        download_document(driver, scenario, custom_dir_options=custom_dir_path)
-    
 
 
-def select_date(driver):
+def select_date(driver, preset=None):
+    """選日期並送出；回傳選到的日期文字(失敗回 None)。
+    preset＝自動選這個日期不問人(重新登入後回到原本的日期用)"""
     try:
         # 等待並找到日期下拉選單
         select_element = WebDriverWait(driver, 10).until(EC.presence_of_element_located((By.ID, "DateFrom")))
         select_obj = Select(select_element)
         options = [option.text for option in select_obj.options]  # 提取所有選項文本
+
+        if preset and preset in options:
+            select_obj.select_by_index(options.index(preset))
+            print(f"已選回日期: {preset}", flush=True)
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.XPATH, "/html/body/table[2]/tbody/tr/td[2]/form/table/tbody/tr/td[2]/div[1]/p/font/input[1]"))
+            ).click()
+            return preset
 
         # 列出所有日期選項
         print("\n可用的日期選項:", flush=True)
@@ -2711,7 +2794,7 @@ def select_date(driver):
                         print("已送出日期選擇", flush=True)
                     else:
                         print("無法找到送出按鈕。", flush=True)
-                    break  # 成功選擇日期，跳出循環
+                    return options[choice]  # 成功選擇日期
                 else:
                     print("無效的日期編號，請重新選擇。", flush=True)
             except ValueError:
@@ -2979,6 +3062,7 @@ def process_single_land_number(land_number, section, driver, gland_number, ID_nu
         )
 
         print("遍歷每一行，提取資料", flush=True)
+        _rows_seen.clear()
         for row in rows:
             # 提取每一行的各個單元格
             cells = row.find_elements(By.TAG_NAME, "td")
@@ -2989,6 +3073,7 @@ def process_single_land_number(land_number, section, driver, gland_number, ID_nu
                 land_number_in_row = cells[2].text  # 地號
                 building_number = cells[3].text  # 建號
                 id_number = cells[4].text if len(cells) > 4 else ""  # 統一編號
+                _rows_seen.append((section_in_row, land_number_in_row))
 
                 print("==============================\n", flush=True)
 
@@ -3032,12 +3117,43 @@ def process_single_land_number(land_number, section, driver, gland_number, ID_nu
                     print("無效輸入，請輸入 Y 或 N。")
             else:
                 print("\033[93m成功申請調閱謄本, 可至【領件區】下載\n\n\033[0m", flush=True)
+                _note_pending(section, land_number, register_options)
                 # 進行領件區的後續處理
                 break
     else:
         print("您已取消操作，即將退出【送件區】...\n", flush=True)
         return False
     return True
+
+_CASE_TR_DIR = None   # 案件的 0.謄本(after_login_success 設)
+_rows_seen = []       # 送件區表格上的 (地段, 地號)：一次送多筆時記全部
+_LOT_SPLIT = r"[,，、\s]+"
+
+
+def _note_pending(section, land_number, register_options):
+    """12-10 送件成功＝已扣費，謄本可能還在調閱中；記一筆「待領件」，
+    回到案件／主程式開啟時會提醒(官網只留一週，過了要重新申請再付一次)"""
+    try:
+        import step_log
+        names = {"1": "登記謄本", "2": "地籍圖謄本", "3": "建物測量成果圖"}
+        kinds = [names[o.strip()] for o in (register_options or []) if o.strip() in names]
+        lots = []
+        for _sec_r, lot_r in _rows_seen:
+            lots += [x for x in re.split(_LOT_SPLIT, lot_r or "") if x]
+        if not lots:
+            lots = [x for x in re.split(_LOT_SPLIT, str(land_number or "")) if x]
+        sec = next((s for s, _ in _rows_seen if s), "") or section
+        folder = None
+        if _CASE_TR_DIR:
+            _case = os.path.dirname(_CASE_TR_DIR)
+            _k = re.sub(r"\s+", "", sec or "")
+            if _k and _k in re.sub(r"\s+", "", os.path.basename(_case)):
+                folder = _case
+        step_log.add_pending(BASE_DIR, folder, sec, lots, kinds)
+        print("\033[96m（已記下這次送件：還沒領的話，回到案件或下次開主程式會提醒你，官網只留一週）\033[0m", flush=True)
+    except Exception as e:
+        print(f"（記錄待領件失敗：{e}）", flush=True)
+
 
 def show_user_selections(register_options):
     type_mapping = {
@@ -3074,8 +3190,8 @@ def check_confirmation(driver, scenario):
 
     while True:
         print("請輸入  [Y]確認本筆  /  [N]取消  /  [A]全部自動同意  /  [Q]退出程式：", flush=True)
-        print("\033[93m  ※[A]＝整個程式執行期間，後續所有確認(含送件的其餘筆數、之後領件作業的詢問)一律自動同意、不再詢問；\033[0m", flush=True)
-        print("\033[93m    只想確認「這一筆」請按[Y]；按[A]後若要恢復詢問，需關閉再重新開啟程式。\033[0m", flush=True)
+        print("\033[93m  ※[A]＝這一次作業後面的確認(含送件的其餘筆數、之後領件作業的詢問)一律自動同意、不再詢問；\033[0m", flush=True)
+        print("\033[93m    只想確認「這一筆」請按[Y]；回到主選單重新選 1/2/3 時，會恢復每筆都問。\033[0m", flush=True)
         user_input = input().strip().lower()
 
         if not user_input:
@@ -3151,7 +3267,7 @@ def download_document(driver, scenario, custom_dir_options=None):
         while True:
             # 選擇日期
             print("請選取日期...", flush=True)
-            select_date(driver)
+            _date = select_date(driver)
 
             # 🔥 檢查點：選完日期後、進入下載前，先確認資料是否已出現
             #   （謄本可能仍在調閱中、需要時間；使用者沒送件成功；或日期選錯了 → 可重新整理、重選日期或退出）
@@ -3193,14 +3309,16 @@ def download_document(driver, scenario, custom_dir_options=None):
                 _chk = input().strip().lower()
                 if _chk in ('r', ''):  # R 或直接 Enter → 重新整理再查
                     print("重新整理頁面，重新查詢中...", flush=True)
-                    driver.refresh()
-                    time.sleep(3)
+                    if not _back_to_docquery(driver, _date):  # 閒置被登出會自動重新登入
+                        return
                     continue
                 elif _chk == 'd':
                     print("重新選擇日期...", flush=True)
                     # 重載領件區頁面，確保回到乾淨的日期選擇狀態（與系統重選日期一致）
                     try:
-                        driver.get("https://ep.land.nat.gov.tw/EpaperDoc/DocQuery")
+                        driver.get(DOCQUERY_URL)
+                        if _session_lost(driver) and not _back_to_docquery(driver, pick_date=False):
+                            return
                         WebDriverWait(driver, 10).until(EC.url_contains("/EpaperDoc/DocQuery"))
                     except Exception:
                         pass
@@ -3223,13 +3341,20 @@ def download_document(driver, scenario, custom_dir_options=None):
             auto_confirm = True
             selected_output_dir = {'dir': None}
 
-            result = handle_preview_print(
-                driver,
-                auto_download=auto_download,
-                auto_confirm=auto_confirm,
-                custom_dir_options=custom_dir_options,
-                selected_output_dir=selected_output_dir
-            )
+            while True:
+                result = handle_preview_print(
+                    driver,
+                    auto_download=auto_download,
+                    auto_confirm=auto_confirm,
+                    custom_dir_options=custom_dir_options,
+                    selected_output_dir=selected_output_dir
+                )
+                if result != 'refresh':
+                    break
+                # 12-10 清單裡按 R：重新整理再抓一次清單(還在調閱中的好了就會出現；閒置被登出會自動重新登入)
+                print("重新整理頁面，重新抓清單...", flush=True)
+                if not _back_to_docquery(driver, _date):
+                    return
 
             # 🔧 檢查是否需要重選日期
             if result == 'retry_date':
@@ -3237,7 +3362,10 @@ def download_document(driver, scenario, custom_dir_options=None):
                 print("返回日期選擇，請重新選擇其他日期", flush=True)
                 print("=" * 50 + "\n", flush=True)
                 # 重新載入領件區頁面
-                driver.get("https://ep.land.nat.gov.tw/EpaperDoc/DocQuery")
+                driver.get(DOCQUERY_URL)
+                if _session_lost(driver):
+                    if not _back_to_docquery(driver, pick_date=False):
+                        return
                 WebDriverWait(driver, 10).until(EC.url_contains("/EpaperDoc/DocQuery"))
                 continue  # 繼續循環，重新選擇日期
             else:
@@ -3520,8 +3648,9 @@ def collect_all_preview_items(driver, debug_mode=False, skip_diagnosis=False):
     return all_items
 
 
-def display_items_and_get_selection(items, downloaded=None):
-    """顯示所有項目並讓使用者複選（downloaded：已下載過的 index 會標記）"""
+def display_items_and_get_selection(items, downloaded=None, not_ready=0):
+    """顯示所有項目並讓使用者複選（downloaded：已下載過的 index 會標記）
+    回傳 index 清單；[] = 離開領件；'refresh' = 重新整理再抓清單"""
     downloaded = downloaded or set()
     if not items:
         print("沒有可下載的項目", flush=True)
@@ -3561,11 +3690,14 @@ def display_items_and_get_selection(items, downloaded=None):
         print(f"全部合計 {total_all} 元，其中 \033[97;41m 需扣費 {total_charge} 元 \033[0m", flush=True)
 
     print("=" * 39, flush=True)
+    if not_ready:
+        print(f"\033[93m⏳ 網頁上另有 {not_ready} 筆還不能下載（多半是還在調閱中），稍候按 R 再查\033[0m", flush=True)
     print("\n\033[96m請選擇要下載的項目：\033[0m", flush=True)
     print("  - 輸入編號，多個編號請用逗號分隔（例如：1,3,5）", flush=True)
     print("  - 輸入範圍請用減號（例如：1-5）", flush=True)
     print("  - 輸入 \033[38;5;46m'all' 或 'a'\033[0m 下載全部", flush=True)
-    print("  - 直接按 \033[91mEnter\033[0m 取消下載", flush=True)
+    print("  - 輸入 \033[38;5;46m'R'\033[0m 重新整理再查（還在調閱中的好了就會出現）", flush=True)
+    print("  - 直接按 \033[91mEnter\033[0m 離開領件", flush=True)
 
     while True:
         user_input = input("請輸入選擇：").strip()
@@ -3574,6 +3706,9 @@ def display_items_and_get_selection(items, downloaded=None):
         if not user_input:
             # print("[DEBUG] 空輸入，取消下載", flush=True)
             return []
+
+        if user_input.lower() == 'r':
+            return 'refresh'
 
         if user_input.lower() in ['all', 'a']:
             # print(f"[DEBUG] 選擇全部 {len(items)} 個項目", flush=True)
@@ -3822,11 +3957,15 @@ def handle_preview_print(
             return fallback_dir
 
         downloaded = set()  # 本次已下載（領取）的 index，避免重複領件付費
+        _not_ready = _not_ready_count(driver)
+        _list_time = time.time()  # 清單抓到的時間：放太久才按下載 → 網站可能已閒置登出
 
         # 🔁 清單 ⇄ 下載 可循環：下載完回清單，可再下載其他、回主選單或離開
         while True:
             # 第二步：選擇要下載的項目（已下載者會標記）
-            selected_indices = display_items_and_get_selection(all_items, downloaded)
+            selected_indices = display_items_and_get_selection(all_items, downloaded, _not_ready)
+            if selected_indices == 'refresh':
+                return 'refresh'
             if not selected_indices:
                 print("未選擇任何項目，離開領件", flush=True)
                 return True
@@ -3908,6 +4047,12 @@ def handle_preview_print(
             if not _proceed:
                 continue  # 取消 → 回清單重選
 
+            # 12-10 清單放太久(去做別的事)才按下載：網站可能已閒置登出，點下去會失敗
+            #   → 先重新整理(必要時自動重新登入)再抓一次清單請使用者重選；這時還沒領件，不會扣費
+            if (time.time() - _list_time > STALE_LIST_SEC) or _session_lost(driver):
+                print("\033[93m⏰ 清單放比較久了，網站可能已登出 → 先重新整理再抓一次清單，請再選一次（還沒下載，不會扣費）。\033[0m", flush=True)
+                return 'refresh'
+
             auto_confirm = True
 
             # 第四步：依選擇逐檔下載
@@ -3950,6 +4095,13 @@ def handle_preview_print(
                         failed_count += 1
                         continue
                 status, path = download_single_item(driver, item, i, len(selected_indices), auto_confirm, custom_dir_options, selected_output_dir)
+                if status in ('moved', 'saved_only') and item.get('pending', True):
+                    try:  # 12-10 領到了 → 待領件劃掉這一種
+                        import step_log
+                        step_log.mark_collected(BASE_DIR, item.get('doc_type', ''),
+                                                str(item.get('location', '')) + str(item.get('plot_info', '')))
+                    except Exception:
+                        pass
                 if status == 'moved':
                     moved_count += 1
                     downloaded.add(idx)

@@ -55,14 +55,13 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                 plans = hits[:3]
                 break
     plans = M.plan_pages(M.sel_paths(sel, "plan", plans))
-    cad_pdf = first(os.path.join("0.謄本", "*地籍圖*標註*.pdf")) or first(os.path.join("0.謄本", "*地籍圖*.pdf"))
+    cad_pdf = (M.cadastral_pdfs(roots) or [None])[0]
     cad_pages = M.sel_paths(sel, "cadastral", [cad_pdf] if cad_pdf else [])
-    if cad_pages:
-        cad_pdf = cad_pages[0]
+    if cad_pages:      # 量面寬深度用：選了好幾份時，用不是行銷圖的那份
+        cad_pdf = next((p for p in cad_pages if "_行銷" not in os.path.basename(p)), cad_pages[0])
     fac = first(os.path.join("1.基本資料", "*重要設施*.pdf"))
     fac_pages = M.sel_paths(sel, "facility", [fac] if fac else [])
-    zon = first(os.path.join("1.基本資料", "png", "*都市計畫圖*.png")) or first(os.path.join("1.基本資料", "*全國土地使用分區*.pdf"))
-    zone_pages = M.sel_paths(sel, "zoning", [zon] if zon else [])
+    zone_pages = M.sel_paths(sel, "zoning", M.zoning_default(M.zoning_files(roots, with_zone_png=True)))
 
     # 面寬/深度：物件編輯器 → 成果圖 → 地籍圖(土地)
     f["dims_show"] = f["dims"]
@@ -617,6 +616,9 @@ def zoning(M, deck, C, f, png):
         im = Image.open(png).convert("RGB")
         w, h = im.size
         box_ = None
+    nlsc = "國土測繪" in os.path.basename(png)
+    if nlsc:     # 12-11 國土測繪圖資服務雲：上方標題列＋工具列約 14%、左邊縮放鈕約 4.5%、下方「影像/底圖切換」約 11%
+        box_ = (int(w * 0.045), int(h * 0.16), w, int(h * 0.89))
     # 高雄都計系統畫面：左邊選單約 21%、上方標題列約 8%、下方比例尺列約 7% → 只留地圖
     crop = im.crop(box_ or (int(w * 0.215), int(h * 0.18), w, int(h * 0.92)))      # 也切掉地圖上方那排工具按鈕
     out = os.path.join(deck.tmp, "zone_map.png")
@@ -652,7 +654,28 @@ def zoning(M, deck, C, f, png):
         M.text(s, rx + Inches(0.25), y + Inches(0.36), rw - Inches(0.4), pitch - Inches(0.55), str(v), 16 if len(str(v)) <= 14 else 12, True,
                C["char"], anchor=MSO_ANCHOR.MIDDLE)
         y += pitch
-    M.text(s, rx, M.FOOTER_Y - Inches(0.5), rw, Inches(0.4), "資料來源：" + ("全國土地使用分區資料查詢系統，僅供參考" if box_ else "都市計畫地理資訊系統"), 11, False, C["grey"])
+    M.text(s, rx, M.FOOTER_Y - Inches(0.5), rw, Inches(0.4), "資料來源：" + (
+        "國土測繪圖資服務雲(地籍)；分區依物件資料" if nlsc else
+        "全國土地使用分區資料查詢系統，僅供參考" if box_ else "都市計畫地理資訊系統"), 11, False, C["grey"])
+
+
+def nlzone(M, deck, C, f, src):
+    """12-11 使用者：多一項「國土分區」—— 國土功能分區查詢結果(附件存的整頁截圖 PDF，裡面沒有文字)整張放"""
+    from pptx.util import Inches
+    if src.lower().endswith(".pdf"):
+        import fitz
+        out = os.path.join(deck.tmp, f"nlzone_{abs(hash(src)) % 100000}.png")
+        with fitz.open(src) as d_:
+            d_[0].get_pixmap(dpi=200).save(out)
+    else:
+        out = src
+    s = deck.new("國土功能分區")
+    mx, my, mw, mh = Inches(0.5), Inches(1.3), M.SW - Inches(1.0), M.FOOTER_Y - Inches(1.95)
+    M.box(s, mx, my, mw, mh, C["white"], C["line"])
+    M.picture(s, out, mx + Inches(0.1), my + Inches(0.1), mw - Inches(0.2), mh - Inches(0.2), deck.tmp, mode="contain")
+    M.text(s, mx, M.FOOTER_Y - Inches(0.55), mw, Inches(0.4),
+           "資料來源：內政部國土管理署 國土功能分區圖公開展示資訊查詢系統；以直轄市、縣(市)政府認定為準，僅供參考",
+           11, False, C["grey"])
 
 
 # ---------------------------------------------------------------- 聯絡頁(封底)：白底，左邊公司直式 LOGO＋Full Life＋電話，右邊預約看屋

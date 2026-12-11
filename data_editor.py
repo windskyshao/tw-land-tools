@@ -127,6 +127,7 @@ on_tool_busy = None  # 子程式開始/結束時通知主程式(script_name, bus
 show_large_message = None  # 顯示大型訊息對話框
 show_large_yesno = None  # 顯示 Yes/No 對話框
 show_large_yesnocancel = None  # 顯示 Yes/No/Cancel 對話框
+show_large_choice = None  # 大字多按鈕(title, message, [(字, 顏色)…]) → 索引或 None
 
 
 # === 備用函數：當無法從 main.py 載入時使用 ===
@@ -373,6 +374,147 @@ def _case_dir_from_editor():
     return case_dir, data_final_path
 
 
+def _zone_case():
+    """(案件資料夾, data.json 地號清單)；給 ⚠ 分區待確認用"""
+    case_dir = os.path.dirname(os.path.dirname(get_data_final_path()))
+    try:
+        with open(get_data_json_path(), 'r', encoding='utf-8') as f:
+            recs = json.load(f)
+    except Exception:
+        recs = []
+    return case_dir, recs
+
+
+def _zone_pending_now():
+    """12-10 ⚠ 分區待確認：高雄地號問核發系統預查(免費、7 天內記住)；回待確認清單，出錯回 []"""
+    try:
+        import zone_check as ZC
+        return ZC.check(*_zone_case())
+    except Exception as e:
+        print(f"[分區待確認] 檢查失敗：{e}")
+        return []
+
+
+def _zone_pending_label(parent):
+    """物件編輯器「都市土地使用分區」下面的紅字(只看記住的結果，不連網)"""
+    try:
+        import zone_check as ZC
+        pend = ZC.pending(*_zone_case())
+    except Exception:
+        pend = []
+    if not pend:
+        return None
+    lab = tk.Label(parent, text=ZC.WARN_ZONE + "\n" + ZC.warn_text(pend), fg="#B42318", bg="#FDECEA",
+                   font=("Microsoft JhengHei", 12, "bold"), justify="left", anchor="w", wraplength=560,
+                   padx=10, pady=6, highlightthickness=1, highlightbackground="#E8A39B")
+    lab.pack(fill=tk.X, padx=(40, 10), pady=(0, 6))
+    return lab
+
+
+def _zone_gate(what):
+    """做物調表/行銷簡報前：有「分區待確認」先問；回 True＝繼續"""
+    try:
+        import zone_check as ZC
+        case_dir, recs = _zone_case()
+        return ZC.ask_before(tk._default_root, case_dir, recs, what)
+    except Exception as e:
+        print(f"[分區待確認] 檢查失敗：{e}")
+        return True
+
+
+def _wide_combo_style(w):
+    """12-09 使用者：下拉選單右邊的倒三角形太細，不好按 → 換成加寬的箭頭鈕
+    (Windows 原生(vista)的箭頭不能調寬，借 default 主題的箭頭元件來用)。失敗回空字串＝維持原樣"""
+    name = "Wide.TCombobox"
+    try:
+        st = ttk.Style(w)
+        if "Wide.downarrow" not in st.element_names():
+            st.element_create("Wide.downarrow", "from", "default")
+            st.layout(name, [("Combobox.field", {"sticky": "nswe", "children": [
+                ("Wide.downarrow", {"side": "right", "sticky": "ns"}),
+                ("Combobox.padding", {"expand": "1", "sticky": "nswe",
+                                      "children": [("Combobox.textarea", {"sticky": "nswe"})]})]})])
+            st.configure(name, arrowsize=int(21 * float(w.tk.call("tk", "scaling"))))   # 100% 縮放約 28 像素寬
+        return name
+    except Exception:
+        return ""
+
+
+def _ui_call(fn):
+    """背景執行緒要動畫面 → 排到主執行緒做"""
+    try:
+        root.after(0, fn)
+    except Exception:
+        pass
+
+
+DECK_STEPS_FILE = "deck_progress_steps.json"   # 上次同樣設定(版型＋版面＋色系)做了幾項 → 下次進度視窗就知道總數
+
+
+def _deck_steps_path():
+    try:
+        base = os.path.dirname(get_data_json_path())     # 主程式資料夾(可寫)
+    except Exception:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, DECK_STEPS_FILE)
+
+
+def _deck_steps_load():
+    try:
+        with open(_deck_steps_path(), encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _deck_steps_save(key, n):
+    if not key or not n:
+        return
+    d = _deck_steps_load()
+    d[key] = n
+    try:
+        with open(_deck_steps_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _deck_progress(prog, t):
+    """12-09 使用者：做行銷簡報時要有好看一點的進度彈窗。
+    子程式挑完照片後印「版型：…」才開始做 → 開進度視窗；之後每行「製作：X」換一步，「──── A4 直式 ────」＝換版面
+    12-10 使用者：要「已完成 8 項／共 20 項」→ 總數：上次同樣設定做了幾項；沒有的話第一個版面做完 × 版面數估"""
+    if t.startswith("版型：") and prog["w"] is None:
+        prog["w"] = "pending"
+        prog.update(key=t, n=0, seps=0, first=None)
+        pages = t.split("版面：", 1)[1].split("　")[0] if "版面：" in t else ""
+        prog["layouts"] = max(1, pages.count("＋") + 1) if pages else 1
+        known = _deck_steps_load().get(t)
+
+        def make():
+            try:
+                import deal_ui as _dui
+                prog["w"] = _dui.Progress(root, "🎞 行銷簡報製作中", t.replace("　", "　｜　"))
+                if known:
+                    prog["w"].set_total(known)
+            except Exception:
+                prog["w"] = None
+        _ui_call(make)
+        return
+    if prog["w"] is None:
+        return
+    m = re.match(r"^─+\s*(.+?)\s*─+$", t)
+    step = ("【" + m.group(1) + "】") if m else (t[3:] if t.startswith("製作：") else None)
+    if step:
+        prog["n"] = prog.get("n", 0) + 1
+        if m:
+            prog["seps"] = prog.get("seps", 0) + 1
+            if prog["seps"] == 2 and prog.get("first") is None and not _deck_steps_load().get(prog.get("key")):
+                prog["first"] = prog["n"] - 1                  # 第一個版面做了幾項
+                est = prog["first"] * prog.get("layouts", 1)
+                _ui_call(lambda: hasattr(prog["w"], "set_total") and prog["w"].set_total(est))
+        _ui_call(lambda: hasattr(prog["w"], "step") and prog["w"].step(step))
+
+
 def _launch_case_tool(script_name, tag, case_dir):
     """另開子程式(需 PyMuPDF，打包版走 python_embedded)處理成交文件，輸出接到訊息區"""
     frozen = getattr(sys, "frozen", False)
@@ -425,10 +567,16 @@ def _launch_case_tool(script_name, tag, case_dir):
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  encoding="utf-8", errors="replace", env=env, cwd=cwd,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            prog = {"w": None}
             for line in p.stdout:
                 if line.strip() and update_message:
                     update_message(f"[{tag}] " + line.rstrip())
+                if script_name == "marketing_deck.py":
+                    _deck_progress(prog, line.strip())
             p.wait()
+            if script_name == "marketing_deck.py" and p.returncode == 0 and prog.get("n"):
+                _deck_steps_save(prog.get("key"), prog["n"])     # 下次同樣設定就知道總共幾項
+            _ui_call(lambda: hasattr(prog["w"], "close") and prog["w"].close())
         except Exception as e:
             if update_message:
                 update_message(f"[{tag}][錯誤] {e}")
@@ -459,12 +607,112 @@ def open_perf_report():
         _launch_case_tool("perf_report.py", "業績分配表", case_dir)
 
 
+# 12-10 使用者：主程式和物件編輯器都有簡報、業績分配表，分不清時機 → 兩邊同一套順序：
+#   ① 物調表 → ② 行銷簡報(要用物調表的資料) → ③ 業績分配表(簡報做好或不做都可以)
+DOC_ORDER = ("survey", "deck", "perf")
+_EDITOR_WIN = [None]
+
+
+def _mix_white(c, t=0.55):
+    """顏色淡一點(還沒輪到的按鈕)"""
+    c = c.lstrip("#")
+    r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
+    return "#%02X%02X%02X" % tuple(int(v + (255 - v) * t) for v in (r, g, b))
+
+
+def _survey_done_next(word_filename):
+    """物調表做好的視窗：下一步做簡報／業績分配表／打開物調表看看。回 True＝要打開物調表"""
+    case_dir = os.path.dirname(os.path.dirname(get_data_final_path()))
+    try:
+        nxt, st = doc_next(case_dir)
+    except Exception:
+        nxt, st = None, {}
+    perf_ok = _stage_of(case_dir) != "開發"
+    opts, acts = [], []
+    if not st.get("deck"):
+        opts.append(("② 做行銷簡報（建議）", "#2F7D63"))
+        acts.append(open_marketing_deck)
+    if perf_ok and not st.get("perf"):
+        opts.append(("③ 先做業績分配表" if not st.get("deck") else "③ 做業績分配表", "#00897B"))
+        acts.append(open_perf_report)
+    if not opts or not show_large_choice:
+        return show_large_yesno("報告生成完成", f"報告已生成：\n{word_filename}\n\n是否要立即開啟？")
+    opts += [("打開物調表看看", "#3E83B6"), ("先不要", "#9E9E9E")]
+    if not st.get("deck"):
+        nxt_txt = "做行銷簡報（會用物調表的資料）。"
+        if perf_ok and not st.get("perf"):
+            nxt_txt += "\n不做簡報也可以直接做業績分配表。"
+    else:
+        nxt_txt = "做業績分配表（呈報公司時要附）。"
+    ans = show_large_choice("物調表做好了！", f"物件個案調查表已經做好了：\n{word_filename}\n\n下一步：" + nxt_txt, opts)
+    if ans is None:
+        return False
+    if ans < len(acts):
+        acts[ans]()
+        return False
+    return True                                 # 打開物調表看看
+
+
+def _stage_of(case_dir):
+    try:
+        with open(os.path.join(case_dir, "4.其他相關", "case_stage.json"), encoding="utf-8") as f:
+            return json.load(f).get("stage", "委託")
+    except Exception:
+        return "委託"
+
+
+def doc_status(case_dir):
+    """物調表／簡報(個人版)／業績分配表 做好了沒 → {"survey", "deck", "perf"}"""
+    import glob as _g
+
+    def has(*pats):
+        return any(_g.glob(os.path.join(case_dir, p), recursive=True) for p in pats)
+    deck = []
+    for p in ("7.行銷簡報/*不動產行銷報告*.pptx", "7.行銷簡報/*/*不動產行銷報告*.pptx", "*不動產行銷報告*.pptx"):
+        deck += [x for x in _g.glob(os.path.join(case_dir, p))
+                 if "-分享版" not in os.path.basename(x) and "-給" not in os.path.basename(x)]
+    return {"survey": has("物件個案調查表*.docx", "物件個案調查表*.pdf"), "deck": bool(deck),
+            "perf": has("**/業績分配表_*.pdf")}
+
+
+def doc_next(case_dir):
+    """(下一份要做的 survey/deck/perf 或 None, doc_status)；開發中的案件不催業績分配表"""
+    st = doc_status(case_dir)
+    stage = "委託"
+    try:
+        with open(os.path.join(case_dir, "4.其他相關", "case_stage.json"), encoding="utf-8") as f:
+            stage = json.load(f).get("stage", "委託")
+    except Exception:
+        pass
+    order = DOC_ORDER if stage != "開發" else DOC_ORDER[:2]
+    return next((k for k in order if not st[k]), None), st
+
+
 def open_marketing_deck():
     """行銷簡報：挑照片 → 產生不動產行銷報告 PPTX(存到匯出資料夾或案件資料夾)
     版型(大樓/透天/工業/土地/農地)由 marketing_deck 依「型式」和使用分區自動建議，視窗裡可以再換"""
     case_dir, _ = _case_dir_from_editor()
     if not case_dir:
         return
+    if not _zone_gate("行銷簡報"):           # 12-10 ⚠ 分區待確認
+        return
+    if not doc_status(case_dir)["survey"]:   # 12-10 使用者：要先做物調表，簡報才有資料
+        if show_large_yesno("要先做物調表嗎？",
+                            "簡報會用物調表的資料（售價、格局、車位…），建議先做物調表。\n\n"
+                            "按「是」：先去做物調表（物件編輯器下方「① 生成物件調查表」）\n"
+                            "按「否」：直接做簡報"):
+            w = _EDITOR_WIN[0]
+            try:
+                if w is not None and w.winfo_exists():
+                    w.deiconify()
+                    w.lift()
+                else:
+                    open_data_editor()
+            except Exception:
+                open_data_editor()
+            if update_message:
+                update_message("📝 先補好物件資料，按物件編輯器下方「① 生成物件調查表」，做好再做簡報")
+            return
     if update_message:
         update_message("[行銷簡報] 開啟挑照片視窗…（照片多時縮圖要幾秒才會全部出現）")
     _launch_case_tool("marketing_deck.py", "行銷簡報", case_dir)
@@ -480,6 +728,9 @@ def generate_report_from_button():
             "缺少套件",
             "未安裝 python-docx 套件\n\n請在命令提示字元執行：\npip install python-docx"
         )
+        return
+
+    if not _zone_gate("物件調查表"):          # 12-10 ⚠ 分區待確認
         return
 
     # 檢查是否有資料
@@ -665,12 +916,8 @@ def generate_property_report():
 
         update_message("=" * 50)
 
-        # 詢問是否開啟
-        result = show_large_yesno(
-            "報告生成完成",
-            f"報告已生成：\n{word_filename}\n\n是否要立即開啟？"
-        )
-
+        # 12-10 使用者：物調表做好就帶下一步(併在這個視窗，不另外跳)：② 行銷簡報 → ③ 業績分配表
+        result = _survey_done_next(word_filename)
         if result:
             try:
                 os.startfile(word_path)
@@ -756,6 +1003,14 @@ def export_archive(force_reset=False):
             return
 
         update_message(f"工作區資料夾：{source_folder}")
+
+        try:                                    # 12-11：個人版手改過、分享版沒跟著改 → 先問(可直接打開分享版去改)
+            import deck_refresh
+            if not deck_refresh.gate([source_folder], "匯出", show_large_choice, update_message):
+                update_message("[取消] 先去改分享版，改好再按匯出")
+                return
+        except Exception:
+            pass
 
         # 🔥 讀取上次的匯出設定（智慧模式核心）
         config = load_config()
@@ -1307,6 +1562,15 @@ def export_archive(force_reset=False):
         progress_detail.pack(pady=5)
 
         progress_window.update()
+
+        # 12-11 使用者：PPT 手動改過 → 匯出前先補轉 PDF/每頁圖(用到時才轉，不背景監看)
+        try:
+            import deck_refresh
+            if deck_refresh.stale(source_folder):
+                progress_label.config(text="簡報改過了，先更新 PDF…")
+                deck_refresh.run_pumped(source_folder, update_message, progress_window.update)
+        except Exception as _e:
+            update_message(f"[警告] 簡報 PDF 沒更新成功：{_e}")
 
         # 1. 複製資料夾（folder 或 both）
         if merge_into:
@@ -4021,6 +4285,7 @@ def open_data_editor():
     # 🔥 先建立視窗，再檢查資料
     editor_window = tk.Toplevel(root)
     editor_window.title("物件資料編輯器")
+    _EDITOR_WIN[0] = editor_window
     try:
         editor_window.iconbitmap(get_resource_path("icon_editor.ico"))
     except Exception:
@@ -4180,6 +4445,10 @@ def open_data_editor():
                         pass
                 else:
                     w.bind('<FocusIn>', _snapshot_undo, add='+')  # 進欄位存快照供復原
+                if cls == 'TCombobox' and not str(w.cget('style')):
+                    _ws = _wide_combo_style(w)             # 箭頭鈕加寬(好按)
+                    if _ws:
+                        w.configure(style=_ws)
         except Exception:
             pass
         try:
@@ -4466,7 +4735,12 @@ def open_data_editor():
                                         update_message(f"[OK] 容積率：{floor_area_text}%")
 
                                     # 🔥 只在欄位不存在或為空時才自動填入（但若為「都市計畫外」則不帶入）
-                                    if zones_text and zones_text != '都市計畫外' and (not data.get('都市土地使用分區') or str(data.get('都市土地使用分區', '')).strip() == ''):
+                                    _zpend = _zone_pending_now() if zones_text and zones_text != '都市計畫外' else []
+                                    if _zpend:      # 12-10 ⚠ 分區待確認：圖資只代表一個點，不自動帶入
+                                        update_message("[⚠ 分區待確認] " + "、".join(p["label"] for p in _zpend)
+                                                       + "：市府預查回「分區界線尚未分割」，圖資分區（" + zones_text + "）只代表點的位置，"
+                                                       "「都市土地使用分區」不自動帶入，請查證後自己填")
+                                    elif zones_text and zones_text != '都市計畫外' and (not data.get('都市土地使用分區') or str(data.get('都市土地使用分區', '')).strip() == ''):
                                         data['都市土地使用分區'] = zones_text
                                         print(f"[OK] 自動填入都市計畫分區：{zones_text}")
                                     elif zones_text == '都市計畫外':
@@ -6673,6 +6947,8 @@ def open_data_editor():
 
                     # 🔥 確保彈窗顯示在最前面
                     success_dialog.attributes('-topmost', True)
+                    success_dialog.after(600, lambda: success_dialog.winfo_exists()
+                                         and success_dialog.attributes('-topmost', False))   # 12-11：不一直擋別的程式
                     success_dialog.lift()
                     success_dialog.focus_force()
 
@@ -7405,6 +7681,7 @@ def open_data_editor():
 
     # 🔥 新增：都市土地使用分區
     create_field(land_use_frame, "都市土地使用分區：", "都市土地使用分區", data, width=30)
+    _zone_pending_label(land_use_frame)     # 12-10 ⚠ 分區待確認(跨分區、界線未分割)→ 紅字提醒
 
     # 🔥 新增：非都市土地使用地類別
     create_field(land_use_frame, "非都市土地使用地類別：", "非都市土地使用地類別", data, width=30)
@@ -7543,7 +7820,11 @@ def open_data_editor():
             # 將使用分區（去重後用頓號分隔）填入「都市土地使用分區」欄位
             # 🔥 若為「都市計畫外」則不帶入
             zones_text = '、'.join(planning_data['zones'])
-            if zones_text and zones_text != '都市計畫外' and '都市土地使用分區' in entries:
+            _zpend = _zone_pending_now() if zones_text and zones_text != '都市計畫外' else []
+            if _zpend:          # 12-10 ⚠ 分區待確認：圖資只代表一個點，不帶入
+                import zone_check as _ZC
+                show_large_message("⚠ 分區待確認", _ZC.warn_text(_zpend) + f"\n\n（圖資點到的分區：{zones_text}）")
+            elif zones_text and zones_text != '都市計畫外' and '都市土地使用分區' in entries:
                 entries['都市土地使用分區'].delete(0, tk.END)
                 entries['都市土地使用分區'].insert(0, zones_text)
 
@@ -7880,6 +8161,10 @@ def open_data_editor():
             update_message(f"[AI] 重大建設新聞略過：{e}")
         text = _NF.facts_block(secs)
         srcs = [f"{t}：{s_}（{len(l)} 則）" for t, l, s_ in secs if l]
+        # 12-11 使用者：要看得出用了哪幾則新聞、離多遠 → 逐則列標題＋距離
+        for t, l, _s in secs:
+            if t == "附近重大建設新聞" and l:
+                srcs += ["　" + x for x in _NF.news_titles(l)]
         update_message("[AI] 周邊資料：" + ("、".join(t for t, l, _s in secs if l) or "沒有查到"))
         return text, srcs
 
@@ -8001,7 +8286,9 @@ def open_data_editor():
         _parts = [f"你是專業房地產文案。此物件為「{_biz}」案件。以下為物件資料（皆為事實，未提供的數字請勿自行捏造）：\n{data_text}"]
         if facts_text:
             _parts.append("以下為「周邊資料」（查詢得到、有出處的事實，可用來寫周邊環境與重大建設；"
-                          "距離照寫，不要改成步行或開車幾分鐘）：\n" + facts_text)
+                          "距離照寫，不要改成步行或開車幾分鐘；新聞後面括號是它離物件多遠，"
+                          "只有寫「約 X 公里」且在 1 公里內的才可以說「鄰近」「就在附近」，"
+                          "寫「同在某區」的只能說「同區」，不可說成鄰近或步行可達）：\n" + facts_text)
         if existing:
             _parts.append("「訴求重點」欄位已有以下內容，請將其重點納入並加強修飾後融入行銷文：\n" + existing)
         _parts.append(rules)
@@ -8152,11 +8439,20 @@ def open_data_editor():
                     except Exception:
                         pass
                     try:
-                        _src_txt = ("\n\n這次參考的周邊資料：\n" + "\n".join("• " + x for x in facts_srcs)) if facts_srcs else \
-                            "\n\n（這次沒有周邊資料：案件還沒查「重要設施」，附近也沒有近期重大建設新聞）"
-                        messagebox.showinfo("生成完成", "已將 AI 行銷文回填到「訴求重點」欄位，請自行核對後再使用。" + _src_txt)
+                        # 12-09 使用者：系統彈窗字太小、太白 → 有標題色帶的大字告知框(失敗才退回系統彈窗)
+                        import deal_ui as _dui
+                        _dui.notice(selling_text.winfo_toplevel(), "✨ AI 行銷文生成完成",
+                                    f"已回填到「訴求重點」欄位（{len(text)} 字）",
+                                    "請自行核對後再使用（行情、重大建設、交通等可能是 AI 推測）。",
+                                    [("這次參考的周邊資料", [x if x.startswith("　") else "•" + x for x in facts_srcs] if facts_srcs else
+                                      ["（這次沒有周邊資料：案件還沒查「重要設施」，附近也沒有近期重大建設新聞）"])])
                     except Exception:
-                        pass
+                        try:
+                            _src_txt = ("\n\n這次參考的周邊資料：\n" + "\n".join(x if x.startswith("　") else "• " + x for x in facts_srcs)) if facts_srcs else \
+                                "\n\n（這次沒有周邊資料：案件還沒查「重要設施」，附近也沒有近期重大建設新聞）"
+                            messagebox.showinfo("生成完成", "已將 AI 行銷文回填到「訴求重點」欄位，請自行核對後再使用。" + _src_txt)
+                        except Exception:
+                            pass
             selling_text.after(0, done)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -10103,32 +10399,53 @@ def open_data_editor():
              font=("Microsoft JhengHei", 12, "bold"), bg='#4CAF50', fg='white',
              width=10, height=2).pack(side=tk.LEFT, padx=10)
 
-    tk.Button(button_frame, text="生成物件調查表", command=generate_report_from_button,
-             font=("Microsoft JhengHei", 12, "bold"), bg='#2196F3', fg='white',
-             width=15, height=2).pack(side=tk.LEFT, padx=10)
+    # 12-10 使用者：主程式和這裡都有簡報、業績分配表，分不清時機 → 照順序排 ①物調表 ②簡報 ③業績分配表，
+    #   該做的那顆亮色＋「👉」、做好的加 ✓、還沒輪到的淡一點(還是可以按)；跟主程式卡片同一套(doc_next)
+    _DOC_BTN = {}
+    for _k, _txt, _cmd, _bg, _w in (("survey", "① 生成物件調查表", generate_report_from_button, '#2196F3', 17),
+                                     ("deck", "② 行銷簡報", open_marketing_deck, '#3E83B6', 13),
+                                     ("perf", "③ 業績分配表", open_perf_report, '#00897B', 14)):
+        _b = tk.Button(button_frame, text=_txt, command=_cmd, font=("Microsoft JhengHei", 12, "bold"),
+                       bg=_bg, fg='white', width=_w, height=2)
+        _b.pack(side=tk.LEFT, padx=10)
+        _DOC_BTN[_k] = (_b, _txt, _bg)
+    deck_btn = _DOC_BTN["deck"][0]
 
-    # 成交後：實價登錄申報書(租賃)——只有「租件」時才顯示
+    def _paint_doc_btns():
+        try:
+            if not editor_window.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            case_dir = os.path.dirname(os.path.dirname(get_data_final_path()))
+            nxt, st = doc_next(case_dir)
+        except Exception:
+            nxt, st = None, {}
+        for k, (b, txt, bg) in _DOC_BTN.items():
+            try:
+                if st.get(k):
+                    b.configure(text="✓ " + txt, bg=bg, fg='white', relief=tk.RAISED, bd=2)
+                elif k == nxt:
+                    b.configure(text="👉 " + txt, bg='#E58135', fg='white', relief=tk.RAISED, bd=4)
+                else:
+                    b.configure(text=txt, bg=_mix_white(bg), fg='#37474F', relief=tk.RAISED, bd=2)
+            except tk.TclError:
+                return
+        editor_window.after(3000, _paint_doc_btns)      # 簡報、業績分配表是別的程式做的 → 隔幾秒看一次
+    editor_window.after(500, _paint_doc_btns)
+
+    # 成交後：實價登錄申報書(租賃)——只有「租件」時才顯示(放在 ③ 後面)
     rent_report_btn = tk.Button(button_frame, text="📝 實價登錄申報書(租)", command=open_rent_report,
              font=("Microsoft JhengHei", 12, "bold"), bg='#3F51B5', fg='white',
              width=17, height=2)
     rent_report_btn.pack(side=tk.LEFT, padx=10)
 
-    # 業績分配表(租件/售件都有)
-    tk.Button(button_frame, text="📊 業績分配表", command=open_perf_report,
-             font=("Microsoft JhengHei", 12, "bold"), bg='#00897B', fg='white',
-             width=13, height=2).pack(side=tk.LEFT, padx=10)
-
-    # 行銷簡報(大樓版)
-    deck_btn = tk.Button(button_frame, text="🎞 行銷簡報", command=open_marketing_deck,
-             font=("Microsoft JhengHei", 12, "bold"), bg='#3E83B6', fg='white',
-             width=12, height=2)
-    deck_btn.pack(side=tk.LEFT, padx=10)
-
     # 匯出已搬到主程式第 10 步「匯出」(使用者 11-11：兩個地方都能匯出會搞混)；換地方匯出在第 10 步、舊版介面仍有「匯出封存」按鈕
     def _sync_rent_report_btn(*_):
         if transaction_var.get() == "租件":
             if not rent_report_btn.winfo_manager():
-                rent_report_btn.pack(side=tk.LEFT, padx=10, after=deck_btn)
+                rent_report_btn.pack(side=tk.LEFT, padx=10, after=_DOC_BTN["perf"][0])
         else:
             rent_report_btn.pack_forget()
     transaction_var.trace_add("write", _sync_rent_report_btn)

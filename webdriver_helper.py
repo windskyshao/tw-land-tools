@@ -354,7 +354,10 @@ def create_chrome_driver(options=None, stealth=False):
     if not stealth:
         # 🔥 強制使用淺色模式（避免暗黑模式影響截圖品質）
         # 1. 停用暗黑模式相關功能
-        options.add_argument('--disable-features=WebUIDarkMode,ForcedColors')
+        # 12-07：HttpsUpgrades/HttpsFirst… ＝新版 Chrome 遇到只有 http 的網站(V523)先擋「這個網站不支援安全連線」
+        #   (--disable-features 只認最後一個，要寫在同一行)
+        options.add_argument('--disable-features=WebUIDarkMode,ForcedColors,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,'
+                             'HttpsFirstModeV2ForTypicallySecureUsers,HttpsFirstModeIncognito')
         options.add_argument('--force-color-profile=srgb')
 
         # 2. 強制淺色主題（多種方法確保生效）
@@ -389,7 +392,10 @@ def create_chrome_driver(options=None, stealth=False):
         'printing.default_destination_selection_rules': '{"kind":"local","namePattern":".*"}',
         # 停用 PDF 字型替換（避免中文亂碼）
         'printing.rasterize_pdf': False,
-        'printing.rasterize_pdf_dpi': 300
+        'printing.rasterize_pdf_dpi': 300,
+        # 關掉「一律使用安全連線」：V523 等只有 http 的政府/民間網站不要先跳警告頁
+        'https_only_mode_enabled': False,
+        'https_only_mode_auto_enabled': False,
     }
     options.add_experimental_option('prefs', prefs)
 

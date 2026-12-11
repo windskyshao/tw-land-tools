@@ -259,7 +259,9 @@ def school_at(city, lat, lng, door=""):
 def looks_like_lot(text):
     """「…段…號」且沒有路/街/巷/弄 → 視為地號(例：前鎮區竹北段一小段2096、高雄市楠梓區芎蕉段13-1)"""
     t = text.translate(_FW).replace(" ", "")
-    return bool(re.search(r"段[^路街巷弄]*?\d+(-\d+)?(地號)?$", t)) and not re.search(r"[路街巷弄]", t)
+    # 12-10：只看行政區後面那段 → 「路竹區OO段123-1」的「路」是區名，不是路名(原本被當成門牌查不到)
+    m = re.search(r"[^區鄉鎮市]*段[^路街巷弄]*?\d+(-\d+)?(地號)?$", t)
+    return bool(m) and not re.search(r"[路街巷弄]", m.group(0))
 
 
 def map_url(lat, lng, door=""):
@@ -429,6 +431,28 @@ def _builds_from(m):
     return out
 
 
+def _door_key(door):
+    """門牌 → (路名, [巷弄], 號)，比對門牌搜尋結果用。路名＝到「路/街/大道」為止(段不比，一段/１段寫法不同)；
+    沒有路街(例：綠園新村、義民巷)就用號碼前面那段去掉巷弄。寫不出「N號」回 None(不比)；路名空字串＝沒打路名"""
+    d = (door or "").translate(_FW).replace(" ", "")
+    d = re.sub(r"(\d+)-(\d+)號", r"\1之\2號", d)          # 43-1號＝43之1號
+    m = re.match(r"^(.*?)(\d+)(?:之\d+)?號", d)
+    if not m:
+        return None
+    head = m.group(1)
+    r = re.match(r"^(.+?(?:路|街|大道))", head)
+    road = r.group(1) if r else re.sub(r"\d+[巷弄衖].*$", "", head).strip()
+    return road, re.findall(r"(\d+[巷弄衖])", head), m.group(2)
+
+
+def door_matches(name, key):
+    """門牌搜尋結果(例：高雄市OO區OO里２鄰OO路１２３號)是不是使用者打的那個門牌：路名、巷弄、號都要一樣"""
+    road, lanes, no = key
+    n = (name or "").translate(_FW).replace("台", "臺")
+    road = road.replace("台", "臺")
+    return bool(road) and road in n and all(x in n for x in lanes) and         re.search(r"(?<!\d)" + no + r"(?:之\d+)?號", n) is not None
+
+
 def _door_variants(t):
     """定位用門牌：完整 → 去樓層 → 去「之N」(帶之N/樓層的門牌，定位常落到隔壁地號)"""
     v = [t]
@@ -550,7 +574,9 @@ def _resolve_address_easymap(t, raw, door, em):
         if em["bno8"] else ""
     # 有寫樓層：地籍便民直接告訴我們是哪一戶。沒寫樓層時它只回同門牌的第一個建號(例：內埔鄉永田路7號有 281、282
     # 兩個建號卻只回 281)，不能拿來篩，要全部列出來給使用者挑
-    if bno and len(builds) > 1 and re.search(r"樓", door):
+    # 12-09 使用者：「OO路123號11樓」忘了打之2 → 地籍便民只回同層第一戶(之1)，以前就只剩之1(還顯示已勾 1/1)。
+    # 只有門牌寫到「樓之幾」才拿地籍便民那一戶篩；沒寫之幾＝同層每一戶都列出來，讓使用者自己挑(見 floor_ambiguous)
+    if bno and len(builds) > 1 and re.search(r"樓之\s*\d", door):
         same = [b for b in builds if str(b.get("build_no")) == bno]
         builds = same or builds
     res["builds"] = builds
@@ -585,6 +611,11 @@ def _resolve_address(t, raw):
     variants = _door_variants(t)
     want_city, _wc, want_town, _wt, _wr = _split_city_town(t)
 
+    key = _door_key(door)
+    if key and not key[0]:
+        raise LandmapError("地址少了路名（或街名），例：OO區OO路123號11樓")
+    near = []                           # 被擋掉的相近門牌(找不到時列給使用者參考)
+
     def locate(q):                      # 門牌 → (候選, 地號資訊)
         try:
             for again in (True, False):
@@ -599,6 +630,14 @@ def _resolve_address(t, raw):
                 time.sleep(1.5)
             if not cands:
                 return None
+            # 12-09 使用者：打錯的地址(OO路223號＝不存在)，門牌搜尋是模糊比對，會回同區「別條路」的同號門牌
+            # (XX路223號)→ 以前直接用第一筆，查出不相干的地段地號。→ 路名、巷弄、號都要跟打的一樣才採用
+            if key:
+                ok = [c for c in cands if door_matches(c.get("name", ""), key)]
+                near.extend(c.get("name", "") for c in cands if c not in ok)
+                cands = ok
+                if not cands:
+                    return None
             c = cands[0]
             lat, lng = float(c["lat"]), float(c["lng"])
             return c, _parcel_at(lat, lng), lat, lng
@@ -617,7 +656,13 @@ def _resolve_address(t, raw):
         _step(1)
         _step(2)
         if not located:
-            raise LandmapError("找不到這個地址，請確認縣市、行政區、路名與門牌號")
+            seen = []
+            for n in near:
+                n = strip_village(re.sub(r"^.*?[市縣](.{1,3}?[區鄉鎮市])", "", n.translate(_FW)))
+                if n and n not in seen:
+                    seen.append(n)
+            raise LandmapError("找不到這個地址，請確認縣市、行政區、路名與門牌號"
+                               + (f"\n（同區相近的門牌：{'、'.join(seen[:4])}）" if seen else ""))
         uniq, order = {}, []
         for x in located:
             key = (x[1].get("sectNo"), x[1].get("landNo"))
@@ -706,6 +751,12 @@ def door_group_text(g):
         zlo, zhi = g.get("zlo"), g.get("zhi")
         s = f"{pre}{lo}號之{zlo}" + (f"~之{zhi}" if zhi != zlo else "")
     return f"{s}（{g.get('n', 0)} 戶）"
+
+
+def floor_ambiguous(door, builds):
+    """門牌寫到樓層、沒寫「樓之幾」，這層卻有好幾戶(例：11樓之1、11樓之2)→ True：不要替使用者猜，要他自己勾"""
+    door = door or ""
+    return bool(re.search(r"樓", door)) and not re.search(r"樓之\s*\d", door) and len(builds or []) > 1
 
 
 def lookup_door_in_lot(res, door):

@@ -1431,6 +1431,7 @@ def gather_with_progress(case_dir, lease_path=None):
     root = tk.Tk()
     root.title("實價登錄申報書")
     root.attributes("-topmost", True)
+    root.after(600, lambda: root.attributes("-topmost", False))   # 12-11：一出現頂到前面，之後不一直擋別的程式
     lab = tk.Label(root, text="讀取案件資料中…", font=("Microsoft JhengHei", 14), fg="#1a1a1a", padx=30, pady=24)
     lab.pack()
     root.update_idletasks()

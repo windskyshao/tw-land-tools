@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """成交文件確認視窗共用樣式(業績分配表 / 實價登錄申報書)
 圓角卡片(各區塊同色系色調)、圓角按鈕、漸層標題列；字 14 起跳、說明文字不用淡灰"""
+import time
 import tkinter as tk
 from tkinter import ttk, font as tkfont
 
@@ -339,6 +340,25 @@ def button(parent, text, command, kind="primary", color=None, **kw):
     return RoundButton(parent, text, command, kind, color, **kw)
 
 
+def _msg_body(top, title, text, kind):
+    """message/choice 共用：上面色帶標題，中間白色卡片(左邊色條＋圓形圖示＋大字)
+    (12-09 使用者：彈窗別白白一片)"""
+    sym, col = {"info": ("i", PRIMARY), "ask": ("?", ACCENT), "warn": ("!", BAD)}.get(kind, ("i", PRIMARY))
+    header(top, title)
+    body = tk.Frame(top, bg=BG, padx=22, pady=18)
+    body.pack(fill="both", expand=True)
+    card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    card.pack(fill="both", expand=True)
+    tk.Frame(card, bg=col, width=8).pack(side="left", fill="y")
+    inner = tk.Frame(card, bg=CARD, padx=20, pady=18)
+    inner.pack(side="left", fill="both", expand=True)
+    ic = tk.Canvas(inner, width=44, height=44, bg=CARD, highlightthickness=0)
+    ic.create_oval(2, 2, 42, 42, fill=col, outline="")
+    ic.create_text(22, 22, text=sym, font=(FAMILY, 20, "bold"), fill="white")
+    ic.pack(side="left", anchor="n", padx=(0, 16))
+    tk.Label(inner, text=text, font=(FAMILY, 16), fg=TEXT, bg=CARD, justify="left", wraplength=760).pack(side="left", anchor="w")
+
+
 def message(parent, title, text, kind="info", ok="確定", cancel="取消", cancel_color=None, center_screen=False):
     """取代系統 messagebox(系統的字很小、跟這些大字視窗不成比例)。
     kind="info"：只有確定，回 True；kind="ask"：確定/取消，回 True/False。字 16 起跳、置中於 parent。
@@ -346,19 +366,12 @@ def message(parent, title, text, kind="info", ok="確定", cancel="取消", canc
     top = tk.Toplevel(parent)
     top.withdraw()
     top.title(title)
-    top.configure(bg=CARD)
+    top.configure(bg=BG)
     top.resizable(False, False)
     top.transient(parent)
     res = {"v": False}
-    sym, col = {"info": ("i", PRIMARY), "ask": ("?", ACCENT), "warn": ("!", BAD)}.get(kind, ("i", PRIMARY))
-    body = tk.Frame(top, bg=CARD, padx=30, pady=26)
-    body.pack(fill="both", expand=True)
-    ic = tk.Canvas(body, width=44, height=44, bg=CARD, highlightthickness=0)
-    ic.create_oval(2, 2, 42, 42, fill=col, outline="")
-    ic.create_text(22, 22, text=sym, font=(FAMILY, 20, "bold"), fill="white")
-    ic.pack(side="left", anchor="n", padx=(0, 18))
-    tk.Label(body, text=text, font=(FAMILY, 16), fg=TEXT, bg=CARD, justify="left", wraplength=760).pack(side="left", anchor="w")
-    bar = tk.Frame(top, bg=BG, padx=20, pady=14)
+    _msg_body(top, title, text, kind)
+    bar = tk.Frame(top, bg=CARD, padx=20, pady=12, highlightthickness=1, highlightbackground=BORDER)
     bar.pack(fill="x")
 
     def done(v):
@@ -395,25 +408,175 @@ def message(parent, title, text, kind="info", ok="確定", cancel="取消", canc
     return res["v"]
 
 
+def notice(parent, title, subtitle, lead, cards=(), ok="知道了"):
+    """有標題色帶的告知框(12-09 使用者：AI 生成完成的系統彈窗字太小、太白)。
+    lead＝最重要的一句(大字)；cards＝[(卡片標題, [每一行文字])]；只有一顆確定鈕"""
+    top = tk.Toplevel(parent)
+    top.withdraw()
+    top.title(title)
+    top.configure(bg=BG)
+    top.resizable(False, False)
+    top.transient(parent)
+    header(top, title, subtitle)
+    body = tk.Frame(top, bg=BG, padx=24, pady=18)
+    body.pack(fill="both", expand=True)
+    tk.Label(body, text=lead, font=(FAMILY, 17, "bold"), fg=TEXT, bg=BG, anchor="w", justify="left",
+             wraplength=720).pack(fill="x")
+    for card in cards:
+        ttl, lines = card[0], card[1]
+        col = card[2] if len(card) > 2 else None     # 12-11：可給卡片顏色(淡色底＋色條)，不要整片白
+        cbg = _mix(col, "#FFFFFF", 0.88) if col else CARD
+        c = tk.Frame(body, bg=cbg, highlightbackground=_mix(col, "#FFFFFF", 0.55) if col else BORDER,
+                     highlightthickness=1)
+        c.pack(fill="x", pady=(14, 0))
+        tk.Frame(c, bg=col or PRIMARY, width=8).pack(side="left", fill="y")
+        inner = tk.Frame(c, bg=cbg, padx=16, pady=10)
+        inner.pack(side="left", fill="x", expand=True)
+        tk.Label(inner, text=ttl, font=FT, fg=_mix(col, "#000000", 0.25) if col else PRIMARY, bg=cbg,
+                 anchor="w").pack(fill="x")
+        for ln in lines:
+            tk.Label(inner, text=ln, font=(FAMILY, 15), fg=TEXT, bg=cbg, anchor="w", justify="left",
+                     wraplength=660).pack(fill="x", pady=(4, 0))
+    foot = tk.Frame(top, bg=CARD, padx=20, pady=12, highlightthickness=1, highlightbackground=BORDER)
+    foot.pack(fill="x")
+    button(foot, ok, top.destroy, kind="primary", font=(FAMILY, 15, "bold")).pack(side="right")
+    for k in ("<Return>", "<Escape>"):
+        top.bind(k, lambda e: top.destroy())
+    top.update_idletasks()
+    try:
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        x, y = px + (pw - w) // 2, max(0, py + (ph - h) // 3)
+        _W, _H, x, y = fit_in_work_area(top, w, h, x, y)
+        top.geometry(f"+{x}+{y}")
+    except Exception:
+        pass
+    top.deiconify()
+    top.grab_set()
+    top.focus_set()
+    parent.wait_window(top)
+
+
+class Progress:
+    """做事中的進度視窗(12-09 使用者：做行銷簡報時要有好看一點的進度彈窗)。
+    色帶標題、現在在做什麼(大字)、跑動的進度條、做好的項目打勾、經過幾秒。
+    不擋操作(沒有 grab)；按 ✕ 只是先藏起來，事情照做。全部要從主執行緒呼叫"""
+
+    def __init__(self, parent, title, subtitle="", foot="做好會自動打開資料夾，這個視窗也會自己關掉"):
+        self.top = top = tk.Toplevel(parent)
+        top.withdraw()
+        top.title(title)
+        top.configure(bg=BG)
+        top.resizable(False, False)
+        try:
+            top.transient(parent)
+        except tk.TclError:
+            pass
+        self.t0, self.done, self.cur, self.alive, self.pos = time.time(), [], "", True, 0
+        self.total, self.total_exact = None, False   # 12-10 使用者：要「已完成 8 項／共 20 項」→ 知道總數才顯示
+        header(top, title, subtitle)
+        body = tk.Frame(top, bg=BG, padx=24, pady=16)
+        body.pack(fill="both", expand=True)
+        self.now = tk.Label(body, text="準備中…", font=(FAMILY, 17, "bold"), fg=TEXT, bg=BG, anchor="w",
+                            justify="left", wraplength=600)
+        self.now.pack(fill="x")
+        self.W = 620
+        self.bar = tk.Canvas(body, width=self.W, height=14, bg="#DCE3EC", highlightthickness=0)
+        self.bar.pack(fill="x", pady=(10, 6))
+        self.info = tk.Label(body, text="", font=(FAMILY, 13), fg=SUB, bg=BG, anchor="w")
+        self.info.pack(fill="x")
+        card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill="x", pady=(12, 0))
+        tk.Frame(card, bg=OK, width=8).pack(side="left", fill="y")
+        self.list = tk.Label(card, text="（還沒有做好的項目）", font=(FAMILY, 14), fg=SUB, bg=CARD, anchor="nw",
+                             justify="left", padx=14, pady=10, height=6, width=1)
+        self.list.pack(side="left", fill="both", expand=True)
+        f = tk.Frame(top, bg=CARD, padx=20, pady=10, highlightthickness=1, highlightbackground=BORDER)
+        f.pack(fill="x")
+        tk.Label(f, text=foot, font=(FAMILY, 12), fg=SUB, bg=CARD).pack(side="left")
+        top.protocol("WM_DELETE_WINDOW", top.withdraw)
+        top.update_idletasks()
+        try:
+            l_, t_, r_, b_ = work_area(top)
+            w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+            top.geometry(f"+{l_ + (r_ - l_ - w) // 2}+{t_ + (b_ - t_ - h) // 3}")
+        except Exception:
+            pass
+        top.deiconify()
+        top.lift()
+        self._tick()
+
+    def _tick(self):
+        if not self.alive:
+            return
+        try:
+            c, W = self.bar, max(self.bar.winfo_width(), 100)
+            c.delete("all")
+            n = len(self.done)
+            if self.total:                          # 知道總數：實心進度條(最多到 97%，做完才關)
+                frac = min(0.97, n / max(1, self.total))
+                fw = int(W * frac)
+                for i in range(8):
+                    c.create_rectangle(fw * i / 8, 0, fw * (i + 1) / 8 + 1, 14, width=0,
+                                       fill=_mix(PRIMARY, "#00796B", i / 7))
+            else:
+                seg = W // 4
+                self.pos = (self.pos + 8) % (W + seg)
+                x = self.pos - seg
+                for i in range(8):                  # 漸層色塊來回跑(不知道總共幾步，用跑動的條)
+                    c.create_rectangle(x + seg * i / 8, 0, x + seg * (i + 1) / 8 + 1, 14, width=0,
+                                       fill=_mix(PRIMARY, "#00796B", i / 7))
+            sec = int(time.time() - self.t0)
+            took = f"經過 {sec // 60} 分 {sec % 60:02d} 秒" if sec >= 60 else f"經過 {sec} 秒"
+            if self.total:
+                tot = max(self.total, n + 1)
+                self.info.configure(text=f"已完成 {n} 項／共{'' if self.total_exact else '約 '}{tot} 項・{took}")
+            else:
+                self.info.configure(text=f"已做好 {n} 項・{took}")
+            self.top.after(40, self._tick)
+        except tk.TclError:
+            self.alive = False
+
+    def step(self, text):
+        """換到下一件事：上一件打勾放進清單"""
+        if not self.alive:
+            return
+        if self.cur:
+            self.done.append(self.cur)
+        self.cur = text
+        try:
+            self.now.configure(text=f"正在做：{text}")
+            if self.done:
+                self.list.configure(text="\n".join("✓ " + x for x in self.done[-6:]), fg=OK)
+        except tk.TclError:
+            pass
+
+    def set_total(self, n, exact=False):
+        """總共幾項(上次同樣設定做了幾項，或第一個版面做完後估的)"""
+        if n and n > 0:
+            self.total, self.total_exact = int(n), exact
+
+    def close(self):
+        self.alive = False
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
+
 def choice(parent, title, text, buttons, kind="ask", default=0):
     """多個選項的詢問框(大字)。buttons＝[(文字, "primary"/"ghost"), …] 由左到右；回傳按下的索引，關閉/Esc 回 None。
     Enter＝default 那一顆"""
     top = tk.Toplevel(parent)
     top.withdraw()
     top.title(title)
-    top.configure(bg=CARD)
+    top.configure(bg=BG)
     top.resizable(False, False)
     top.transient(parent)
     res = {"v": None}
-    sym, col = {"info": ("i", PRIMARY), "ask": ("?", ACCENT), "warn": ("!", BAD)}.get(kind, ("?", ACCENT))
-    body = tk.Frame(top, bg=CARD, padx=30, pady=26)
-    body.pack(fill="both", expand=True)
-    ic = tk.Canvas(body, width=44, height=44, bg=CARD, highlightthickness=0)
-    ic.create_oval(2, 2, 42, 42, fill=col, outline="")
-    ic.create_text(22, 22, text=sym, font=(FAMILY, 20, "bold"), fill="white")
-    ic.pack(side="left", anchor="n", padx=(0, 18))
-    tk.Label(body, text=text, font=(FAMILY, 16), fg=TEXT, bg=CARD, justify="left", wraplength=760).pack(side="left", anchor="w")
-    bar = tk.Frame(top, bg=BG, padx=20, pady=14)
+    _msg_body(top, title, text, kind if kind in ("info", "warn") else "ask")
+    bar = tk.Frame(top, bg=CARD, padx=20, pady=12, highlightthickness=1, highlightbackground=BORDER)
     bar.pack(fill="x")
 
     def done(v):
@@ -442,7 +605,8 @@ def choice(parent, title, text, buttons, kind="ask", default=0):
     return res["v"]
 
 
-def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0):
+def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0,
+               info_title="📁 原本的案件資料夾", ask="要怎麼做？", beside=False):
     """有標題色帶、資訊卡、大選項卡的詢問框(12-04 使用者：「已經有同名的案件」那個彈窗好素)。
     rows＝[(標題, 內容)]；options＝[(圖示, 標題, 說明, 主題色 key)]；badge＝資訊卡右上角的綠色標籤(例：看起來是同一戶)；
     default＝建議的那個(加框＋「建議」標籤，Enter 選它)。回選項索引；取消/關閉回 None"""
@@ -462,7 +626,7 @@ def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0):
     info.pack(fill="x")
     head = tk.Frame(info, bg=CARD)
     head.pack(fill="x")
-    tk.Label(head, text="📁 原本的案件資料夾", font=FT, fg=PRIMARY, bg=CARD).pack(side="left")
+    tk.Label(head, text=info_title, font=FT, fg=PRIMARY, bg=CARD).pack(side="left")
     if badge:
         tk.Label(head, text=f" ✓ {badge} ", font=FB, fg="white", bg=OK).pack(side="right")
     for k, v in rows:
@@ -471,7 +635,7 @@ def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0):
         tk.Label(r, text=k, font=F, fg=SUB, bg=CARD, width=9, anchor="w").pack(side="left", anchor="n")
         tk.Label(r, text=v, font=FB, fg=TEXT, bg=CARD, anchor="w", justify="left", wraplength=680).pack(side="left")
 
-    tk.Label(body, text="要怎麼做？", font=FT, fg=TEXT, bg=BG, anchor="w").pack(fill="x", pady=(16, 6))
+    tk.Label(body, text=ask, font=FT, fg=TEXT, bg=BG, anchor="w").pack(fill="x", pady=(16, 6))
 
     def done(v):
         res["v"] = v
@@ -529,7 +693,18 @@ def pick_cards(parent, title, subtitle, rows, options, badge=None, default=0):
         pw, ph = parent.winfo_width(), parent.winfo_height()
         w, h = top.winfo_reqwidth(), top.winfo_reqheight()
         x = min(max(0, px + (pw - w) // 2), top.winfo_screenwidth() - w)
-        _W, _H, x, y = fit_in_work_area(top, w, h, x, max(0, py + (ph - h) // 4))
+        y = max(0, py + (ph - h) // 4)
+        if beside:      # 12-08 跟開始面板一樣放主程式左邊(不蓋住主程式)；左邊放不下才放右邊，再不行才置中
+            if isinstance(beside, tk.Misc):     # 也可以直接給「要放在誰旁邊」(例：萬用查詢面板問的 → 放主程式旁邊)
+                px, py, pw = beside.winfo_rootx(), beside.winfo_rooty(), beside.winfo_width()
+            l_, t_, r_, b_ = work_area(top)
+            gap = 14
+            if px - w - gap >= l_:
+                x = px - w - gap
+            elif px + pw + gap + w <= r_:
+                x = px + pw + gap
+            y = py
+        _W, _H, x, y = fit_in_work_area(top, w, h, x, y)
         top.geometry(f"+{x}+{y}")
     except Exception:
         pass
@@ -805,3 +980,67 @@ def date_field(parent, root, yvar, mvar, dvar, color=None, start_from=None, widt
     show()
     fr.open = open_cal
     return fr
+
+
+# ───────────── 系統 messagebox 換成同一款(12-09 使用者：白白小小的系統彈窗到處都是，請好好檢查) ─────────────
+_MB_SPEC = {   # 名稱: (樣式, 按鈕, 回傳值, Esc/關掉回傳)
+    "showinfo": ("info", [("確定", "primary")], ["ok"], "ok"),
+    "showwarning": ("warn", [("確定", "primary")], ["ok"], "ok"),
+    "showerror": ("warn", [("確定", "primary")], ["ok"], "ok"),
+    "askyesno": ("ask", [("是", "primary"), ("否", "ghost")], [True, False], False),
+    "askokcancel": ("ask", [("確定", "primary"), ("取消", "ghost")], [True, False], False),
+    "askyesnocancel": ("ask", [("是", "primary"), ("否", "ghost"), ("取消", "ghost")], [True, False, None], None),
+    "askquestion": ("ask", [("是", "primary"), ("否", "ghost")], ["yes", "no"], "no"),
+    "askretrycancel": ("warn", [("重試", "primary"), ("取消", "ghost")], [True, False], False),
+}
+_MB_DEFAULT = {"ok": 0, "yes": 0, "retry": 0, "no": 1, "cancel": -1}
+
+
+def install_messagebox(root):
+    """主程式一開就呼叫：之後所有 messagebox.showinfo/askyesno… 都改用有色帶標題的大字視窗(choice)。
+    不在主執行緒、找不到看得見的父視窗、或畫失敗 → 照舊用系統的(不會因為換樣式而彈不出來)"""
+    import threading
+    from tkinter import messagebox as mb
+    if getattr(mb, "_fzt_styled", False):
+        return
+    orig = {k: getattr(mb, k) for k in _MB_SPEC}
+
+    def owner(kw):
+        cands = [kw.get("parent")]
+        try:
+            w = root.focus_get()
+            cands.append(w.winfo_toplevel() if w is not None else None)
+        except Exception:
+            pass
+        cands.append(root)
+        for c in cands:
+            try:
+                if c is not None and c.winfo_exists() and c.winfo_viewable():
+                    return c
+            except Exception:
+                pass
+        return None
+
+    def make(name):
+        kind, btns, vals, esc = _MB_SPEC[name]
+
+        def f(title=None, message=None, **kw):
+            par = owner(kw) if threading.current_thread() is threading.main_thread() else None
+            if par is None:
+                return orig[name](title, message, **kw)
+            text = str(message or "")
+            if kw.get("detail"):
+                text += "\n\n" + str(kw["detail"])
+            dflt = _MB_DEFAULT.get(str(kw.get("default") or ""), 0) % len(btns)
+            try:
+                i = choice(par, title or "提示", text, btns, kind=kind, default=dflt)
+            except Exception:
+                return orig[name](title, message, **kw)
+            return esc if i is None else vals[i]
+        f.__name__ = name
+        return f
+    for k in _MB_SPEC:
+        setattr(mb, k, make(k))
+    mb._fzt_styled = True
+    mb._fzt_orig = orig
+

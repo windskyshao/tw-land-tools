@@ -349,13 +349,13 @@ def chrome_options(headless=True):
 def main():
     from base_dir_helper import get_data_json_path, get_work_folder
     try:
-        from credential_helper import get_credentials
-        account, pwd = get_credentials("fulllife")
+        # 12-07 使用者：沒存帳密時要跳出來問(以前只印一行字就結束)；填好會存起來，下次不用再填
+        from credential_helper import get_or_prompt_credentials
+        account, pwd = get_or_prompt_credentials("fulllife", "富住通（公司系統：重要設施）")
     except Exception:
         account = pwd = None
     if not account or not pwd:
-        print("\033[91m還沒設定富住通帳密：請到主程式「修改帳密」→「富住通」填好再查。"
-              "（這一項只有富住通同事看得到：要先在主程式登入阿生地圖，且在公司名冊裡）\033[0m", flush=True)
+        print("\033[91m沒有富住通帳密，這一項先跳過。之後可以到主程式「修改帳密」→「富住通」填好再查。\033[0m", flush=True)
         return 2
     try:
         with open(get_data_json_path(), "r", encoding="utf-8") as f:

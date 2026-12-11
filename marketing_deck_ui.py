@@ -20,6 +20,27 @@ if SCRIPT_DIR not in sys.path:
 import deal_ui as ui
 from PIL import Image, ImageOps, ImageTk
 
+
+def _quiet_image_del():
+    """12-10 使用者：做簡報時訊息欄出現一串「Exception ignored in: Image.__del__ … main thread is not in main loop」
+    → 挑照片視窗關掉後(或在背景執行緒)才清縮圖，tk 已經不能用了；簡報照樣做好，只是訊息嚇人。
+    清不掉就算了(這支程式做完就結束，不會累積)"""
+    for cls in (tk.Image, getattr(ImageTk, "PhotoImage", None)):
+        orig = getattr(cls, "__del__", None) if cls else None
+        if not orig or getattr(orig, "_quiet", False):
+            continue
+
+        def safe(self, _orig=orig):
+            try:
+                _orig(self)
+            except Exception:
+                pass
+        safe._quiet = True
+        cls.__del__ = safe
+
+
+_quiet_image_del()
+
 INK = "#0F172A"
 INK2 = "#1E293B"
 MUTED = "#475569"      # 製作中的字(不用淡灰，仍看得清楚)

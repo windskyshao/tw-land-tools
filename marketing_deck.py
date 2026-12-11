@@ -160,25 +160,26 @@ LAYOUT_CAT = "格局平面圖"      # 不是照片頁：每張自己一頁「格
 STREET_CAT = "周邊街景"
 EXT_CAT = "標的外觀"          # 原「大樓外觀」：透天、店面也適用(舊設定讀進來自動換名)
 SHOP_CAT = "店面空間"
+OTHER_CAT = "其他相關"        # 12-09 使用者：附近實登物件的外觀照之類(不是標的本身)→ 照片頁最後自己一頁
 CATS = ["封面", "空拍", EXT_CAT, STREET_CAT, "廠房內部", "卸貨區", "辦公室", "騎樓", SHOP_CAT, "大廳公設",
         "客廳", "廳堂", "餐廳廚房", "臥室", "書房", "和室", "佛堂", "衛浴", "儲藏室", "樓梯間", "其他空間",
         "陽台景觀", "前後陽台", "頂樓露台", "庭院", "車位", "車庫",
-        "基地現況", "臨路・道路", "地界・界樁", "周邊建物", "地上物・農作物", "水圳・灌溉",
+        "基地現況", "臨路・道路", "地界・界樁", "周邊建物", "地上物・農作物", "水圳・灌溉", OTHER_CAT,
         LAYOUT_CAT, "不使用"]
 # 土地版的照片分類(沒有建物：不列客廳、臥室…)；選單跟著版型換
 LAND_CATS = ["封面", "空拍", "基地現況", "臨路・道路", "地界・界樁", "周邊建物", "地上物・農作物", "水圳・灌溉", STREET_CAT]
 CAT_RENAME = {"大樓外觀": EXT_CAT}
 CAT_SEP = "──────────"       # 下拉選單裡的分隔線(選到會自動退回)，把「格局平面圖」跟照片分類隔開
-_BUILDING_CATS = [c for c in CATS[:-2] if c not in LAND_CATS or c in ("封面", "空拍", STREET_CAT)]
+_BUILDING_CATS = [c for c in CATS[:-2] if c not in LAND_CATS or c in ("封面", "空拍", STREET_CAT)]   # 含 OTHER_CAT(在最後)
 CAT_MENU = _BUILDING_CATS + [CAT_SEP, LAYOUT_CAT, CAT_SEP, "不使用"]
-LAND_CAT_MENU = LAND_CATS + [CAT_SEP, "不使用"]
+LAND_CAT_MENU = LAND_CATS + [OTHER_CAT, CAT_SEP, "不使用"]
 
 
 # 店面、商辦不是住家：選單不列臥室、和室、佛堂…(真的有也能放「其他空間」)
 SHOP_CAT_MENU = ["封面", "空拍", EXT_CAT, "騎樓", SHOP_CAT, STREET_CAT, "辦公室", "其他空間", "衛浴", "儲藏室",
-                 "樓梯間", "頂樓露台", "大廳公設", "車位", "車庫", CAT_SEP, LAYOUT_CAT, CAT_SEP, "不使用"]
+                 "樓梯間", "頂樓露台", "大廳公設", "車位", "車庫", OTHER_CAT, CAT_SEP, LAYOUT_CAT, CAT_SEP, "不使用"]
 OFFICE_CAT_MENU = ["封面", "空拍", EXT_CAT, "大廳公設", "辦公室", "其他空間", "衛浴", "儲藏室", "陽台景觀", "前後陽台",
-                   "頂樓露台", "車位", "車庫", STREET_CAT, CAT_SEP, LAYOUT_CAT, CAT_SEP, "不使用"]
+                   "頂樓露台", "車位", "車庫", STREET_CAT, OTHER_CAT, CAT_SEP, LAYOUT_CAT, CAT_SEP, "不使用"]
 
 
 def cat_menu(template):
@@ -368,6 +369,10 @@ def colleague_copy_path(out):
     stem, ext = os.path.splitext(out)
     if stem.endswith("-個人版"):
         stem = stem[:-len("-個人版")]
+    d, b = os.path.split(stem)
+    if os.path.basename(d) in PAGE_TAG.values() and os.path.basename(os.path.dirname(d)) == "7.行銷簡報":
+        # 12-10 使用者：分享版 PPT/PDF 往上移一層(放 7.行銷簡報 本層)，行政人員一看就知道哪個可以上傳公司後台
+        stem = os.path.join(os.path.dirname(d), b)
     return f"{stem}-分享版{ext or '.pptx'}"
 
 
@@ -419,6 +424,8 @@ def png_dir_for(pdf_path):
         return os.path.join(d, PNG_SHARE if share else PNG_PERSONAL)
     if os.path.basename(d) != "7.行銷簡報":
         return None
+    if share and file_tag(pdf_path):           # 12-10 分享版 PDF 放本層 → 圖照樣放 <版面>\分享版圖片
+        return os.path.join(d, file_tag(pdf_path), PNG_SHARE)
     out = os.path.join(d, DECK_SHARE if share else DECK_PERSONAL)
     t = file_tag(pdf_path)                     # 12-02 檔名有版面 → 再分一層(個人版\A4直式)
     return os.path.join(out, t) if t else out
@@ -495,9 +502,20 @@ def tidy_legacy(deck_dir):
             plan.append((p, os.path.join(old_root, fn)))
             continue
         stem, ext = os.path.splitext(fn)
-        if not stem.endswith("-分享版") and not stem.endswith("-個人版"):
+        if stem.endswith("-分享版"):            # 12-10 起分享版就放本層(行政人員上傳公司後台用)，不搬
+            continue
+        if not stem.endswith("-個人版"):
             stem += "-個人版"
         plan.append((p, os.path.join(deck_dir, t, stem + ext)))
+    for t in PAGE_TAG.values():                 # 12-10 以前放在 <版面>\ 裡的分享版 PPT/PDF → 搬到本層
+        td = os.path.join(deck_dir, t)
+        if not os.path.isdir(td):
+            continue
+        for fn in os.listdir(td):
+            stem, ext = os.path.splitext(fn)
+            if stem.endswith("-分享版") and ext.lower() in (".pptx", ".pdf") and not fn.startswith("~$") \
+                    and not os.path.exists(os.path.join(deck_dir, fn)):
+                plan.append((os.path.join(td, fn), os.path.join(deck_dir, fn)))
     for sub, png in ((DECK_PERSONAL, PNG_PERSONAL), (DECK_SHARE, PNG_SHARE), ("正式版", None)):
         src = os.path.join(deck_dir, sub)
         if not os.path.isdir(src):
@@ -593,13 +611,15 @@ PHOTO_PAGES = [("室內精選｜客餐廳", ("客廳", "廳堂", "餐廳廚房")
                ("室內精選｜臥室・衛浴", ("臥室", "書房", "和室", "佛堂", "衛浴", "儲藏室", "樓梯間", "其他空間"), 4),
                ("景觀・陽台", ("陽台景觀", "前後陽台", "頂樓露台", "庭院"), 3),
                ("大樓外觀・公設", (EXT_CAT, "大廳公設", "車位", "車庫", "騎樓", SHOP_CAT), 4),
-               ("周邊環境・街景", (STREET_CAT,), 4)]
+               ("周邊環境・街景", (STREET_CAT,), 4),
+               (OTHER_CAT, (OTHER_CAT,), 4)]
 # 透天・店面版的照片頁：店面先看外觀、街景
 STREET_PHOTO_PAGES = [("外觀・周邊街景", (EXT_CAT, STREET_CAT, "騎樓", "車位", "車庫"), 4),
                       ("店面・營業空間", (SHOP_CAT,), 4),
                       ("室內空間", ("客廳", "廳堂", "餐廳廚房", "臥室", "書房", "和室", "佛堂", "衛浴", "儲藏室", "樓梯間",
                                     "其他空間"), 4),
-                      ("景觀・陽台・頂樓", ("陽台景觀", "前後陽台", "頂樓露台", "庭院", "大廳公設"), 3)]
+                      ("景觀・陽台・頂樓", ("陽台景觀", "前後陽台", "頂樓露台", "庭院", "大廳公設"), 3),
+                      (OTHER_CAT, (OTHER_CAT,), 4)]
 
 
 # 店面版：外觀騎樓、營業空間排前面
@@ -607,12 +627,14 @@ SHOP_PHOTO_PAGES = [("店面外觀・騎樓", (EXT_CAT, "騎樓"), 4),
                     ("店面・營業空間", (SHOP_CAT, "辦公室"), 4),
                     ("周邊街景・商圈", (STREET_CAT, "空拍"), 4),
                     ("其他空間", ("其他空間", "衛浴", "儲藏室", "樓梯間", "大廳公設", "車位", "車庫", "頂樓露台",
-                                "客廳", "廳堂", "餐廳廚房", "臥室"), 4)]
+                                "客廳", "廳堂", "餐廳廚房", "臥室"), 4),
+                    (OTHER_CAT, (OTHER_CAT,), 4)]
 # 商辦版：大樓外觀大廳 → 辦公空間 → 景觀 → 車位街景
 OFFICE_PHOTO_PAGES = [("大樓外觀・大廳公設", (EXT_CAT, "大廳公設", "空拍"), 4),
                       ("辦公空間", ("辦公室", "其他空間", "客廳", "廳堂", "儲藏室", "衛浴"), 4),
                       ("景觀・陽台", ("陽台景觀", "前後陽台", "頂樓露台"), 3),
-                      ("車位・周邊街景", ("車位", "車庫", "騎樓", SHOP_CAT, STREET_CAT), 4)]
+                      ("車位・周邊街景", ("車位", "車庫", "騎樓", SHOP_CAT, STREET_CAT), 4),
+                      (OTHER_CAT, (OTHER_CAT,), 4)]
 
 
 def photo_pages_for(template):
@@ -622,14 +644,16 @@ def photo_pages_for(template):
 
 FACTORY_PHOTO_PAGES = [("空拍・外觀", ("空拍", EXT_CAT, STREET_CAT), 4),
                        ("廠房內部", ("廠房內部", "卸貨區"), 4),
-                       ("辦公・其他空間", ("辦公室", "其他空間", "車位", "庭院"), 4)]
+                       ("辦公・其他空間", ("辦公室", "其他空間", "車位", "庭院"), 4),
+                       (OTHER_CAT, (OTHER_CAT,), 4)]
 
 
 # 土地・農地版：沒有室內，只有空拍、現況、街景
 LAND_PHOTO_PAGES = [("空拍・基地現況", ("空拍", "基地現況", EXT_CAT, "庭院"), 4),
                     ("臨路・地界", ("臨路・道路", "地界・界樁"), 4),
                     ("地上物・水圳", ("地上物・農作物", "水圳・灌溉"), 4),
-                    ("周邊建物・環境", ("周邊建物", STREET_CAT, "其他空間"), 4)]
+                    ("周邊建物・環境", ("周邊建物", STREET_CAT, "其他空間"), 4),
+                    (OTHER_CAT, (OTHER_CAT,), 4)]
 
 
 def split_pages(n, cap):
@@ -1416,6 +1440,8 @@ def text(slide, x, y, w, h, s, size=16, bold=False, color=INK, align=PP_ALIGN.LE
     if "\n" not in str(s) and h < Pt(size) * 2.7:      # 單行字：放不下就縮小字級(A4 比螢幕窄)
         while size > 10 and _text_w(s, size) > w - Inches(0.12):
             size -= 1
+    else:                                               # 12-10 使用者：訴求重點太長超出版面 → 會換行的字也要放得下
+        size, s = _fit_block(str(s), w, h, size, spacing)
     tb = slide.shapes.add_textbox(x, y, w, h)
     tf = tb.text_frame
     tf.word_wrap = True
@@ -1551,6 +1577,27 @@ def _text_w(s, size):
     """估文字寬度(中文≈1 字寬、英數≈0.55)"""
     em = sum(1.0 if ord(c) > 0x2E80 else 0.55 for c in str(s))
     return int(Pt(size) * em)
+
+
+def _wrap_h(s, size, w, spacing=1.15):
+    """估一段字在寬 w 的框裡換行後要多高"""
+    inner = max(1, w - Inches(0.12))
+    n = sum(max(1, -(-_text_w(ln, size) // inner)) for ln in str(s).split("\n"))
+    return int(n * Pt(size) * 1.2 * spacing) + Inches(0.06)
+
+
+def _fit_block(s, w, h, size, spacing=1.15, min_size=10):
+    """12-10 使用者：訴求重點全部複製過去，有的超出版面 → 放不下先縮小字(最小 10 號)，
+    最小字還放不下才從後面截掉、加「…」。回 (字級, 文字)"""
+    if _wrap_h(s, size, w, spacing) <= h:
+        return size, s
+    while size > min_size and _wrap_h(s, size, w, spacing) > h:
+        size -= 1
+    if _wrap_h(s, size, w, spacing) > h:
+        while len(s) > 1 and _wrap_h(s + "…", size, w, spacing) > h:
+            s = s[:-1]
+        s = s.rstrip("，、。；,; \n") + "…"
+    return size, s
 
 
 class Deck:
@@ -2383,8 +2430,8 @@ def slide_market(deck, market_img, source, units=None):
     text(s, rx, y, rw, Inches(0.9), f"資料來源：{source}（提供客戶前請再查證）", 11, False, INK)
 
 
-def slide_back(deck, phones):
-    """封底：直式 LOGO＋Full Life＋公司電話(可選)"""
+def slide_back(deck, phones, show_agents=True):
+    """封底：直式 LOGO＋Full Life＋公司電話(可選)。12-11：分享版(show_agents=False)不放專案人員(以前漏了，分享版封底有自己的姓名電話)"""
     f = deck.f
     s = deck.new()
     box(s, 0, 0, SW, SH, WHITE, radius=False)
@@ -2402,7 +2449,7 @@ def slide_back(deck, phones):
         s.shapes.add_picture(fl, (REAL_W - w) // 2, _Y(Inches(4.45)), w, int(w * ih / iw))
     text(s, Inches(0.5), Inches(5.35), SW - Inches(1.0), Inches(0.7), f"{COMPANY}　{COMPANY_TEL}", 26, True, SKY_DK,
          PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in f["agents"][:3]]
+    agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in f["agents"][:3]] if show_agents else []
     if agents:
         text(s, Inches(0.5), Inches(6.05), SW - Inches(1.0), Inches(0.6), "專案人員：" + "　".join(agents), 18, True, INK,
              PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
@@ -2472,10 +2519,10 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
                 plans = hits[:3]
                 break
     plans = plan_pages(sel_paths(sel, "plan", plans))
-    cad_pdf = first(os.path.join("0.謄本", "*地籍圖*標註*.pdf")) or first(os.path.join("0.謄本", "*地籍圖*.pdf"))
+    cad_pdf = (cadastral_pdfs(roots) or [None])[0]
     cad_pages = sel_paths(sel, "cadastral", [cad_pdf] if cad_pdf else [])
-    if cad_pages:
-        cad_pdf = cad_pages[0]
+    if cad_pages:      # 量面寬深度用：選了好幾份時，用不是行銷圖的那份(行銷圖量不準)
+        cad_pdf = next((p for p in cad_pages if "_行銷" not in os.path.basename(p)), cad_pages[0])
     # 行情：使用者選的(可多份/不放)；沒選過 → 104(社區優先)、沒有才內政部；租件只用「租賃」那份
     rent = f["deal"] == "租"
     market_picks = sel_paths(sel, "market", market_default(roots, rent))
@@ -2548,7 +2595,7 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
         slide_photos(deck, title, items, note)
     market_slides(deck, f, market_picks, tmp)
     if back_cover:
-        log("製作：封底"); slide_back(deck, phones)
+        log("製作：封底"); slide_back(deck, phones, show_agents)
     unique_shape_ids(deck.prs)
     deck.prs.save(out_path)
     try:
@@ -2570,6 +2617,140 @@ def _globs(roots, *pats):
                     seen.add(k)
                     out.append(h)
     return out
+
+
+def cadastral_pdfs(roots):
+    """0.謄本 的地籍圖 PDF：標註版在前(新的在前)，再來原檔。
+    12-11 使用者：兩筆地號合成一張的標註檔叫「…_合併_標註.pdf」，以前檔名有「合併」一律略過 → 只剩原始地籍圖。
+    只略過工具的中間檔(…_合併.pdf、_temp)、合併列印、行銷圖"""
+    def ok(p):
+        b = os.path.basename(p)
+        stem = os.path.splitext(b)[0]
+        return not ("_temp" in b or "合併列印" in b or stem.endswith("_合併"))
+    mt = lambda p: os.path.getmtime(p) if os.path.exists(p) else 0
+    allp = [c for c in _globs(roots, os.path.join("0.謄本", "*地籍圖*.pdf")) if ok(c)]
+    # 順序：標註 → 行銷(地籍圖工具做的行銷圖 PDF，使用者以前就會選它) → 原檔；同類新的在前
+    marked = sorted((c for c in allp if "標註" in os.path.basename(c) and "_行銷" not in os.path.basename(c)),
+                    key=mt, reverse=True)
+    cards = sorted((c for c in allp if "_行銷" in os.path.basename(c)), key=mt, reverse=True)
+
+    # 12-11 使用者：原始檔有好幾頁 → 也可以選工具接好的「…_合併.pdf」(一張看全部，還沒標註)
+    def _pages(p):
+        try:
+            import fitz
+            with fitz.open(p) as d_:
+                return len(d_)
+        except Exception:
+            return 0
+    merged = []
+    for c in _globs(roots, os.path.join("0.謄本", "*地籍圖*_合併.pdf")):
+        src = c[:-len("_合併.pdf")] + ".pdf"
+        if "合併列印" not in os.path.basename(c) and (not os.path.exists(src) or _pages(src) > 1):
+            merged.append(c)
+    return marked + cards + merged + [c for c in allp if c not in marked and c not in cards]
+
+
+def pdf_png(pdf):
+    """PDF 第一頁 → PNG(暫存資料夾，同一份 PDF 沒改就不重轉)；圖片檔直接回傳；失敗回 None"""
+    import hashlib
+    import tempfile
+    if not pdf.lower().endswith(".pdf"):
+        return pdf
+    try:
+        h = hashlib.md5(f"{pdf}|{os.path.getmtime(pdf)}".encode("utf-8")).hexdigest()[:12]
+    except OSError:
+        return None
+    dst = os.path.join(tempfile.gettempdir(), "landreg_card_png", h, os.path.splitext(os.path.basename(pdf))[0] + ".png")
+    if not os.path.exists(dst):
+        try:
+            import fitz
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with fitz.open(pdf) as doc:
+                doc[0].get_pixmap(matrix=fitz.Matrix(4, 4)).save(dst)      # 向量圖放大 4 倍轉，不糊
+        except Exception:
+            return None
+    return dst
+
+
+def cad_files(roots):
+    """12-11 使用者：地籍圖只要一格 —— 標註、行銷、合併(原始多頁)、原始 都在裡面選一份。
+    行銷圖只存成圖片(沒有 PDF)的也列進來，放在行銷 PDF 後面"""
+    pdfs = cadastral_pdfs(roots)
+    stems = {os.path.splitext(p)[0] for p in pdfs}
+    pngs = [p for p in _globs(roots, os.path.join("0.謄本", "*_行銷*.png")) if os.path.splitext(p)[0] not in stems]
+    at = max([i + 1 for i, p in enumerate(pdfs) if "_行銷" in os.path.basename(p)] +
+             [i + 1 for i, p in enumerate(pdfs) if "標註" in os.path.basename(p)] + [0])
+    return pdfs[:at] + pngs + pdfs[at:]
+
+
+def zoning_files(roots, with_zone_png=False):
+    """「使用分區」的候選：都市計畫圖、(都市計畫使用分區)、全國土地使用分區，再加國土測繪截圖。
+    12-11 使用者：國土測繪有多筆土地時一張就全部看得到 → 也要能選"""
+    pats = [os.path.join("1.基本資料", "png", "*都市計畫圖*.png")]
+    if with_zone_png:
+        pats.append(os.path.join("1.基本資料", "png", "*都市計畫使用分區*.png"))
+    pats += [os.path.join("1.基本資料", "*全國土地使用分區*.pdf"), os.path.join("1.基本資料", "png", "*國土測繪*.png")]
+    return _globs(roots, *pats)
+
+
+def zoning_default(files):
+    """預設一份：都市計畫圖是一筆一張 → 好幾筆地號時改用國土測繪(一張看全部)；否則第一份"""
+    nlsc = [p for p in files if "國土測繪" in os.path.basename(p)]
+    city = [p for p in files if "都市計畫圖" in os.path.basename(p)]
+    if nlsc and len(city) > 1:
+        return nlsc[:1]
+    return files[:1]
+
+
+def nlzone_files(roots):
+    """國土功能分區查詢結果(附件「國土分區」：1.基本資料\\08_國土分區-*.pdf，一筆地號一份)"""
+    return _globs(roots, os.path.join("1.基本資料", "*國土分區*.pdf"), os.path.join("1.基本資料", "png", "*國土分區*.png"))
+
+
+def cad_default(files):
+    """預設：有行銷圖用行銷圖(以前「地籍與現況」有就用它)，沒有用第一份(標註優先)"""
+    return [next((p for p in files if "_行銷" in os.path.basename(p)), files[0])] if files else []
+
+
+def cad_choice(sel, roots):
+    """做簡報用：([要放的地籍圖，可多份], 要不要旁邊加航照)。12-11 使用者：各項要能多選
+    舊設定還有「地籍與現況」(card)單元(12-11 以前)：它勾著 → 用行銷圖＋航照"""
+    files = cad_files(roots)
+    old = (sel or {}).get("card")
+    if old is not None and "cad_aerial" not in (sel or {}):
+        if old.get("on", True) and any("_行銷" in os.path.basename(p) for p in files):
+            return cad_default(files), True
+    return sel_paths(sel, "cadastral", cad_default(files)), sel_on(sel, "cad_aerial")
+
+
+def card_images(roots):
+    """地籍圖工具的「行銷圖」圖片(新的在前)。工具可以只存 PDF(存成：PDF)→ 轉成 PNG(暫存資料夾)來用；
+    同名的 PNG 比 PDF 舊也用 PDF 轉的(12-11：這次行銷圖只存了 PDF，簡報說「沒有行銷圖」)"""
+    import hashlib
+    import tempfile
+    mt = lambda p: os.path.getmtime(p) if os.path.exists(p) else 0
+    pngs = _globs(roots, os.path.join("0.謄本", "*_行銷*.png"))
+    out = list(pngs)
+    for pdf in _globs(roots, os.path.join("0.謄本", "*_行銷*.pdf")):
+        twin = os.path.splitext(pdf)[0] + ".png"
+        if twin in pngs and mt(twin) >= mt(pdf):
+            continue
+        h = hashlib.md5(f"{pdf}|{mt(pdf)}".encode("utf-8")).hexdigest()[:12]
+        dst = os.path.join(tempfile.gettempdir(), "landreg_card_png", h, os.path.splitext(os.path.basename(pdf))[0] + ".png")
+        if not os.path.exists(dst):
+            try:
+                import fitz
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with fitz.open(pdf) as doc:
+                    doc[0].get_pixmap(matrix=fitz.Matrix(4, 4)).save(dst)      # 向量圖放大 4 倍轉，不糊
+            except Exception:
+                continue
+        if twin in out:
+            out.remove(twin)
+        out.append(dst)
+    src_t = lambda p: mt(p) if not p.startswith(tempfile.gettempdir()) else max(
+        (mt(q) for q in _globs(roots, os.path.join("0.謄本", os.path.splitext(os.path.basename(p))[0] + ".pdf"))), default=0)
+    return sorted(out, key=src_t, reverse=True)
 
 
 def _no_data(path):
@@ -2623,12 +2804,10 @@ def collect_sections(case_dir, exp, template, d):
     if template == "factory":
         import marketing_deck_factory as mf
         ex = mf.load_extra(case_dir)
-        cads = [c for c in _globs(roots, os.path.join("0.謄本", "*地籍圖*標註*.pdf"), os.path.join("0.謄本", "*地籍圖*.pdf"))
-                if "合併" not in os.path.basename(c) and "_temp" not in os.path.basename(c)]
-        cards = _globs(roots, os.path.join("0.謄本", "*_行銷*.png"))
-        add("card", "地籍與現況", "地籍圖工具做的「行銷圖」＋航照；沒有就用下面的地籍圖", cards, cards[:1], on=bool(cards),
-            empty="0.謄本 沒有行銷圖(到地籍圖工具按「做行銷圖」)")
-        add("cadastral", "地籍圖", "沒有行銷圖時才會用", cads, cads[:1], empty="0.謄本 沒有地籍圖謄本")
+        cads = cad_files(roots)
+        add("cadastral", "地籍圖", "標註、行銷圖(地籍圖工具做的)、合併、原始檔；可選多份，每份一頁", cads, cad_default(cads), multi=True,
+            empty="0.謄本 沒有地籍圖謄本")
+        add("cad_aerial", "地籍圖旁加航照", "地籍圖那頁右邊放航照現況（需要案件座標）", None)
         add_zcert()
         imgs = [h for h in _globs(roots, os.path.join("2.照片", "*分割*"), os.path.join("4.其他相關", "*分割*"))
                 if h.lower().endswith(IMG_EXT)]
@@ -2649,18 +2828,20 @@ def collect_sections(case_dir, exp, template, d):
         import marketing_deck_land as ml
         farm = is_farm(d)
         ex = ml.load_extra(case_dir)
-        cads = [c for c in _globs(roots, os.path.join("0.謄本", "*地籍圖*標註*.pdf"), os.path.join("0.謄本", "*地籍圖*.pdf"))
-                if "合併" not in os.path.basename(c) and "_temp" not in os.path.basename(c)]
-        cards = _globs(roots, os.path.join("0.謄本", "*_行銷*.png"))
-        add("card", "地籍與現況", "地籍圖工具做的「行銷圖」＋航照；沒有就用下面的地籍圖", cards, cards[:1], on=bool(cards),
-            empty="0.謄本 沒有行銷圖(到地籍圖工具按「做行銷圖」)")
-        add("cadastral", "地籍圖", "沒有行銷圖時才會用", cads, cads[:1], empty="0.謄本 沒有地籍圖謄本")
+        cads = cad_files(roots)
+        add("cadastral", "地籍圖", "標註、行銷圖(地籍圖工具做的)、合併、原始檔；可選多份，每份一頁", cads, cad_default(cads), multi=True,
+            empty="0.謄本 沒有地籍圖謄本")
+        add("cad_aerial", "地籍圖旁加航照", "地籍圖那頁右邊放航照現況（需要案件座標）", None)
         add_zcert()
-        zon = _globs(roots, os.path.join("1.基本資料", "png", "*都市計畫圖*.png"),
-                     os.path.join("1.基本資料", "*全國土地使用分區*.pdf"))
-        add("zoning", "使用分區", "都市計畫圖(只取地圖區)＋分區、建蔽容積", zon, zon[:1], empty="1.基本資料 沒有都市計畫截圖")
+        zon = zoning_files(roots)
+        add("zoning", "使用分區", "都市計畫圖或國土測繪(多筆地號一張看全部)，只取地圖區＋分區、建蔽容積；可選多張，每張一頁", zon,
+            zoning_default(zon), multi=True,
+            empty="1.基本資料 沒有都市計畫截圖")
+        nz = nlzone_files(roots)
+        add("nlzone", "國土分區", "國土功能分區查詢結果(附件「國土分區」)；一筆地號一份，可選多份", nz, nz[:1], multi=True,
+            empty="1.基本資料 沒有國土分區查詢結果(要的話到附件勾「國土分區」)")
         if farm:
-            add("develop", "農地資訊", "使用地類別、面積(公頃)、農舍興建條件(農牧用地才列)", None)
+            add("develop", "農地資訊", "面積(公頃)、農舍條件；都市計畫農業區列能做什麼、持有優勢", None)
         else:
             ok = bool(_num(d.get("總地坪")) and _num(d.get("容積率")))
             add("develop", "開發試算", "可建樓地板(基準容積)、每坪容積地價" + ("" if ok else "（物件編輯器要先填土地坪數、容積率）"),
@@ -2672,7 +2853,8 @@ def collect_sections(case_dir, exp, template, d):
         out[-1].update(editor=True, case_dir=case_dir, cands_optional=True, mod="land", farm=farm)
         add("location", "地理位置", "國土測繪中心電子地圖＋航照(需要案件座標)", None)
         fac = _globs(roots, os.path.join("1.基本資料", "*重要設施*.pdf"))
-        add("facility", "周邊機能", "重要設施地圖＋距離表", fac, fac[:1], empty="1.基本資料 沒有「重要設施」查詢結果")
+        add("facility", "周邊機能", "重要設施地圖＋距離表；可選多份，每份一頁", fac, fac[:1], multi=True,
+            empty="1.基本資料 沒有「重要設施」查詢結果")
         add("notes", "現況說明" if farm else "利多消息", "按「填寫」一行一點" + ("（水源、種植現況、農路）" if farm else "（重劃、交通建設、周邊建案）"),
             None, on=bool(ex.get("notes")))
         out[-1].update(editor=True, case_dir=case_dir, mod="land", farm=farm)
@@ -2689,14 +2871,15 @@ def collect_sections(case_dir, exp, template, d):
     add("location", "地理位置", "國土測繪中心電子地圖＋航照(需要案件座標)", None)
     if villa:
         fac = _globs(roots, os.path.join("1.基本資料", "*重要設施*.pdf"))
-        add("facility", "周邊機能", "重要設施地圖＋距離表", fac, fac[:1], empty="1.基本資料 沒有「重要設施」查詢結果")
-        zon = _globs(roots, os.path.join("1.基本資料", "png", "*都市計畫圖*.png"),
-                     os.path.join("1.基本資料", "png", "*都市計畫使用分區*.png"),
-                     os.path.join("1.基本資料", "*全國土地使用分區*.pdf"))    # 高雄以外只有全國土地使用分區
-        add("zoning", "使用分區", "都市計畫圖(只取地圖區)＋分區、建蔽容積", zon, zon[:1], empty="1.基本資料 沒有都市計畫截圖")
-    cads = [c for c in _globs(roots, os.path.join("0.謄本", "*地籍圖*標註*.pdf"), os.path.join("0.謄本", "*地籍圖*.pdf"))
-            if "合併" not in os.path.basename(c) and "_temp" not in os.path.basename(c)]      # 檔名自己改過的(例：425地號畫線地籍圖)也算
-    add("cadastral", "地籍圖", "地籍圖謄本(標註版優先)", cads, cads[:1], empty="0.謄本 沒有地籍圖謄本")
+        add("facility", "周邊機能", "重要設施地圖＋距離表；可選多份，每份一頁", fac, fac[:1], multi=True,
+            empty="1.基本資料 沒有「重要設施」查詢結果")
+        zon = zoning_files(roots, with_zone_png=True)    # 高雄以外只有全國土地使用分區；國土測繪多筆地號一張看全部
+        add("zoning", "使用分區", "都市計畫圖或國土測繪，只取地圖區＋分區、建蔽容積；可選多張，每張一頁", zon, zoning_default(zon),
+            multi=True,
+            empty="1.基本資料 沒有都市計畫截圖")
+    cads = cadastral_pdfs(roots)      # 檔名自己改過的(例：425地號畫線地籍圖)也算；兩筆合成一張的「_合併_標註」也算
+    add("cadastral", "地籍圖", "地籍圖謄本(標註版優先)；可選多份，每份一頁", cads, cads[:1], multi=True,
+        empty="0.謄本 沒有地籍圖謄本")
     add_zcert()
     plans =_globs(roots, os.path.join("0.謄本", "*建物測量成果圖*.pdf"))
     imgs = [h for h in _globs(roots, os.path.join("0.謄本", "*建物測量成果圖*")) if h.lower().endswith((".png", ".jpg", ".jpeg"))]
@@ -2725,6 +2908,12 @@ def _cand_label(path):
 
 def apply_saved_sections(sections, saved):
     """上次存的選擇(on、pick)套回去；存的檔案已不存在就用預設"""
+    saved = dict(saved or {})
+    if "card" in saved and "cad_aerial" not in saved:      # 12-11 以前的設定：「地籍與現況」併進「地籍圖」＋「加航照」
+        c_on = bool(saved.pop("card").get("on", True))
+        saved["cad_aerial"] = {"on": c_on, "pick": []}
+        if c_on:
+            saved.pop("cadastral", None)                      # 以前用行銷圖 → 地籍圖用預設(行銷圖)
     for sec in sections:
         sv = (saved or {}).get(sec["key"])
         if not sv:

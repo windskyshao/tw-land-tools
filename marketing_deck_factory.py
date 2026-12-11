@@ -116,9 +116,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     side = (by[M.EXT_CAT] or by[M.STREET_CAT] or by["空拍"] or [cover])[0]
     roots = [r for r in (case_dir, exp) if r]
     ll = _coords(M, case_dir, base_dir, d)
-    cads = M.sel_paths(sel, "cadastral", [c for c in M._globs(roots, os.path.join("0.謄本", "*地籍圖*標註*.pdf"),
-                                                              os.path.join("0.謄本", "*地籍圖*.pdf"))][:1])
-    cards = M.sel_paths(sel, "card", M._globs(roots, os.path.join("0.謄本", "*_行銷*.png"))[:1])
+    cad_srcs, cad_aerial = M.cad_choice(sel, roots)
+    cads = [p for p in M.cadastral_pdfs(roots) if "_行銷" not in os.path.basename(p)][:1]   # 量面寬深度用(行銷圖量不準)
     # 面寬深度：物件編輯器優先，沒填用地籍圖量
     f["dims_show"] = f["dims"]
     if not f["dims_show"] and cads:
@@ -131,11 +130,13 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     phones = M.lookup_phones(f["agents"], base_dir)
     M.log(f"製作：封面（工業版・{_kind(f)}）"); cover_slide(M, deck, C, f, cover, ll, phones, show_agents)
     M.log("製作：基本資訊"); basics(M, deck, C, f, d, side, ll)
-    if cards:
-        M.log("製作：地籍與現況"); card_slide(M, deck, C, f, cards[0], ll)
-    else:
-        for src in cads:
-            M.log("製作：地籍圖"); M.slide_cadastral(deck, src)
+    for cad_src in cad_srcs:                     # 12-11 使用者：地籍圖一格(可多選，每份一頁)＋「加航照」另外勾
+        png = M.pdf_png(cad_src) if (cad_aerial or not cad_src.lower().endswith(".pdf")) else None
+        if png:
+            M.log("製作：地籍圖" + ("＋航照" if cad_aerial and ll else ""))
+            card_slide(M, deck, C, f, png, ll if cad_aerial else None)
+        else:
+            M.log("製作：地籍圖"); M.slide_cadastral(deck, cad_src)
     for src in M.sel_paths(sel, "zcert", M.zcert_files(roots)):
         M.log("製作：土地使用分區證明"); M.slide_zcert(deck, src)
     if M.sel_on(sel, "split") and extra.get("split"):
@@ -288,8 +289,11 @@ def basics(M, deck, C, f, d, photo, ll):
     x1 = x0 + w0 + Inches(0.25)
     w1 = M.SW - x1 - Inches(0.5)
     n = max(1, math.ceil(len(rows) / 2))
-    pts = (f.get("points") or [])[:3]
-    box_h = Inches(1.35) if pts else 0
+    pts = (f.get("points") or [])[:4]
+    # 12-10 使用者：訴求重點全部複製過去，有的超出版面 → 框依內容長高(最高 2.3 吋，上面資料卡跟著縮)；
+    #   再放不下由 M.text 縮小字、最後截斷加「…」
+    box_h = min(Inches(2.3), max(Inches(1.0), M._wrap_h("\n".join("• " + p for p in pts), 14, w1 - Inches(0.24))
+                                 + Inches(0.16))) if pts else 0
     gap = Inches(0.1)
     ch = min(Inches(1.0), (h0 - box_h - gap * n) // n)
     cw = (w1 - gap) // 2

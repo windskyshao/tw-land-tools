@@ -93,11 +93,34 @@ def _km(a, b, c, d):
     return 2 * r * math.asin(math.sqrt(h))
 
 
-def pick_news(items, lat=None, lng=None, city="", area="", max_km=6.0, limit=4):
-    """新聞清單 → 跟這個物件有關的重大建設新聞(新到舊)。
-    條件：分類是重大建設/產業設廠/都更；同縣市；而且(有座標的離物件 max_km 公里內，或標題/地點寫到同一個區)"""
+_ROUGH_PREC = ("區約略",)        # 新聞位置只知道「在哪一區」→ 座標是那一區的中心點，算距離沒意義
+
+
+def _topic_key(title):
+    """同一件事的判斷用：拿掉縣市/區名、標點後的標題"""
+    t = re.sub(r"[臺台]?[一-鿿]{1,2}[市縣]|[一-鿿]{1,3}區", "", title or "")
+    return re.sub(r"[^一-鿿A-Za-z0-9]", "", t)
+
+
+def _same_topic(a, b):
+    """兩則標題有 5 個字以上一模一樣(例：「捷運小港林園線」)→ 同一件事"""
+    import difflib
+    a, b = _topic_key(a), _topic_key(b)
+    m = difflib.SequenceMatcher(None, a, b).find_longest_match(0, len(a), 0, len(b))
+    return m.size >= 5
+
+
+def pick_news(items, lat=None, lng=None, city="", area="", max_km=3.0, limit=4):
+    """新聞清單 → 跟這個物件有關的重大建設新聞(近的優先，再看新舊)。
+    條件：分類是重大建設/產業設廠/都更；同縣市；而且
+      ・位置精確(地號/路/約略地點)：離物件 max_km 公里內 → 附 _km(公里)
+      ・位置只到「區」(座標是區中心)：跟物件同一區才算 → _same_area
+      ・標題/地點/摘要寫到物件那一區 → _same_area
+    12-11 使用者：大寮的案子帶進小港的新聞(小港區中心離物件剛好 6 公里)→ 區中心不能拿來算距離。
+    同一件事好幾則(捷運小港林園線 ×3)只留最近/最新的一則"""
     norm = lambda s: (s or "").replace("台", "臺")
     city, area = norm(city), norm(area)
+    short = area[:-1] if len(area) >= 3 else area            # 「仁武區」→ 標題常只寫「仁武」
     out = []
     for it in items or []:
         if it.get("cat") not in NEWS_CATS:
@@ -105,23 +128,39 @@ def pick_news(items, lat=None, lng=None, city="", area="", max_km=6.0, limit=4):
         if city and norm(it.get("county")) and norm(it.get("county")) != city:
             continue
         text = norm(it.get("place", "") + it.get("title", "") + it.get("sum", ""))
-        near = False
-        if lat is not None and lng is not None:
-            for loc in it.get("locs") or []:
-                try:
-                    if _km(float(lat), float(lng), float(loc["lat"]), float(loc["lng"])) <= max_km:
-                        near = True
-                        break
-                except Exception:
-                    pass
-        if area and area in text:
-            near = True
-        if area and len(area) >= 3 and area[:-1] in text:        # 「仁武區」→ 標題常只寫「仁武」
-            near = True
-        if near:
-            out.append(it)
+        km, same = None, bool(area and (area in text or (short and short in text)))
+        if city and not norm(it.get("county")) and not same:
+            continue        # 12-11：沒標縣市的(外國新聞「美國」被定位到高雄市區)不靠座標收，要寫到這一區才算
+        for loc in it.get("locs") or []:
+            try:
+                if loc.get("prec") in _ROUGH_PREC:
+                    if area and area in norm(loc.get("label")):
+                        same = True
+                    continue
+                if lat is None or lng is None:
+                    continue
+                d = _km(float(lat), float(lng), float(loc["lat"]), float(loc["lng"]))
+                if d <= max_km and (km is None or d < km):
+                    km = d
+            except Exception:
+                pass
+        if km is None and not same:
+            continue
+        out.append(dict(it, _km=km, _same_area=area if same else ""))
     out.sort(key=lambda x: x.get("dt", ""), reverse=True)
-    return out[:limit]
+    out.sort(key=lambda x: x["_km"] if x["_km"] is not None else max_km + 1)   # 有距離的近到遠，同區的接後面(各自新到舊)
+    kept = []
+    for it in out:
+        if not any(_same_topic(it.get("title"), k.get("title")) for k in kept):
+            kept.append(it)
+    return kept[:limit]
+
+
+def where_text(it):
+    """「約 1.8 公里」／「同在大寮區」"""
+    if it.get("_km") is not None:
+        return f"約 {it['_km']:.1f} 公里"
+    return f"同在{it['_same_area']}" if it.get("_same_area") else ""
 
 
 def news_facts(lat, lng, city, area, base="https://map.windsky-sky.com", timeout=20):
@@ -132,9 +171,18 @@ def news_facts(lat, lng, city, area, base="https://map.windsky-sky.com", timeout
     except Exception:
         return [], ""
     got = pick_news(items, lat, lng, city, area)
-    lines = [f"{(it.get('dt') or '')[:10]}【{it.get('src', '')}】{it.get('title', '')}"
+    lines = [f"{(it.get('dt') or '')[:10]}【{it.get('src', '')}】{it.get('title', '')}（距物件：{where_text(it)}）"
              + (f"：{it['sum']}" if it.get("sum") else "") for it in got]
-    return lines, ("阿生地圖房產新聞（近期重大建設／產業設廠／都更，同縣市且在附近或寫到同一區）" if lines else "")
+    return lines, ("阿生地圖房產新聞（近期重大建設／產業設廠／都更：3 公里內，或跟物件同一區）" if lines else "")
+
+
+def news_titles(lines):
+    """news_facts 的句子 → 給完成視窗列的短標題(標題＋距離，不含日期、摘要)"""
+    out = []
+    for ln in lines:
+        m = re.match(r"\S*?【[^】]*】(.*?（距物件：[^）]*）)", ln)
+        out.append(m.group(1) if m else ln[:60])
+    return out
 
 
 def facts_block(sections):

@@ -800,6 +800,10 @@ def create_combined_pdf(png_files, identifiers, pdf_dir):
         print(f"將 PNG 轉成 PDF 時發生錯誤: {e}", flush=True)
 
 def countdown(duration):
+    # 12-07：背景跑(LAND_HEADLESS=1，連續模式/網頁版)沒有人會手動調整畫面 → 只等 3 秒讓地圖載完。
+    #   以前每筆地號倒數兩次 10 秒，5 筆地號的案件在較慢的電腦超過 360 秒被中止
+    if os.environ.get("LAND_HEADLESS") == "1":
+        duration = min(duration, 3)
     for i in range(duration, 0, -1):
         # 使用 print 將倒數數字輸出到 stdout
         print(f"倒數：{i} 秒", flush=True)  # 將數字轉換為字串

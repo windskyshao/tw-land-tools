@@ -311,6 +311,21 @@ def save_popup_coordinates(x, y):
         print(f"[錯誤] 儲存座標失敗: {e}", flush=True)
         return False
 
+def pass_https_warning():
+    """新版 Chrome 對只有 http 的 V523 會先擋「這個網站不支援安全連線」→ 自動按「繼續造訪網站」(12-07)。
+    啟動參數已關掉這個功能，這裡是保險(使用者 Chrome 設定開了「一律使用安全連線」時)"""
+    try:
+        btn = driver.find_elements(By.ID, "proceed-button")
+        if btn:
+            print("  Chrome 顯示「這個網站不支援安全連線」→ 自動按「繼續造訪網站」", flush=True)
+            btn[0].click()
+            time.sleep(1.5)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def handle_google_security_popup():
     """智慧型處理 Google 安全彈窗"""
     import pyautogui
@@ -448,6 +463,7 @@ def login():
         try:
             print(f"正在連線到 V523 網站... (嘗試 {attempt + 1}/{max_retries})", flush=True)
             driver.get("http://www.v523.com.tw/")
+            pass_https_warning()
             print("✓ 網站載入成功", flush=True)
             # 🔥 DPI 自動修正（只在 DPI 不同步時動作，正常 PC 無影響）
             verify_and_fix_chrome_window(driver)
@@ -536,6 +552,7 @@ def open_query_page():
     """
     # 🔥 導航到地籍查詢頁面（避免停留在登入後的首頁誤觸廣告）
     driver.get("http://www.v523.com.tw/landform-new/index.jsp")
+    pass_https_warning()
     print("✓ 已導航到地籍分區頁面", flush=True)
 
     # 🔥 智慧型處理 Google 安全彈窗

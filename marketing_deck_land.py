@@ -60,9 +60,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     side = (by["空拍"] or by["基地現況"] or by[M.EXT_CAT] or by[M.STREET_CAT] or [cover])[0]
     roots = [r for r in (case_dir, exp) if r]
     ll = mf._coords(M, case_dir, base_dir, d)
-    cads = M.sel_paths(sel, "cadastral", [c for c in M._globs(roots, os.path.join("0.謄本", "*地籍圖*標註*.pdf"),
-                                                              os.path.join("0.謄本", "*地籍圖*.pdf"))][:1])
-    cards = M.sel_paths(sel, "card", M._globs(roots, os.path.join("0.謄本", "*_行銷*.png"))[:1])
+    cad_srcs, cad_aerial = M.cad_choice(sel, roots)
+    cads = [p for p in M.cadastral_pdfs(roots) if "_行銷" not in os.path.basename(p)][:1]   # 量面寬深度用(行銷圖量不準)
     f["dims_show"] = f["dims"]
     if not f["dims_show"] and cads:
         try:
@@ -75,17 +74,20 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     phones = M.lookup_phones(f["agents"], base_dir)
     M.log(f"製作：封面（{kind}）"); cover_slide(M, deck, C, f, cover, ll, phones, show_agents, kind)
     M.log("製作：基本資訊"); basics(M, deck, C, f, d, side, ll, kind)
-    if cards:
-        M.log("製作：地籍與現況"); mf.card_slide(M, deck, C, f, cards[0], ll)
-    else:
-        for src in cads:
-            M.log("製作：地籍圖"); M.slide_cadastral(deck, src)
+    for cad_src in cad_srcs:                     # 12-11 使用者：地籍圖一格(可多選，每份一頁)＋「加航照」另外勾
+        png = M.pdf_png(cad_src) if (cad_aerial or not cad_src.lower().endswith(".pdf")) else None
+        if png:
+            M.log("製作：地籍圖" + ("＋航照" if cad_aerial and ll else ""))
+            mf.card_slide(M, deck, C, f, png, ll if cad_aerial else None)
+        else:
+            M.log("製作：地籍圖"); M.slide_cadastral(deck, cad_src)
     for src in M.sel_paths(sel, "zcert", M.zcert_files(roots)):
         M.log("製作：土地使用分區證明"); M.slide_zcert(deck, src)
-    zon =M.sel_paths(sel, "zoning", M._globs(roots, os.path.join("1.基本資料", "png", "*都市計畫圖*.png"),
-                                              os.path.join("1.基本資料", "*全國土地使用分區*.pdf"))[:1])
+    zon = M.sel_paths(sel, "zoning", M.zoning_default(M.zoning_files(roots)))
     for src in zon:
         M.log("製作：使用分區"); ms.zoning(M, deck, C, f, src)
+    for src in M.sel_paths(sel, "nlzone", M.nlzone_files(roots)[:1]):      # 12-11 使用者：多一項「國土分區」
+        M.log("製作：國土分區"); ms.nlzone(M, deck, C, f, src)
     if M.sel_on(sel, "develop"):
         if farm:
             M.log("製作：農地資訊"); farm_slide(M, deck, C, f, d)
@@ -329,8 +331,11 @@ def basics(M, deck, C, f, d, photo, ll, kind):
     rows = _stats(M, f, d, kind == "農地")[:8]
     x1 = x0 + w0 + Inches(0.25)
     w1 = M.SW - x1 - Inches(0.5)
-    pts = (f.get("points") or [])[:3]
-    box_h = Inches(1.35) if pts else 0
+    pts = (f.get("points") or [])[:4]
+    # 12-10 使用者：訴求重點全部複製過去，有的超出版面 → 框依內容長高(最高 2.3 吋，上面資料卡跟著縮)；
+    #   再放不下由 M.text 縮小字、最後截斷加「…」
+    box_h = min(Inches(2.3), max(Inches(1.0), M._wrap_h("\n".join("• " + p for p in pts), 14, w1 - Inches(0.24))
+                                 + Inches(0.16))) if pts else 0
     gap = Inches(0.1)
     # 長的(地段地號、公告現值、面積)整列，短的兩欄
     wide = [r for r in rows if len(r[1]) > 12]
@@ -414,42 +419,139 @@ def develop_slide(M, deck, C, f, d):
 
 
 # ---------------------------------------------------------------- 農地資訊：使用地類別、面積(公頃)、農舍興建條件
+# 12-10 使用者：都市計畫農業區那頁只有一句「請洽專案人員」太弱 → 補上能做什麼、農舍能蓋多少、持有與交易優勢
+#   依據(115-12-10 查證)：都市計畫法高雄市施行細則(115.6.1 修正)附表一 十一、農業區；農業發展條例第 3 條第 10、11 款
+#   (都市計畫農業區屬「農業用地」但不是「耕地」，內政部 92 年函釋)、第 37 條(不課徵土地增值稅)；土地稅法第 22 條(課田賦)；
+#   農業用地興建農舍辦法(農民、無自用住宅、戶籍與土地同縣市且滿 2 年、面積 ≥ 0.25 公頃)
+KH_FARM_DO = ("農業生產、農業產銷必要設施（資材室、溫室、集貨場…，建蔽率 60%）",
+              "農舍：4 層／14 米以內，建築面積 ≤ 土地 10%，總樓地板 ≤ 660 ㎡，離道路境界線 ≥ 8 米",
+              "休閒農業設施（建蔽率 20%）、結合農業經營的綠能設施",
+              "經核准可設長照／幼兒園、加油站、運動場館等（各限 0.3 公頃內）")
+URBAN_FARM_DO = ("農業生產、農業產銷必要設施（資材室、溫室、集貨場…）",
+                 "農舍（高度、樓地板面積依當地都市計畫施行細則）",
+                 "休閒農業設施、結合農業經營的綠能設施（須經核准）")
+URBAN_FARM_PLUS = ("屬「農業用地」但不是「耕地」：分割不受耕地每人 0.25 公頃的限制（已套繪農舍的除外）",
+                   "作農業使用：移轉可申請不課徵土地增值稅（須取得農業使用證明）；地價稅改課田賦（目前停徵）")
+FARM_HOUSE_WHO = "申請人須為農民、無自用住宅，戶籍與土地在同一縣市且都滿 2 年"
+KH_HOUSE_M2 = 660            # 高雄市都市計畫農業區農舍總樓地板上限
+
+
+def _city(d):
+    import re
+    m = re.match(r"\s*([臺台]?\S{2}[市縣])", str(d.get("土地標示") or ""))
+    return m.group(1).replace("台", "臺") if m else ""
+
+
+def _is_urban_farm(f, d):
+    return "農業區" in f'{d.get("都市土地使用分區", "")} {f.get("zone", "")}' and not _is_farmland(f, d)
+
+
+def _lines_h(M, s, w, size):
+    """估一段字要幾行高：中文字約 1 字寬＝字級，英數約半個字寬"""
+    from pptx.util import Pt
+    per = max(1.0, (w - Pt(size) * 1.5) / Pt(size))
+    n = 0
+    for p in str(s).split("\n"):
+        units = sum(0.55 if ord(ch) < 0x2E80 else 1.0 for ch in p)
+        n += max(1, -(-int(units * 100) // int(per * 100)))
+    return Pt(size) * 1.25 * n
+
+
+def _bullets(M, s, C, x, y, w, items, size=14, color=None, draw=True):
+    for t in items:
+        h = _lines_h(M, "• " + t, w, size)
+        if draw:
+            M.text(s, x, y, w, h + Pt_(6), "• " + t, size, True, color or C["ink"], spacing=1.0)
+        y += h + Pt_(5)
+    return y
+
+
+def Pt_(n):
+    from pptx.util import Pt
+    return Pt(n)
+
+
 def farm_slide(M, deck, C, f, d):
     from pptx.util import Inches
     from pptx.enum.text import MSO_ANCHOR
     s = deck.new("農地資訊")
     land = M._num(f.get("land"))
-    ha = land * PING_M2 / 10000 if land else 0
+    m2 = land * PING_M2 if land else 0
+    ha = m2 / 10000
+    urban = _is_urban_farm(f, d)
+    kh = urban and _city(d) == "高雄市"
+    zone = ("都市計畫農業區" if urban else
+            str(d.get("非都市土地使用地類別") or "").replace("(空白) / (空白)", "").strip() or mf._zone(f, d))
+    rows = [("使用分區" if urban else "使用地類別", zone),
+            ("土地面積", f"{land:g} 坪（約 {ha:.3f} 公頃、{m2:,.0f} ㎡）" if land else ""),
+            ("臨路寬度", f.get("road_w", "")), ("面寬／深度", f.get("dims_show") or "")]
+    if kh and land:
+        if ha >= 0.25:
+            a = m2 * 0.10
+            rows.append(("農舍可建（上限估算）",
+                         f"建築面積 ≤ {a:,.0f} ㎡（約 {a / PING_M2:,.0f} 坪）・總樓地板 ≤ {min(KH_HOUSE_M2, a * 4):,.0f} ㎡"))
+        else:
+            rows.append(("農舍", "面積未達 0.25 公頃，不能單獨申請農舍"))
+    rows = [r for r in rows if r[1]]
     x0, y0 = Inches(0.5), Inches(1.3)
     lw = Inches(5.4)
-    rows = [("使用地類別", str(d.get("非都市土地使用地類別") or "").replace("(空白) / (空白)", "").strip() or mf._zone(f, d)),
-            ("土地面積", f"{land:g} 坪（約 {ha:.3f} 公頃、{land * PING_M2:,.0f} ㎡）" if land else ""),
-            ("臨路寬度", f.get("road_w", "")), ("面寬／深度", f.get("dims_show") or "")]
+    gap = Inches(0.12)
+    ch = min(Inches(0.95), int((M.FOOTER_Y - y0 - Inches(0.25) - gap * (len(rows) - 1)) / max(1, len(rows))))
     y = y0
-    for k, v in [r for r in rows if r[1]]:
-        M.box(s, x0, y, lw, Inches(0.95), C["white"], C["line"], radius=False)
-        M.box(s, x0, y, Inches(0.08), Inches(0.95), C["main"], radius=False)
-        M.text(s, x0 + Inches(0.2), y + Inches(0.05), lw - Inches(0.3), Inches(0.32), k, 13, True, C["ink2"])
-        M.text(s, x0 + Inches(0.2), y + Inches(0.38), lw - Inches(0.3), Inches(0.5), v, 17 if len(v) <= 20 else 13, True, C["ink"],
-               anchor=MSO_ANCHOR.MIDDLE)
-        y += Inches(1.07)
+    for k, v in rows:
+        M.box(s, x0, y, lw, ch, C["white"], C["line"], radius=False)
+        M.box(s, x0, y, Inches(0.08), ch, C["main"], radius=False)
+        M.text(s, x0 + Inches(0.2), y + Inches(0.04), lw - Inches(0.3), Inches(0.3), k, 13, True, C["ink2"])
+        M.text(s, x0 + Inches(0.2), y + Inches(0.34), lw - Inches(0.3), ch - Inches(0.38), v,
+               17 if len(v) <= 20 else 13, True, C["ink"], anchor=MSO_ANCHOR.MIDDLE)
+        y += ch + gap
     x = x0 + lw + Inches(0.3)
     w = M.SW - x - Inches(0.5)
     h = M.FOOTER_Y - y0 - Inches(0.25)
     M.box(s, x, y0, w, h, C["panel"], C["line"], radius=False)
+    ix, iw = x + Inches(0.25), w - Inches(0.5)
     if _is_farmland(f, d):
-        M.text(s, x + Inches(0.25), y0 + Inches(0.12), w - Inches(0.5), Inches(0.45), "農舍興建條件（一般規定）", 20, True, C["dark"])
+        M.text(s, ix, y0 + Inches(0.12), iw, Inches(0.45), "農舍興建條件（一般規定）", 20, True, C["dark"])
         ok = ha >= 0.25
-        M.text(s, x + Inches(0.25), y0 + Inches(0.62), w - Inches(0.5), Inches(0.45),
+        M.text(s, ix, y0 + Inches(0.62), iw, Inches(0.45),
                ("✓ 本筆面積已達 0.25 公頃" if ok else "✗ 本筆面積未達 0.25 公頃，不能單獨申請農舍") if land else "",
                16, True, C["main"] if ok else C["red"])
-        M.text(s, x + Inches(0.25), y0 + Inches(1.15), w - Inches(0.5), h - Inches(1.9), "\n".join("• " + v for v in FARM_HOUSE),
+        M.text(s, ix, y0 + Inches(1.15), iw, h - Inches(1.9), "\n".join("• " + v for v in FARM_HOUSE),
                16, True, C["ink"], spacing=1.15)
-        M.text(s, x + Inches(0.25), y0 + h - Inches(0.7), w - Inches(0.5), Inches(0.6),
+        M.text(s, ix, y0 + h - Inches(0.7), iw, Inches(0.6),
                "依農業用地興建農舍辦法，實際以申請人資格與主管機關審查為準。", 12, True, C["ink2"], anchor=MSO_ANCHOR.MIDDLE)
+    elif urban:
+        def lay(size, draw):
+            yy = y0 + Inches(0.12)
+            if draw:
+                M.text(s, ix, yy, iw, Inches(0.45), "都市計畫農業區：能做什麼", 20, True, C["dark"])
+            yy += Inches(0.5)
+            if land:
+                ok = ha >= 0.25
+                if draw:
+                    M.text(s, ix, yy, iw, Inches(0.4),
+                           f"✓ 本筆約 {ha:.3f} 公頃，已達申請農舍的 0.25 公頃門檻" if ok else
+                           f"✗ 本筆約 {ha:.3f} 公頃，未達 0.25 公頃，不能單獨申請農舍", size + 2, True,
+                           C["main"] if ok else C["red"])
+                yy += Inches(0.42)
+            for head, items in (("可以做" + ("（高雄市規定）" if kh else ""), KH_FARM_DO if kh else URBAN_FARM_DO),
+                                ("持有與交易優勢", URBAN_FARM_PLUS), ("誰能申請農舍", (FARM_HOUSE_WHO,))):
+                yy += Inches(0.06)
+                if draw:
+                    M.text(s, ix, yy, iw, Inches(0.34), head, size + 2, True, C["dark"])
+                yy += Inches(0.36)
+                yy = _bullets(M, s, C, ix, yy, iw, items, size, draw=draw)
+            return yy
+        size = 13
+        while size > 10 and lay(size, False) > y0 + h - Inches(0.6):     # 放不下就縮小字(A4 直式比較窄)
+            size -= 1
+        lay(size, True)
+        src = ("依都市計畫法高雄市施行細則（115.6.1 修正）" if kh else f"依{_city(d) or '當地'}都市計畫施行細則") + \
+              "、農業發展條例、農業用地興建農舍辦法整理；實際以主管機關審查為準。"
+        M.text(s, ix, y0 + h - Inches(0.55), iw, Inches(0.5), src, 11, True, C["ink2"], anchor=MSO_ANCHOR.MIDDLE)
     else:
-        M.text(s, x + Inches(0.25), y0 + Inches(0.12), w - Inches(0.5), Inches(0.45), "使用說明", 20, True, C["dark"])
-        M.text(s, x + Inches(0.25), y0 + Inches(0.7), w - Inches(0.5), h - Inches(1.0),
+        M.text(s, ix, y0 + Inches(0.12), iw, Inches(0.45), "使用說明", 20, True, C["dark"])
+        M.text(s, ix, y0 + Inches(0.7), iw, h - Inches(1.0),
                "此筆不是非都市「農牧用地」，可作的用途與興建條件請洽專案人員確認。", 16, True, C["ink"])
 
 

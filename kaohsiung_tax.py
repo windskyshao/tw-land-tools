@@ -2171,6 +2171,7 @@ def show_skip_popup(title, message):
         root.title(title)
         root.configure(bg="white")
         root.attributes("-topmost", True)
+        root.after(600, lambda: root.attributes("-topmost", False))   # 12-11：一出現頂到前面，之後不一直擋別的程式
         root.resizable(False, False)
 
         frm = tk.Frame(root, padx=28, pady=22, bg="white")
