@@ -230,6 +230,19 @@ def rebuild_share(personal, share, tag="簡報", base_dir="", say=print):
     return True
 
 
+def _progress(title, subtitle):
+    """12-14 使用者：做的時候要有進度畫面 → 有 tk 主視窗就跳 deal_ui 的進度視窗；沒有(命令列)回 None"""
+    try:
+        import tkinter
+        r = tkinter._default_root
+        if not r:
+            return None
+        import deal_ui
+        return deal_ui.Progress(r, title, subtitle, foot="做好這個視窗會自己關掉，接著繼續")
+    except Exception:
+        return None
+
+
 def _tk_pump():
     try:
         import tkinter
@@ -273,13 +286,21 @@ def gate(folders, what, choice, say=print, pump=None, base_dir=""):
                 except Exception as e:
                     q.append(f"[警告] {t}：分享版沒重做成功（{e}）")
             done.append(1)
+        prog = _progress("🎞 重做分享版中", f"照改過的個人版重做 {tags} 的分享版（約半分鐘）")
         th = threading.Thread(target=work, daemon=True)
         th.start()
-        while th.is_alive() or q:
-            while q:
-                say(q.pop(0))
-            (pump or _tk_pump)()
-            time.sleep(0.1)
+        try:
+            while th.is_alive() or q:
+                while q:
+                    t = q.pop(0)
+                    say(t)
+                    if prog:
+                        prog.step(str(t).splitlines()[0])
+                (pump or _tk_pump)()
+                time.sleep(0.1)
+        finally:
+            if prog:
+                prog.close()
         return True
     if idx == 1:
         for _t, _p, sh in items:

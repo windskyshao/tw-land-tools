@@ -966,6 +966,30 @@ def format_address(address):
 
     return address.strip()
 
+def _pump_progress(title, subtitle):
+    """12-14 使用者：按了沒有進度畫面以為沒按到 → 原地做(不換執行緒)的長動作也跳進度視窗。
+    回 (step(文字), close())；step 會順便讓畫面動一下"""
+    w = None
+    try:
+        import deal_ui
+        w = deal_ui.Progress(root, title, subtitle, foot="處理好會接著做下一步，這個視窗會自己關掉")
+    except Exception:
+        w = None
+
+    def step(text):
+        if w is not None:
+            w.step(text)
+            try:
+                w.top.update()
+            except Exception:
+                pass
+
+    def close():
+        if w is not None:
+            w.close()
+    return step, close
+
+
 def export_archive(force_reset=False):
     """匯出封存資料夾（智慧模式）
 
@@ -1238,19 +1262,23 @@ def export_archive(force_reset=False):
                                     return False, "未知錯誤"
 
                                 deleted_successfully = []
+                                _pstep, _pclose = _pump_progress("🗂 整理舊的匯出中", f"舊的匯出 {len(old_archives_to_delete)} 個：先拿回新檔案，再丟進回收筒")
                                 for old_path in old_archives_to_delete:
                                     basename = os.path.basename(old_path)
                                     update_message(f"[處理] 正在刪除：{basename}")
+                                    _pstep(f"比對舊的匯出：{basename}")
                                     # 舊的匯出資料夾先把這裡沒有或比較新的檔案拿回來(同事加的不會跟著丟進回收筒)
                                     if os.path.isdir(old_path):
                                         try:
                                             import case_export
                                             _pp, _pl = case_export.compare(source_folder, old_path)
                                             if _pl:
-                                                _n, _e = case_export.copy_files(old_path, source_folder, _pl)
+                                                _n, _e = case_export.copy_files(old_path, source_folder, _pl,
+                                                                                on_file=lambda i, t, r: _pstep(f"拿回 {r}（{i + 1}/{t}）"))
                                                 update_message(f"[拿回] 舊匯出裡有 {_n} 個檔案這裡沒有或比較新，已先拿回來")
                                         except Exception as _ex:
                                             update_message(f"[警告] 舊匯出拿回檔案失敗：{_ex}")
+                                    _pstep(f"丟進回收筒：{basename}")
                                     success, msg = safe_send_to_trash(old_path, max_retries=3)
 
                                     if success:
@@ -1264,7 +1292,9 @@ def export_archive(force_reset=False):
                                 # 等待檔案系統完成操作（特別是 Dropbox 同步）
                                 if deleted_successfully:
                                     update_message("[等待] 等待檔案系統同步...")
+                                    _pstep("等檔案系統（Dropbox）同步")
                                     time.sleep(2.0)
+                                _pclose()
 
                                 # 記錄已刪除的路徑，避免後續重複處理
                                 export_settings['deleted_archives'] = deleted_successfully
@@ -1371,19 +1401,23 @@ def export_archive(force_reset=False):
                                 return False, "未知錯誤"
 
                             deleted_successfully = []
+                            _pstep, _pclose = _pump_progress("🗂 整理舊的匯出中", f"舊的匯出 {len(old_archives_to_delete)} 個：先拿回新檔案，再丟進回收筒")
                             for old_path in old_archives_to_delete:
                                 basename = os.path.basename(old_path)
                                 update_message(f"[處理] 正在刪除：{basename}")
+                                _pstep(f"比對舊的匯出：{basename}")
                                 # 舊的匯出資料夾先把這裡沒有或比較新的檔案拿回來(同事加的不會跟著丟進回收筒)
                                 if os.path.isdir(old_path):
                                     try:
                                         import case_export
                                         _pp, _pl = case_export.compare(source_folder, old_path)
                                         if _pl:
-                                            _n, _e = case_export.copy_files(old_path, source_folder, _pl)
+                                            _n, _e = case_export.copy_files(old_path, source_folder, _pl,
+                                                                            on_file=lambda i, t, r: _pstep(f"拿回 {r}（{i + 1}/{t}）"))
                                             update_message(f"[拿回] 舊匯出裡有 {_n} 個檔案這裡沒有或比較新，已先拿回來")
                                     except Exception as _ex:
                                         update_message(f"[警告] 舊匯出拿回檔案失敗：{_ex}")
+                                _pstep(f"丟進回收筒：{basename}")
                                 success, msg = safe_send_to_trash(old_path, max_retries=3)
 
                                 if success:
@@ -1395,7 +1429,9 @@ def export_archive(force_reset=False):
 
                             if deleted_successfully:
                                 update_message("[等待] 等待檔案系統同步...")
+                                _pstep("等檔案系統（Dropbox）同步")
                                 time.sleep(2.0)
+                            _pclose()
 
                             export_settings['deleted_archives'] = deleted_successfully
                         else:
@@ -9744,7 +9780,21 @@ def open_data_editor():
         if fn is None:
             show_large_message("提示", "此版本尚未支援雲端通訊錄更新。")
             return
-        ok, msg = fn()
+        # 12-14 使用者：按了沒有進度畫面、整個編輯器卡住(雲端剛睡醒要等約一分鐘) → 背景下載＋進度視窗
+        import deal_ui
+
+        def work(say):
+            say("連到雲端下載最新通訊錄（雲端剛睡醒的話要等約一分鐘）")
+            return fn()
+
+        def done(res, err):
+            ok, msg = res if res else (False, str(err))
+            _after_update_contacts(ok, msg)
+        if not deal_ui.run_bg(contacts_sync_row.winfo_toplevel(), "🔄 更新通訊錄中", "從雲端下載公司最新的通訊錄",
+                              work, done, key="contacts_download"):
+            update_message("🔄 通訊錄還在下載，請稍等")
+
+    def _after_update_contacts(ok, msg):
         if ok:
             _refresh_agent_dropdowns()
             try:
@@ -9986,8 +10036,17 @@ def open_data_editor():
             if not show_large_yesno("上傳通訊錄",
                                     "確定把『本機的通訊錄』上傳到雲端、覆蓋大家的版本嗎？" + _warn):
                 return
-            ok, msg = fn()
-            show_large_message("上傳通訊錄", ("OK " if ok else "失敗：") + msg)
+            import deal_ui                    # 12-14：上傳時編輯器不卡、有進度視窗
+
+            def work(say):
+                say("把本機的通訊錄上傳到雲端")
+                return fn()
+
+            def done(res, err):
+                ok, msg = res if res else (False, str(err))
+                show_large_message("上傳通訊錄", ("OK " if ok else "失敗：") + msg)
+            deal_ui.run_bg(contacts_sync_row.winfo_toplevel(), "⬆ 上傳通訊錄中", "覆蓋雲端上大家的版本",
+                           work, done, key="contacts_upload")
             if ok:
                 _th.Thread(target=_roster_diff_bg, daemon=True).start()
         tk.Button(contacts_sync_row, text="⬆️ 上傳通訊錄(管理者)", command=_on_upload_contacts,

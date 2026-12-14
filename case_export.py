@@ -150,10 +150,13 @@ def compare(work, exp, cache_sec=0):
     return push, pull
 
 
-def copy_files(src, dst, rels):
-    """把 rels(相對路徑)從 src 複製到 dst(保留修改時間)；回 (成功數, 錯誤清單)"""
+def copy_files(src, dst, rels, on_file=None):
+    """把 rels(相對路徑)從 src 複製到 dst(保留修改時間)；回 (成功數, 錯誤清單)。
+    on_file(第幾個, 共幾個, 相對路徑)：每個檔案複製前通知(進度視窗用)"""
     n, errs = 0, []
-    for r in rels:
+    for i, r in enumerate(rels):
+        if on_file:
+            on_file(i, len(rels), r)
         try:
             t = os.path.join(dst, r)
             os.makedirs(os.path.dirname(t), exist_ok=True)

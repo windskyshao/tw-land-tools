@@ -104,7 +104,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 BUILD_DATE = "2026-12-14"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -8559,7 +8559,28 @@ def _intake_case():
 
 def _intake_scan(paths, targets):
     import transcript_intake as TI
-    infos = [TI.read_pdf(p) for p in paths]
+    w = None
+    if len(paths) > 15:                      # 12-14：謄本多要讀一陣子 → 進度視窗(原地讀、邊讀邊讓畫面動)
+        try:
+            import deal_ui
+            w = deal_ui.Progress(root, "📄 讀謄本中", f"「0.謄本」裡有 {len(paths)} 個 PDF，看哪些是這件的",
+                                 foot="讀完這個視窗會自己關掉")
+            w.set_total(len(paths), exact=True)
+        except Exception:
+            w = None
+    infos = []
+    try:
+        for p in paths:
+            if w is not None:
+                w.step(os.path.basename(p))
+                try:
+                    w.top.update()
+                except Exception:
+                    pass
+            infos.append(TI.read_pdf(p))
+    finally:
+        if w is not None:
+            w.close()
     return infos, TI.expand_targets(targets, infos)
 
 
@@ -11678,28 +11699,38 @@ def _cf_open_photos():
         return
     import shutil
     _ui_pref("photo_src", os.path.dirname(paths[0]))
-    done, errs = 0, []
-    for src in paths:
-        base, ext = os.path.splitext(os.path.basename(src))
-        dest = os.path.join(d, base + ext)
-        n = 1
-        while os.path.exists(dest):
-            dest = os.path.join(d, f"{base} ({n}){ext}")
-            n += 1
+
+    def work(say):                           # 12-14：照片多/從手機隨身碟複製會卡 → 背景複製＋進度視窗
+        done, errs = 0, []
+        for i, src in enumerate(paths):
+            say(f"複製 {os.path.basename(src)}", len(paths))
+            base, ext = os.path.splitext(os.path.basename(src))
+            dest = os.path.join(d, base + ext)
+            n = 1
+            while os.path.exists(dest):
+                dest = os.path.join(d, f"{base} ({n}){ext}")
+                n += 1
+            try:
+                shutil.copy2(src, dest)
+                done += 1
+            except Exception as e:
+                errs.append(f"{os.path.basename(src)}：{e}")
+        return done, errs
+
+    def finish(res, err):
+        done, errs = res if res else (0, [str(err)])
+        update_message(f"📥 已把 {done} 張照片複製到「2.照片」" + (f"（{len(errs)} 張失敗）" if errs else ""))
+        if errs:
+            show_large_message("挑選照片", "有些照片沒有複製成功：\n" + "\n".join(errs[:8]))
         try:
-            shutil.copy2(src, dest)
-            done += 1
-        except Exception as e:
-            errs.append(f"{os.path.basename(src)}：{e}")
-    update_message(f"📥 已把 {done} 張照片複製到「2.照片」" + (f"（{len(errs)} 張失敗）" if errs else ""))
-    if errs:
-        show_large_message("挑選照片", "有些照片沒有複製成功：\n" + "\n".join(errs[:8]))
-    try:
-        _cf_refresh(force=True)
-    except Exception:
-        pass
-    if done:
-        root.after(200, lambda: _after_drop_followup("2.照片", [os.path.basename(p) for p in paths]))
+            _cf_refresh(force=True)
+        except Exception:
+            pass
+        if done:
+            root.after(200, lambda: _after_drop_followup("2.照片", [os.path.basename(p) for p in paths]))
+    import deal_ui
+    update_message(f"📥 正在複製 {len(paths)} 張照片到「2.照片」…")
+    deal_ui.run_bg(root, "📥 正在複製照片", f"共 {len(paths)} 張，複製到「2.照片」", work, finish)
 
 
 def _cf_export_sync(way):
@@ -11719,23 +11750,50 @@ def _cf_export_sync(way):
                                      __import__("base_dir_helper").get_base_dir()):
                 update_message("📤 先去改分享版，改好再按送過去")
                 return
-            if deck_refresh.stale(case["folder"]):
-                deck_refresh.run_pumped(case["folder"], update_message, root.update)
         except Exception as _e:
             update_message(f"簡報 PDF 沒更新成功：{_e}")
-    push, pull = case_export.compare(case["folder"], ex["path"])
-    if way == "push":
-        n, errs = case_export.copy_files(case["folder"], ex["path"], push)
-        update_message(f"📤 已把 {n} 個新檔案送到匯出的資料夾「{os.path.basename(ex['path'])}」"
-                       + (f"（{len(errs)} 個失敗）" if errs else ""))
-    else:
-        n, errs = case_export.copy_files(ex["path"], case["folder"], pull)
-        update_message(f"📥 已從匯出的資料夾拿回 {n} 個新檔案" + (f"（{len(errs)} 個失敗）" if errs else ""))
-    if ex.get("moved"):                      # 匯出的資料夾改了新日期 → 紀錄跟著改
-        case_export.record(case["folder"], ex["path"], "folder")
-    if errs:
-        show_large_message("匯出", "有些檔案沒有複製成功（可能正開著）：\n" + "\n".join(errs[:8]))
-    _cf_refresh(force=True)
+    exname = os.path.basename(ex["path"])
+    ico, verb = ("📤", "送到匯出的資料夾") if way == "push" else ("📥", "從匯出的資料夾拿回來")
+
+    # 12-14 使用者：按了沒有進度畫面，以為沒按到 → 背景複製＋進度視窗，主畫面不卡
+    def work(say):
+        if way == "push":
+            try:
+                import deck_refresh
+                if deck_refresh.stale(case["folder"]):
+                    say("簡報改過了，先重新轉 PDF 和每頁圖（約半分鐘）")
+                    deck_refresh.refresh(case["folder"], lambda t: (say(t), root.after(0, lambda: update_message(t))))
+            except Exception as _e:
+                root.after(0, lambda: update_message(f"簡報 PDF 沒更新成功：{_e}"))
+        say("比對兩邊的檔案，看哪些是新的…")
+        push, pull = case_export.compare(case["folder"], ex["path"])
+        src, dst, rels = (case["folder"], ex["path"], push) if way == "push" else (ex["path"], case["folder"], pull)
+        return case_export.copy_files(src, dst, rels, on_file=lambda i, tot, r: say(f"複製 {r}", tot))
+
+    def done(res, err):
+        if err is not None:
+            update_message(f"❌ {verb}失敗：{err}")
+            show_large_message("匯出", f"{verb}失敗：\n{err}")
+            _cf_refresh(force=True)
+            return
+        n, errs = res
+        if not n and not errs:
+            update_message(f"{ico} 兩邊已經一樣，沒有要{'送過去' if way == 'push' else '拿回來'}的新檔案")
+        elif way == "push":
+            update_message(f"📤 已把 {n} 個新檔案送到匯出的資料夾「{exname}」"
+                           + (f"（{len(errs)} 個失敗）" if errs else ""))
+        else:
+            update_message(f"📥 已從匯出的資料夾拿回 {n} 個新檔案" + (f"（{len(errs)} 個失敗）" if errs else ""))
+        if ex.get("moved"):                  # 匯出的資料夾改了新日期 → 紀錄跟著改
+            case_export.record(case["folder"], ex["path"], "folder")
+        if errs:
+            show_large_message("匯出", "有些檔案沒有複製成功（可能正開著）：\n" + "\n".join(errs[:8]))
+        _cf_refresh(force=True)
+
+    import deal_ui
+    update_message(f"{ico} 正在{verb}…")
+    if not deal_ui.run_bg(root, f"{ico} 正在{verb}", f"匯出的資料夾：{exname}", work, done, key="export_sync"):
+        update_message("📤 上一次的複製還在做，請等它做完")
 
 
 def _cf_export_open():
@@ -12390,7 +12448,34 @@ def _cf_fbpost():
             return
         threading.Thread(target=work, args=(tags[idx],), daemon=True).start()
 
+    prog = {"w": None}                       # 12-14 使用者：做的時候要有進度畫面(以前只在訊息欄跳字)
+
+    def p_open():
+        try:
+            import deal_ui as _dui
+            prog["w"] = _dui.Progress(root, "📣 PO 到公司社團：準備中", "整理貼文文字和行銷簡報圖",
+                                      foot="準備好會把文字放進剪貼簿、打開社團，這個視窗也會自己關掉")
+            prog["w"].step("更新電子名片")
+        except Exception:
+            prog["w"] = None
+
+    def p_step(t):
+        if prog["w"]:
+            prog["w"].step(t)
+
+    def p_close():
+        if prog["w"]:
+            prog["w"].close()
+            prog["w"] = None
+
     def work(page=None):
+        root.after(0, p_open)
+        try:
+            _work(page)
+        finally:
+            root.after(0, p_close)
+
+    def _work(page=None):
         text_path = pic_dir = None
         warns = []
         choose = []
@@ -12399,6 +12484,7 @@ def _cf_fbpost():
             my_card.refresh()
         except Exception:
             pass
+        root.after(0, lambda: p_step("整理貼文文字和簡報圖"))
         try:
             p = subprocess.Popen(args + (["--page", page] if page else []), cwd=internal, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -12420,7 +12506,7 @@ def _cf_fbpost():
                 elif t.startswith("OK:"):
                     root.after(0, lambda m=t[3:]: update_message("✅ " + m))
                 elif t:
-                    root.after(0, lambda m=t: update_message("📣 " + m))
+                    root.after(0, lambda m=t: (update_message("📣 " + m), p_step(m.splitlines()[0])))
             p.wait(timeout=300)
         except Exception as e:
             root.after(0, lambda: update_message(f"❌ PO 到公司社團失敗：{e}"))
@@ -13140,37 +13226,52 @@ def _cf_import():
     import case_import_ui
     update_message(f"📥 阿生在看「{os.path.basename(src)}」裡的檔案…（檔案多要等一下）")
 
-    def work():
+    def work(say):
         # 讀 PDF 內容要 PyMuPDF(只裝在 python_embedded)，所以另開子程式判斷，結果寫成暫存 JSON
         import tempfile
         _exe, internal, py, env = case_attach._paths()
         out = os.path.join(tempfile.gettempdir(), f"case_import_{os.getpid()}.json")
-        try:
-            p = subprocess.Popen([py, "-u", os.path.join(internal, "case_import.py"), src, out, "--no-ocr"], cwd=internal,
-                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000)
-            last = 0
-            for b in iter(p.stdout.readline, b""):
-                t = b.decode("utf-8", "replace").strip()
-                m = re.match(r"__PROGRESS__ (\d+)/(\d+)", t)
-                if m and (int(m.group(1)) - last >= 20 or m.group(1) == m.group(2)):
+        say("打開資料夾，數一數有幾個檔案")
+        p = subprocess.Popen([py, "-u", os.path.join(internal, "case_import.py"), src, out, "--no-ocr"], cwd=internal,
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000)
+        last = 0
+        for b in iter(p.stdout.readline, b""):
+            t = b.decode("utf-8", "replace").strip()
+            m = re.match(r"__PROGRESS__ (\d+)/(\d+)", t)
+            if m:
+                say(f"看第 {m.group(1)} 個檔案", int(m.group(2)))   # 12-14：進度視窗逐個顯示
+                if int(m.group(1)) - last >= 20 or m.group(1) == m.group(2):
                     last = int(m.group(1))
                     root.after(0, lambda t=f"📥 已看 {m.group(1)}/{m.group(2)} 個檔案": update_message(t))
-            p.wait(timeout=1800)
-            with open(out, encoding="utf-8") as f:
-                res = json.load(f)
-            os.remove(out)
-        except Exception as e:
-            root.after(0, lambda: update_message(f"[整理資料夾] 讀取失敗：{e}"))
+        p.wait(timeout=1800)
+        with open(out, encoding="utf-8") as f:
+            res = json.load(f)
+        os.remove(out)
+        return res
+
+    def opened(res, err):
+        if err is not None:
+            update_message(f"[整理資料夾] 讀取失敗：{err}")
             return
 
-        def go(files, move):
-            n, errs = case_import_ui.copy_into(files, case["folder"], move=move)
-            update_message(f"📥 已整理 {n} 個檔案到「{case['title']}」" + (f"（{len(errs)} 個失敗）" if errs else ""))
-            if errs:
-                show_large_message("整理資料夾", "有些檔案沒有放進去：\n" + "\n".join(errs[:8]))
-            _cf_refresh(force=True)
-        root.after(0, lambda: case_import_ui.open_preview(root, src, res, case["title"], on_go=go))
-    threading.Thread(target=work, daemon=True).start()
+        def go(files, move):                 # 12-14：檔案多會卡 → 背景複製＋進度視窗
+            def copy_work(say):
+                return case_import_ui.copy_into(files, case["folder"], move=move,
+                                                on_file=lambda i, tot, r: say(f"{'搬' if move else '複製'} {r}", tot))
+
+            def finish(res, err):
+                n, errs = res if res else (0, [str(err)])
+                update_message(f"📥 已整理 {n} 個檔案到「{case['title']}」" + (f"（{len(errs)} 個失敗）" if errs else ""))
+                if errs:
+                    show_large_message("整理資料夾", "有些檔案沒有放進去：\n" + "\n".join(errs[:8]))
+                _cf_refresh(force=True)
+            import deal_ui
+            update_message(f"📥 正在把檔案整理到「{case['title']}」…")
+            deal_ui.run_bg(root, "📥 整理資料夾中", f"放進案件「{case['title']}」", copy_work, finish)
+        case_import_ui.open_preview(root, src, res, case["title"], on_go=go)
+    import deal_ui
+    deal_ui.run_bg(root, "📥 整理資料夾：看檔案中", f"「{os.path.basename(src)}」（檔案多要等一下）", work, opened,
+                   foot="看完會跳出預覽，讓你確認要放到哪裡")
 
 
 def _cf_refresh(force=False):

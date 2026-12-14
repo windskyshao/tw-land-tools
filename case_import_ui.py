@@ -44,12 +44,14 @@ def find_dups(files):
                 seen[h] = r
 
 
-def copy_into(files, case_dir, move=False):
-    """照判斷結果複製到案件資料夾；同名不覆蓋(加序號)。回傳 (成功數, 錯誤清單)"""
+def copy_into(files, case_dir, move=False, on_file=None):
+    """照判斷結果複製到案件資料夾；同名不覆蓋(加序號)。回傳 (成功數, 錯誤清單)。
+    on_file(第幾個, 共幾個, 相對路徑)：每個檔案複製前通知(進度視窗用)"""
     done, errs = 0, []
-    for r in files:
-        if not r.get("use", True) or r.get("dup"):
-            continue
+    todo = [r for r in files if r.get("use", True) and not r.get("dup")]
+    for i, r in enumerate(todo):
+        if on_file:
+            on_file(i, len(todo), r["rel"])
         sub = "" if r["target"] == "根目錄" else r["target"]
         d = os.path.join(case_dir, sub)
         os.makedirs(d, exist_ok=True)

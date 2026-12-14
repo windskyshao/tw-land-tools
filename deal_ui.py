@@ -565,6 +565,89 @@ class Progress:
             pass
 
 
+_BG_BUSY = set()
+
+
+def run_bg(parent, title, subtitle, work, done, foot="做好這個視窗會自己關掉", key=None, delay=400):
+    """費時的事丟到背景做(主畫面不卡)＋進度視窗。12-14 使用者：按「更新匯出」「拿回來」都沒有進度畫面，以為沒按到。
+    work(say) 在背景執行，say(文字, total=None) 換到下一件事；給 total(接下來共幾件)就顯示「已完成 n／共 m 項」。
+    做完在主執行緒呼叫 done(結果, 錯誤)；錯誤＝None 或例外。
+    delay 毫秒內就做完的不跳視窗(免得一閃而過)。key 一樣的還在做 → 不重複做，回 False"""
+    import threading
+    if key is not None:
+        if key in _BG_BUSY:
+            return False
+        _BG_BUSY.add(key)
+    st = {"w": None, "end": False, "steps": [], "base": None, "total": None}
+
+    def apply(text, total):
+        if st["end"]:
+            return
+        if total is not None and st["base"] is None:     # 前面的準備步驟也算進總數
+            st["base"] = len(st["steps"])
+            st["total"] = total + st["base"]
+        st["steps"].append(text)
+        w = st["w"]
+        if w is not None:
+            if st["total"]:
+                w.set_total(st["total"], exact=True)
+            w.step(text)
+
+    q = []                                   # 背景只往這裡放，tk 一律由主執行緒輪詢處理(背景直接叫 tk 不保險)
+
+    def say(text, total=None):
+        q.append(("step", text, total))
+
+    def show():
+        if st["end"] or st["w"] is not None:
+            return
+        try:
+            w = st["w"] = Progress(parent, title, subtitle, foot=foot)
+        except Exception:
+            return
+        if st["total"]:
+            w.set_total(st["total"], exact=True)
+        if st["steps"]:
+            w.done = list(st["steps"][:-1])
+            w.step(st["steps"][-1])
+
+    def finish(res, err):
+        st["end"] = True
+        if key is not None:
+            _BG_BUSY.discard(key)
+        if st["w"] is not None:
+            st["w"].close()
+            st["w"] = None
+        done(res, err)
+
+    def run():
+        try:
+            res, err = work(say), None
+        except Exception as e:
+            res, err = None, e
+        q.append(("end", res, err))
+
+    t0 = time.time()
+
+    def poll():
+        try:
+            while q:
+                kind, a, b = q.pop(0)
+                if kind == "step":
+                    apply(a, b)
+                else:
+                    finish(a, b)
+                    return
+            if st["w"] is None and (time.time() - t0) * 1000 >= delay:
+                show()
+            parent.after(50, poll)
+        except tk.TclError:                  # 視窗都關了(主程式結束)
+            pass
+    threading.Thread(target=run, daemon=True).start()
+    parent.after(min(50, max(0, delay)), poll)
+    return True
+
+
 def choice(parent, title, text, buttons, kind="ask", default=0):
     """多個選項的詢問框(大字)。buttons＝[(文字, "primary"/"ghost"), …] 由左到右；回傳按下的索引，關閉/Esc 回 None。
     Enter＝default 那一顆"""
