@@ -177,13 +177,84 @@ def _remove_card_qr(slide):
             pass
 
 
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_LINK_SCHEMES = ("tel:", "sms:", "callto:", "mailto:", "line:", "whatsapp:", "skype:")
+
+
+def _drop_private_parts(slide):
+    """12-12 外部檢查：投影片上的姓名電話擦掉了，但講者備忘稿、註解還在 pptx 裡(打開備忘稿就看得到)
+    → 分享版整份拿掉這頁的備忘稿和註解(個人版不動)"""
+    for rid, rel in list(slide.part.rels.items()):
+        rt = rel.reltype or ""
+        if rt.endswith("/notesSlide") or rt.endswith("/comments") or "comment" in rt.rsplit("/", 1)[-1].lower():
+            slide.part.rels.pop(rid)
+
+
+def _bad_link(addr, olds):
+    """這個超連結會不會洩漏原承辦人：電話/簡訊/信箱/LINE 連結一律算；網址裡有原承辦人電話數字或姓名也算"""
+    from urllib.parse import unquote
+    a = unquote(addr or "").strip()
+    if a.lower().startswith(_LINK_SCHEMES):
+        return True
+    digits = re.sub(r"\D", "", a)
+    for nm, ph in olds:
+        d = re.sub(r"\D", "", ph or "")
+        if len(d) >= 6 and d in digits:
+            return True
+        if nm and nm in a:
+            return True
+    return False
+
+
+def _drop_private_links(slide, olds):
+    """12-12 外部檢查：電話文字換掉了，但文字/圖形上的「點了打電話」超連結還連到原承辦人 → 拆掉"""
+    gone = set()
+    for tag in ("hlinkClick", "hlinkHover"):
+        for el in list(slide._element.iter(_A_NS + tag)):
+            rid = el.get(_R_NS + "id")
+            addr = ""
+            if rid:
+                try:
+                    rel = slide.part.rels[rid]
+                    addr = rel.target_ref if rel.is_external else ""
+                except KeyError:
+                    pass
+            if _bad_link(addr, olds) or _bad_link(el.get("action") or "", olds):
+                el.getparent().remove(el)
+                if rid:
+                    gone.add(rid)
+    still = _rel_ids(slide._element)
+    for rid in gone - still:
+        try:
+            slide.part.rels.pop(rid)
+        except KeyError:
+            pass
+
+
+def _scrub_core_props(prs, olds):
+    """檔案摘要(作者/最後修改者…)若是原承辦人的名字也清掉"""
+    names = [nm for nm, _ in olds if nm]
+    cp = prs.core_properties
+    for attr in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
+        try:
+            v = getattr(cp, attr) or ""
+        except Exception:
+            continue
+        if v and any(nm in v for nm in names):
+            setattr(cp, attr, "")
+
+
 def replace_in_pptx(src, dst, olds, new):
-    """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處"""
+    """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處
+    另外：備忘稿、註解整份拿掉；連到原承辦人的電話/信箱超連結拆掉；檔案摘要裡的名字清掉"""
     from pptx import Presentation
     prs = Presentation(src)
     total = 0
     for slide in prs.slides:                 # 📇 12-03：個人版的電子名片 QR 是你的，給同事的要拿掉(不然客戶掃到的是你)
         _remove_card_qr(slide)
+        _drop_private_parts(slide)
+        _drop_private_links(slide, olds)
+    _scrub_core_props(prs, olds)
     for slide in prs.slides:
         for tf in _text_frames(slide.shapes):
             for para in tf.paragraphs:
