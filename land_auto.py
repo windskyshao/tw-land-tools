@@ -102,8 +102,55 @@ def save_shot(d, e, tag, base=None):
     log(f"\033[93m已存檔：{png}\n        {pdf_path}\033[0m")
 
 
-def open_page(d, url):
-    d.get(url)
+_NEW_OK = []        # 新版成功的那幾筆(其餘的自動改走舊版)
+_DOWN = [False]     # 政府網站掛了(Unreachable Server)：門牌那段就不用再試
+
+
+def server_down(d):
+    """12-14：政府主機掛掉時，網站前面的負載平衡器回一頁「Unreachable Server」(還是 200)，
+    程式找不到下拉選單 → 只印出看不懂的「這筆失敗：Message:」。認出這一頁"""
+    try:
+        t = (d.title or "") + " " + (d.execute_script("return document.body ? document.body.innerText.slice(0,200) : ''") or "")
+    except Exception:
+        return False
+    return "Unreachable Server" in t
+
+
+DOWN_MSG = ("政府的地籍便民網站目前連不上（網站回「Unreachable Server」，是政府主機的問題，不是程式壞掉，"
+            "有頭、無頭都一樣）。請稍後再跑一次，或改用「手動建立」。")
+
+
+def _why(ex):
+    """失敗原因翻成白話(等太久的錯誤 Selenium 只給空白的 Message:)"""
+    s = str(ex).strip()
+    if type(ex).__name__ == "TimeoutException" or s in ("", "Message:"):
+        return "網站等太久沒有回應（可能網站很慢或暫時連不上）"
+    return s.splitlines()[0][:200]
+
+
+def open_page(d, url, tries=6):
+    """打開網頁；遇到政府主機掛掉的「Unreachable Server」頁就等一下重開。開成功回 True"""
+    try:
+        d.set_page_load_timeout(45)            # 政府主機卡住時 d.get 會等到 120 秒才噴錯
+    except Exception:
+        pass
+    for k in range(tries):
+        try:
+            d.get(url)
+            time.sleep(1)
+            if not server_down(d):
+                break
+        except Exception:
+            pass                               # 網頁開不起來(等太久)也當成暫時連不上
+        try:
+            d.execute_script("window.stop();")
+        except Exception:
+            pass
+        if k == tries - 1:
+            log("  " + DOWN_MSG)
+            return False
+        log(f"  政府網站暫時連不上（Unreachable Server 或開太久），5 秒後重試（{k + 1}/{tries - 1}）…")
+        time.sleep(5)
     try:
         WebDriverWait(d, 1.5).until(EC.alert_is_present())
         d.switch_to.alert.accept()
@@ -116,6 +163,7 @@ def open_page(d, url):
         pass
     L.verify_and_fix_chrome_window(d)
     L.apply_land_zoom()
+    return True
 
 
 # ---------------------------------------------------------------- 舊版(/Index)
@@ -240,8 +288,10 @@ def grab_coord_new(d, e):
         return ''
 
 
-def run_old(d, entries):
-    open_page(d, OLD_URL)
+def run_old(d, entries, tries=6):
+    if not open_page(d, OLD_URL, tries=tries):
+        _DOWN[0] = True
+        return 0
     Select(WebDriverWait(d, 15).until(EC.presence_of_element_located((By.ID, "mapTile_id")))).select_by_visible_text("NLSC 地圖")
     time.sleep(1)
     # 額外圖層：勾「地籍圖」(預設沒勾；用點 label 的方式讓網站自己的事件跑)，然後把選單收起來
@@ -285,9 +335,7 @@ def run_old(d, entries):
             time.sleep(2.5)
             lot = str(e["lot_number"])
             for _ in range(4):
-                box = d.find_element(By.ID, "landno")
-                box.clear()
-                box.send_keys(lot)
+                type_into(d, d.find_element(By.ID, "landno"), lot)
                 time.sleep(1)
                 if d.find_element(By.ID, "landno").get_attribute("value") == lot:
                     break
@@ -324,7 +372,11 @@ def run_old(d, entries):
             close_coord_old(d)
             ok += 1
         except Exception as ex:
-            log(f"  這筆失敗：{ex}")
+            log(f"  這筆失敗：{_why(ex)}")
+            if server_down(d):
+                log("  " + DOWN_MSG)
+                _DOWN[0] = True
+                break
     return ok
 
 
@@ -359,27 +411,84 @@ def _lot8(lot):
     return f"{int(m.group(1)):04d}{int(m.group(2) or 0):04d}" if m else ""
 
 
-def run_new(d, entries):
-    open_page(d, NEW_URL)
+_GUIDE_JS = ("[...document.querySelectorAll('button,a')].filter(b=>b.offsetWidth>0 && "
+             "/我已瞭解|我已了解|關閉導覽|略過導覽|跳過導覽|結束導覽|跳過|略過/.test((b.innerText||'').trim()) && "
+             "(b.innerText||'').trim().length<12).forEach(b=>b.click())")
+
+
+def close_guides(d):
+    """最新版的導覽(STEP1、STEP2…)可能晚一點才跳出來，打地號前再關一次"""
+    try:
+        d.execute_script(_GUIDE_JS)
+    except Exception:
+        pass
+
+
+def type_into(d, el, text):
+    """填欄位：一般打字 → 被擋(element not interactable，12-14 實測)就先點一下再打 → 還不行直接用 JS 填值並通知網頁"""
+    text = str(text)
+    try:
+        el.clear()
+        el.send_keys(text)
+        if el.get_attribute("value") == text:
+            return True
+    except Exception:
+        pass
+    try:
+        from selenium.webdriver import ActionChains
+        d.execute_script("arguments[0].value='';arguments[0].focus();", el)
+        ActionChains(d).move_to_element(el).click().send_keys(text).perform()
+        if el.get_attribute("value") == text:
+            return True
+    except Exception:
+        pass
+    try:
+        d.execute_script("var b=arguments[0]; b.focus(); b.value=arguments[1];"
+                         "['input','change','keyup'].forEach(function(t){b.dispatchEvent(new Event(t,{bubbles:true}));});",
+                         el, text)
+        return el.get_attribute("value") == text
+    except Exception:
+        return False
+
+
+def _open_new(d):
+    if not open_page(d, NEW_URL):
+        return False
     time.sleep(4)
     d.execute_script("[...document.querySelectorAll('button')].filter(b=>/我已瞭解|關閉導覽/.test(b.innerText)).forEach(b=>b.click())")
     time.sleep(1)
+    return True
+
+
+def run_new(d, entries):
+    if not _open_new(d):
+        _DOWN[0] = True
+        return 0
     ok = 0
     for i, e in enumerate(entries, 1):
         L.check_exit()
         label = f"{e['city']} {e['area']} {e['section']} {e['lot_number']}"
         log(f"\n>>> [{i}/{len(entries)}] {label}")
-        try:
-            if not locate_new(d, e):
-                continue
-            wait_map_ready(d)
-            grab_coord_new(d, e)
-            wait_adjust()
-            wait_map_ready(d)          # 倒數時使用者可能移動/縮放了地圖 → 新的圖磚也要等它載完
-            save_shot(d, e, "新版")
-            ok += 1
-        except Exception as ex:
-            log(f"  這筆失敗：{ex}")
+        for again in (False, True):
+            try:
+                if not locate_new(d, e):
+                    break
+                wait_map_ready(d)
+                grab_coord_new(d, e)
+                wait_adjust()
+                wait_map_ready(d)          # 倒數時使用者可能移動/縮放了地圖 → 新的圖磚也要等它載完
+                save_shot(d, e, "新版")
+                ok += 1
+                _NEW_OK.append(e)
+                break
+            except Exception as ex:
+                log(f"  這筆失敗：{_why(ex)}")
+                if again or not server_down(d):
+                    break
+                log("  政府網站中途斷線（Unreachable Server）→ 重開網頁再試這筆")   # 12-14
+                if not _open_new(d):
+                    _DOWN[0] = True
+                    return ok
     return ok
 
 
@@ -399,9 +508,10 @@ def locate_new(d, e):
     if not _pick(d.find_element(By.ID, "land_section_id"), e["section"], strip_code=True):
         log(f"  找不到地段「{e['section']}」，略過")
         return False
-    box = d.find_element(By.ID, "land_landno")
-    box.clear()
-    box.send_keys(str(e["lot_number"]))
+    close_guides(d)
+    if not type_into(d, d.find_element(By.ID, "land_landno"), e["lot_number"]):
+        log("  地號欄填不進去（網頁擋住了），略過")
+        return False
     d.execute_script("arguments[0].click();", d.find_element(By.ID, "btn_land_search_id"))
     want = _lot8(e["lot_number"])
     end = time.time() + 20
@@ -753,15 +863,33 @@ def main():
             d.execute_cdp_cmd("Browser.grantPermissions", {"permissions": ["geolocation"]})
         except Exception:
             pass
-        ok = run_old(d, entries) if a.ver == "old" else run_new(d, entries)
-        doors = load_doors(entries)
+        use_old = a.ver == "old"
+        if use_old:
+            ok = run_old(d, entries)
+        else:
+            ok = run_new(d, entries)
+            failed = [e for e in entries if not any(e is x for x in _NEW_OK)]
+            if failed:                     # 12-14 使用者：新版不成功就自動走舊版
+                log(f"\n------ 新版有 {len(failed)} 筆沒成功 → 自動改用舊版地籍便民再試 ------")
+                was_down = _DOWN[0]
+                _DOWN[0] = False
+                use_old = True
+                try:
+                    ok += run_old(d, failed, tries=2 if was_down else 6)
+                except Exception as ex:
+                    log(f"  舊版也沒成功：{_why(ex)}")
+                    if server_down(d):
+                        _DOWN[0] = True
+        doors = [] if _DOWN[0] else load_doors(entries)
         dok = 0
         if doors:
             log(f"\n------ data.json 有 {len(doors)} 個門牌，接著用門牌查詢截圖 ------")
-            dok = run_old_doors(d, doors) if a.ver == "old" else run_new_doors(d, doors)
+            dok = run_old_doors(d, doors) if use_old else run_new_doors(d, doors)
         log(f"\n====== 地籍便民自動截圖（{name}）完成：地號 {ok} / {len(entries)} 筆"
             + (f"、門牌 {dok} / {len(doors)} 筆" if doors else "") + " ======")
-        if ok < len(entries) or dok < len(doors):
+        if _DOWN[0]:
+            log(DOWN_MSG)
+        elif ok < len(entries) or dok < len(doors):
             log("沒成功的筆數可改用「手動建立」查詢，或稍後再試（官方定位服務偶爾會暫停）")
     except Exception as ex:
         log(f"執行過程中發生錯誤：{ex}")

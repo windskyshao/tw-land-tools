@@ -37,7 +37,7 @@ ITEMS = [
     dict(key="v523", name="04 V523 地籍資料", script="V523.py", answers=["", "n", ""], timeout=300, idle=20,
          only="高雄市|屏東縣", files=["1.基本資料/04_V523*"], note="自動登入（帳密在這台電腦）"),
     dict(key="easymap", name="05 地籍便民（新版自動截圖）", script="land_auto.py", extra=["--ver", "new"], answers=[""],
-         timeout=420, files=["1.基本資料/05_地籍便民*"]),
+         timeout=900, files=["1.基本資料/05_地籍便民*"]),   # 12-14 新版失敗會自動改走舊版，時間放寬
     dict(key="nlsc", name="06 國土測繪圖", script="nlscmaps.py", extra=["--no-batch"], answers=[""], timeout=300, files=["1.基本資料/06_國土測繪*"]),
     dict(key="urbangis", name="07 高雄都市計畫", script="urbangis.py", answers=["", ""], timeout=360, only="高雄市",
          files=["1.基本資料/07_都市計畫*"]),

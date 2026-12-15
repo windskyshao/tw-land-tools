@@ -113,30 +113,32 @@ def _tidy(t):
     return "\n".join(lines)
 
 
-def replace_text(t, olds, new):
+def replace_text(t, olds, new, extra=()):
     """olds＝[(姓名, 電話)…](簡報裡原本的承辦人)；new＝(同事姓名, 電話)。第一位換成同事，其他位拿掉。
-    回傳 (新文字, 換了幾處)"""
-    pairs = []
+    extra＝[(舊字, 新字)…]：另外要換的(12-14：店電話換成同事那一店的、舊公司名換新的)。
+    回傳 (新文字, 換了幾處姓名電話)；extra 換到的不算在裡面(只看「有沒有你的姓名電話」)，但文字照樣換好"""
+    pairs = [(o, r, False) for o, r in extra if o and o != r]
     for i, (nm, ph) in enumerate(olds):
         if ph:
-            pairs.append((ph, new[1] if i == 0 else ""))
+            pairs.append((ph, new[1] if i == 0 else "", True))
         if nm:
-            pairs.append((nm, new[0] if i == 0 else ""))
+            pairs.append((nm, new[0] if i == 0 else "", True))
     # 長的先換(電話 → 姓名)，避免短字串吃掉長字串的一部分；用佔位字，換成的同事名字不會再被換
     pairs.sort(key=lambda x: -len(x[0]))
-    n = 0
+    n = hit = 0
     marks = {}
-    for j, (old, rep) in enumerate(pairs):
+    for j, (old, rep, mine) in enumerate(pairs):
         if old in t:
             k = f"\x00{j}\x00"
-            n += t.count(old)
+            hit += 1
+            n += t.count(old) if mine else 0
             t = t.replace(old, k)
             marks[k] = rep
-    if not n:
+    if not hit:
         return t, 0
     for k, rep in marks.items():
         t = t.replace(k, rep)
-    return _tidy(t), n
+    return (_tidy(t) if n else t), n
 
 
 def _text_frames(shapes):
@@ -244,9 +246,10 @@ def _scrub_core_props(prs, olds):
             setattr(cp, attr, "")
 
 
-def replace_in_pptx(src, dst, olds, new):
+def replace_in_pptx(src, dst, olds, new, extra=()):
     """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處
-    另外：備忘稿、註解整份拿掉；連到原承辦人的電話/信箱超連結拆掉；檔案摘要裡的名字清掉"""
+    另外：備忘稿、註解整份拿掉；連到原承辦人的電話/信箱超連結拆掉；檔案摘要裡的名字清掉。
+    extra＝[(舊字, 新字)…] 也一起換(店電話、公司名)；換完還是一般文字方塊，PowerPoint 裡照樣可以手動改"""
     from pptx import Presentation
     prs = Presentation(src)
     total = 0
@@ -262,8 +265,8 @@ def replace_in_pptx(src, dst, olds, new):
                 if not runs:
                     continue
                 old = "".join(r.text for r in runs)
-                t, n = replace_text(old, olds, new)
-                if not n:
+                t, n = replace_text(old, olds, new, extra)
+                if t == old:
                     continue
                 total += n
                 runs[0].text = t
@@ -319,6 +322,17 @@ def main(argv):
         phones = {}
     olds = [(nm, phones.get(nm, "")) for nm in names]
     new = (a.name.strip(), fmt_phone(a.phone))
+    extra = []
+    try:                                                 # 12-14 使用者：店電話換成同事那一店的；公司名統一富住通商用不動產
+        import marketing_deck as MD
+        base = a.base_dir or os.path.dirname(a.folder)
+        mine = MD.COMPANY_TEL                            # lookup_phones 已換成你那一店的電話
+        theirs = MD.store_tel(MD.store_of(new[0], base), base)
+        extra = [(mine, theirs), (MD.HQ_TEL, theirs), (MD.OLD_COMPANY, MD.COMPANY)]   # 舊簡報印的是總公司電話
+        if theirs != mine:
+            say(f"公司電話換成 {new[0]} 那一店的：{theirs}")
+    except Exception as e:
+        say(f"WARN:店電話沒換成（{e}），簡報裡可以自己改")
     out_dir = out_dir_for(a.folder, new[0])
     os.makedirs(out_dir, exist_ok=True)
     made = 0
@@ -330,7 +344,7 @@ def main(argv):
         # 找個人版的地方都不會往下找到這層；以前做的「-給某某」舊檔各處照樣排除
         dst = os.path.join(out_dir, f"{stem}-{safe_name(new[0])}.pptx")
         try:
-            n = replace_in_pptx(src, dst, olds, new)
+            n = replace_in_pptx(src, dst, olds, new, extra)
         except PermissionError:
             say(f"FAIL:{os.path.basename(dst)} 正被 PowerPoint 打開，請先關掉再按一次")
             return 1

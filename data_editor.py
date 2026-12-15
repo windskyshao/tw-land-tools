@@ -127,7 +127,8 @@ on_tool_busy = None  # 子程式開始/結束時通知主程式(script_name, bus
 show_large_message = None  # 顯示大型訊息對話框
 show_large_yesno = None  # 顯示 Yes/No 對話框
 show_large_yesnocancel = None  # 顯示 Yes/No/Cancel 對話框
-show_large_choice = None  # 大字多按鈕(title, message, [(字, 顏色)…]) → 索引或 None
+show_large_choice = None  # 大字多按鈕(title, message, [(字, 顏色)…]) → 索引或 None(最後一顆當取消)
+show_large_pick = None    # 同上，但每顆按鈕都回索引(只有關視窗回 None)
 
 
 # === 備用函數：當無法從 main.py 載入時使用 ===
@@ -1030,7 +1031,7 @@ def export_archive(force_reset=False):
 
         try:                                    # 12-11：個人版手改過、分享版沒跟著改 → 先問(可直接打開分享版去改)
             import deck_refresh
-            if not deck_refresh.gate([source_folder], "匯出", show_large_choice, update_message):
+            if not deck_refresh.gate([source_folder], "匯出", show_large_pick or show_large_choice, update_message):
                 update_message("[取消] 先去改分享版，改好再按匯出")
                 return
         except Exception:
@@ -4197,6 +4198,34 @@ def generate_word_report_rent(output_path, data, report_date):
         traceback.print_exc()
         raise
 
+_COUNTIES = ("臺北市", "台北市", "新北市", "桃園市", "臺中市", "台中市", "臺南市", "台南市", "高雄市", "基隆市",
+             "新竹市", "嘉義市", "新竹縣", "苗栗縣", "彰化縣", "南投縣", "雲林縣", "嘉義縣", "屏東縣", "宜蘭縣",
+             "花蓮縣", "臺東縣", "台東縣", "澎湖縣", "金門縣", "連江縣")
+
+
+def strip_county(text):
+    """拿掉開頭的縣市名(可能重複，例「高雄市高雄市鳥松區…」→「鳥松區…」)；只剩縣市名本身時保留"""
+    t = str(text or "").strip()
+    while True:
+        for c in _COUNTIES:
+            if t.startswith(c) and len(t) > len(c):
+                t = t[len(c):].lstrip()
+                break
+        else:
+            return t
+
+
+def fix_double_county(text):
+    """「高雄市高雄市OO區OO段…」→「高雄市OO區OO段…」(開頭同一個縣市連續出現才改)"""
+    t = str(text or "")
+    for c in _COUNTIES:
+        if t.startswith(c + c):
+            while t.startswith(c + c):
+                t = t[len(c):]
+            return t
+    return t
+
+
 def parse_land_lots_from_data(data):
     """
     從 data 字典中解析出地段地號列表
@@ -4224,8 +4253,9 @@ def parse_land_lots_from_data(data):
         result = []
 
         # 移除「地號」、「高雄市」、「台南市」等文字
-        land_text = re.sub(r'地號$', '', land_text)
-        land_text = re.sub(r'^(高雄市|台南市|臺南市)', '', land_text)
+        land_text = re.sub(r'地號$', '', land_text.strip())
+        # 12-14：「高雄市高雄市OO區OO段 100,100-1」縣市重複 → 只拿掉一個會對不上都市計畫資料 → 全拿掉
+        land_text = strip_county(land_text)
         land_text = land_text.strip()
 
         print(f"[解析] 清理後: '{land_text}'")
@@ -4425,8 +4455,20 @@ def open_data_editor():
     _text_menu.add_command(label="全選", accelerator="Ctrl+A", command=lambda: _text_menu_action('all'))
     _text_menu.add_command(label="清除", command=lambda: _text_menu_action('clear'))
 
-    # 會改變內容、唯讀欄位需停用的項目索引：復原0、剪下2、貼上4、清除7
-    _editable_idx = (0, 2, 4, 7)
+    def _tm_symbols():
+        w = getattr(_text_menu, '_target', None)
+        try:
+            import tk_textmenu
+            tk_textmenu.open_symbols(w)
+        except Exception:
+            pass
+
+    # 12-15：編輯器有自己的右鍵選單，插入符號要放在這裡(否則要等這個選單關掉，主程式那套才跳出來)
+    _text_menu.add_separator()
+    _text_menu.add_command(label="插入符號…（，、。「」○…）", accelerator="Ctrl+;", command=_tm_symbols)
+
+    # 會改變內容、唯讀欄位需停用的項目索引：復原0、剪下2、貼上4、清除7、插入符號9
+    _editable_idx = (0, 2, 4, 7, 9)
 
     def _show_text_menu(event):
         """在被點的文字欄上彈出右鍵選單"""
@@ -4443,6 +4485,7 @@ def open_data_editor():
             _text_menu.tk_popup(event.x_root, event.y_root)
         finally:
             _text_menu.grab_release()
+        return "break"      # 不要再跳主程式那套右鍵選單(tk_textmenu 綁在類別上，會接著跳第二個)
 
     def _ctrl_a_select_all(event):
         """Ctrl+A 改為全選（tkinter 預設是移到行首）"""
@@ -4715,6 +4758,15 @@ def open_data_editor():
                         update_message(f"[建立] 子資料夾：{', '.join(created_dirs)}")
     except Exception as e:
         print(f"建立資料夾時發生錯誤：{e}")
+
+    # 12-14：舊案件的土地標示可能是「高雄市高雄市鳥松區…」(電傳謄本轉的)，打開編輯器時順便改回一個縣市
+    try:
+        _lt = fix_double_county(data.get('土地標示', ''))
+        if _lt != data.get('土地標示', ''):
+            update_message(f"[修正] 土地標示縣市重複：{data.get('土地標示')} → {_lt}")
+            data['土地標示'] = _lt
+    except Exception:
+        pass
 
     # 🔥🔥🔥 修正：從 data.json 讀取並補充座標資料 🔥🔥🔥
     try:
@@ -6410,6 +6462,7 @@ def open_data_editor():
     entries["車位_坪數"] = park_ping_entry
     tk.Label(park_row4, text="坪（含在公設內）", font=entry_font).pack(side=tk.LEFT)
     park_ping_entry.bind('<KeyRelease>', calculate_from_total_price)   # 有含車位價時，建物單價要扣車位坪數
+
 
     # 🔥 當車位選「無」時，禁用型式和編號
     def on_parking_change(*args):

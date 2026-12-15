@@ -34,8 +34,14 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.oxml.ns import qn
 
-COMPANY = "富住通不動產"
-COMPANY_TEL = "07-382-7999"
+# 12-14 使用者：公司名一律「富住通商用不動產」(不分店)；電話用承辦人那一店的(lookup_phones 依通訊錄店別換掉 COMPANY_TEL)
+COMPANY = "富住通商用不動產"
+HQ_TEL = "07-382-7999"                   # 找不到店別/那一店沒電話時用
+COMPANY_TEL = HQ_TEL
+# 店別 → 店電話(程式內備援，12-14 使用者提供)；通訊錄最上面店別列旁邊填了電話會優先用
+STORE_TEL = {"至聖店": "07-557-0211", "中正店": "07-226-9777", "鳳山店": "07-382-7999",
+             "楠梓店": "07-361-9797", "新興店": "07-225-5858", "台南店": "06-293-9666"}
+OLD_COMPANY = "富住通不動產"             # 舊簡報上的公司名(分享給同事時順便改成新的)
 FONT = "Microsoft JhengHei"
 
 # 配色：天空藍＋金(高端、明亮，給長輩看不用黑底)
@@ -394,6 +400,22 @@ def file_tag(name):
 # 12-03 使用者定的 7.行銷簡報 結構(直觀、一種版面一個資料夾)：
 #   7.行銷簡報\A4橫式\X_不動產行銷報告_A4橫式-個人版.pptx/.pdf、…-分享版.pptx/.pdf、個人版圖片\、分享版圖片\
 #   7.行銷簡報\16：9\…、7.行銷簡報\A4直式\…、分享給同事\<姓名>\、舊版\<月日_時分秒>_<版面>\
+def made_pages(case_dir):
+    """這個案件哪些版面已經做過個人版：{版面鍵(a4l/169/a4p): 最近一次的時間 mtime}。
+    12-14 使用者：做過 16:9 想補 A4 直式 → 選版面時標「已做過」，只勾新的就好(舊版、分享給同事不算)"""
+    key_of = {v: k for k, v in PAGE_TAG.items()}
+    out = {}
+    root = os.path.join(case_dir, "7.行銷簡報")
+    for p in glob.glob(os.path.join(glob.escape(root), "**", "*-個人版.pptx"), recursive=True):
+        parts = os.path.relpath(p, root).split(os.sep)
+        if set(parts[:-1]) & {DECK_OLD, "分享給同事"} or parts[-1].startswith("~$"):
+            continue
+        k = key_of.get(file_tag(p) or "")
+        if k:
+            out[k] = max(out.get(k, 0), os.path.getmtime(p))
+    return out
+
+
 def page_out(base, page):
     """7.行銷簡報\\X_不動產行銷報告.pptx + a4p → 7.行銷簡報\\A4直式\\X_不動產行銷報告_A4直式-個人版.pptx
     (base 不在 7.行銷簡報 時不分資料夾，只改檔名)"""
@@ -692,34 +714,71 @@ def caption_of(p):
     return re.sub(r"\s*[A-Za-z][A-Za-z\s]*$", "", base).strip()
 
 
-def lookup_phones(names, base_dir):
-    """通訊錄.xlsx(第 11 列是標題：店別/職稱/姓名/電話/編號) 找承辦人電話"""
+def _fmt_tel(ph):
+    """通訊錄的電話(Excel 常把開頭 0 吃掉、變成 9.12e8 之類)→ 手機 0912-345-678；市話照原樣"""
+    ph = str(ph or "").strip().split(".")[0] if re.fullmatch(r"[\d.]+", str(ph or "").strip()) else str(ph or "").strip()
+    if ph.isdigit() and not ph.startswith("0"):
+        ph = "0" + ph
+    if len(ph) == 10 and ph.startswith("09"):
+        ph = f"{ph[:4]}-{ph[4:7]}-{ph[7:]}"
+    return ph
+
+
+def read_contacts(base_dir):
+    """通訊錄.xlsx → ({姓名: (店別, 手機)}, {店別: 店電話})。
+    第 11 列附近是標題(店別/職稱/姓名/電話/編號)；店別只寫在每一段的第一列，下面的人沿用。
+    標題列上面是店別清單(A 欄店名)，B 欄以後有填市話就當那一店的電話"""
     paths = [os.path.join(base_dir, "_internal", "通訊錄.xlsx"), os.path.join(base_dir, "通訊錄.xlsx"),
              os.path.join(SCRIPT_DIR, "通訊錄.xlsx")]
     path = next((p for p in paths if os.path.exists(p)), None)
-    out = {}
+    people, stores = {}, {}
     if not path:
-        return out
+        return people, stores
     try:
         import openpyxl
         ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
-        head = None
+        head, store = None, ""
         for row in ws.iter_rows(values_only=True):
             cells = ["" if c is None else str(c).strip() for c in row]
             if head is None:
                 if "姓名" in cells and "電話" in cells:
-                    head = {k: cells.index(k) for k in ("姓名", "電話")}
+                    head = {k: (cells.index(k) if k in cells else None) for k in ("店別", "姓名", "電話")}
+                elif cells and cells[0] and cells[0] != "店別":
+                    tel = next((_fmt_tel(c) for c in cells[1:] if c and re.search(r"\d{3}", c)), "")
+                    if tel:
+                        stores[cells[0]] = tel
                 continue
-            nm, ph = cells[head["姓名"]], cells[head["電話"]]
-            if nm in names and ph and nm not in out:
-                ph = ph.split(".")[0]
-                if ph.isdigit() and not ph.startswith("0"):
-                    ph = "0" + ph
-                if len(ph) == 10 and ph.startswith("09"):
-                    ph = f"{ph[:4]}-{ph[4:7]}-{ph[7:]}"
-                out[nm] = ph
+            if head["店別"] is not None and len(cells) > head["店別"] and cells[head["店別"]]:
+                store = cells[head["店別"]]
+            nm = cells[head["姓名"]] if len(cells) > head["姓名"] else ""
+            ph = cells[head["電話"]] if len(cells) > head["電話"] else ""
+            if nm and nm not in people:
+                people[nm] = (store, _fmt_tel(ph))
     except Exception as e:
         log(f"（讀通訊錄失敗：{e}）")
+    return people, stores
+
+
+def store_of(name, base_dir):
+    """這個人在通訊錄的店別；找不到回空字串"""
+    return read_contacts(base_dir)[0].get(name, ("", ""))[0]
+
+
+def store_tel(store, base_dir="", stores=None):
+    """店別 → 店電話：通訊錄填的 > 程式內 STORE_TEL > 總公司"""
+    if stores is None:
+        stores = read_contacts(base_dir)[1] if base_dir else {}
+    return stores.get(store) or STORE_TEL.get(store) or HQ_TEL
+
+
+def lookup_phones(names, base_dir):
+    """通訊錄找承辦人手機 {姓名: 手機}。
+    12-14：順便把公司電話(COMPANY_TEL，各版型封底/頁尾都用它)換成第一位承辦人那一店的電話"""
+    global COMPANY_TEL
+    people, stores = read_contacts(base_dir)
+    out = {nm: people[nm][1] for nm in names if nm in people and people[nm][1]}
+    first = next((nm for nm in names if nm), "")
+    COMPANY_TEL = store_tel(people.get(first, ("", ""))[0], stores=stores)
     return out
 
 
@@ -3144,7 +3203,7 @@ def main():
                                      (sug if TEMPLATES[sug][4] else "building"), suggest=sug,
                                      show_agents=last.get("show_agents", True), back_cover=last.get("back_cover", False),
                                      theme=last.get("theme") or "fzt", cover_style=last.get("cover_style") or "A",
-                                     cover_style_p=last.get("cover_style_p") or "A")
+                                     cover_style_p=last.get("cover_style_p") or "A", made=made_pages(a.case_dir))
         if not res:
             log("已取消（版型、照片分類與說明已記住，下次打開會帶回）")
             return

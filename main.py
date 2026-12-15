@@ -88,6 +88,51 @@ def _front_dialogs():
 
 
 _front_dialogs()
+
+
+def _install_modal_restore_fix():
+    """12-14 同事：彈窗(會鎖住主畫面的 grab)開著時，程式縮小或被蓋到後面 → Alt+Tab、點工作列都叫不回來
+    (Tk 在 grab 期間把 Windows 的「還原」指令也擋掉；12-07 地籍圖處理工具同一個問題)。
+    改成：所有視窗的 grab_set 都順便綁上——彈窗跟著縮小/藏起來時先放開鎖，再出現時重新鎖住、拿回焦點"""
+    orig = tk.Misc.grab_set
+    if getattr(orig, "_restore_fix", False):
+        return
+
+    def grab_set(self):
+        orig(self)
+        if getattr(self, "_restore_fix_bound", False):
+            return
+        try:
+            self._restore_fix_bound = True
+            top = self.winfo_toplevel()
+
+            def _unmap(e, w=self):
+                if e.widget is top:
+                    try:
+                        if w.grab_status():
+                            w.grab_release()
+                            w._restore_fix_released = True
+                    except Exception:
+                        pass
+
+            def _map(e, w=self):
+                if e.widget is top and getattr(w, "_restore_fix_released", False):
+                    try:
+                        w._restore_fix_released = False
+                        if w.winfo_exists() and not w.grab_status():
+                            orig(w)
+                        w.focus_set()
+                    except Exception:
+                        pass
+            top.bind('<Unmap>', _unmap, add='+')
+            top.bind('<Map>', _map, add='+')
+        except Exception:
+            pass
+    grab_set._restore_fix = True
+    tk.Misc.grab_set = grab_set
+
+
+_install_modal_restore_fix()
 # 簡單置中的 splash 視窗
 try:
     _sw = root.winfo_screenwidth()
@@ -104,7 +149,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 BUILD_DATE = "2026-12-14"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -434,6 +479,7 @@ def setup_data_editor_module():
     data_editor.show_large_yesno = show_large_yesno
     data_editor.show_large_yesnocancel = show_large_yesnocancel
     data_editor.show_large_choice = lambda t, m, o: show_large_choice(t, m, o)   # 12-10 物調表做好帶下一步
+    data_editor.show_large_pick = lambda t, m, o: show_large_pick(t, m, o)       # 12-14 每顆按鈕都算數(照樣匯出)
     data_editor.root = root
     data_editor.on_tool_busy = lambda s, b: _cf_tool_busy(s, b)   # _cf_tool_busy 定義在後面(這裡先包起來)
     data_editor.choose_json_file = choose_json_file  # 🔥 加入 choose_json_file 函數
@@ -4673,7 +4719,11 @@ def convert_transcript_to_final_data(transcript_json_path):
                 def _parse_land_id(land_id):
                     """'旗津區旗津段 0446-0000地號' → ('旗津區', '旗津段', '0446-0000')"""
                     m = _re.search(r'([^\s]+(?:區|鄉|鎮|市))([^\s]+段)\s*(\d+-?\d*)', land_id)
-                    return (m.group(1), m.group(2), m.group(3)) if m else (None, None, None)
+                    if not m:
+                        return (None, None, None)
+                    # 12-14：電傳謄本的地號前面已經有縣市(「高雄市OO區OO段…」)，再加 city_name 會變
+                    # 「高雄市高雄市鳥松區…」→ 物件編輯器對不上都市計畫資料，分區/建蔽/容積帶不進去
+                    return (data_editor.strip_county(m.group(1)), m.group(2), m.group(3))
 
                 # 讀取 data.json 順序
                 data_order_keys = []
@@ -4712,7 +4762,7 @@ def convert_transcript_to_final_data(transcript_json_path):
                     data_final["土地標示"] = f"{city_name}{first_a}{first_s} {','.join(lots)}地號"
                 else:
                     # 無法解析，保留原始字串
-                    data_final["土地標示"] = f"{city_name}{ordered[0]}"
+                    data_final["土地標示"] = f"{city_name}{data_editor.strip_county(ordered[0])}"
 
             # 🔥 土地標示仍為空 → 改用 data.json(案件根源)組。
             #    常見於：段名含造字(例「厦莊段」的「厦」)被PDF字型丟掉→謄本地號建號抽不到→前面組不出來。
@@ -7918,6 +7968,13 @@ def show_large_choice(title, message, options):
                        escape=None, bind_enter=False)
 
 
+def show_large_pick(title, message, options):
+    """大字多按鈕，每個按鈕都回自己的索引(最後一個不當取消)；只有 Esc／關視窗回 None。
+    12-14：分享版提醒的「照樣匯出」是最後一顆，用 show_large_choice 會被當成取消 → 按了沒下文"""
+    return _big_dialog(title, message, [(t_, c_, i) for i, (t_, c_) in enumerate(options)],
+                       escape=None, bind_enter=False)
+
+
 def show_record_filter_dialog(transcript_data):
     """彈出勾選對話框：讓使用者選擇要載入的記錄與所有權人。
 
@@ -8680,7 +8737,7 @@ def _intake_import(dl, case_dir, name, targets):
     for p in picked:
         st, inf = stat_of.get(p), info_of.get(p) or {}
         if st == TI.MISMATCH:
-            a = show_large_choice(
+            a = show_large_pick(                    # 12-14：最後一顆「重新查詢」不是取消
                 "這份不是這件的謄本",
                 f"{os.path.basename(p)}\n\n謄本上寫的是：{TI.describe(inf)}\n這個案件是：{name}\n\n要怎麼處理？",
                 [("我確定要放", "#F28C28"), ("放棄這份", "#9E9E9E"), ("重新查詢、建立新案件", "#1976D2")])
@@ -11683,7 +11740,7 @@ def _cf_open_photos():
         _open_dir()
         return
     # 12-10 使用者：先開資料夾再問 → 檔案總管晚一步跳到最前面，把問題蓋住了 → 先問，選了再開
-    ans = show_large_choice("還沒有放照片", "這個案件目前還沒有現場照片。\n\n"
+    ans = show_large_pick("還沒有放照片", "這個案件目前還沒有現場照片。\n\n"   # 12-14：「我自己複製」要能按
                             "按「挑選照片」，到照片原本存放的資料夾選照片，我幫你複製進來。\n\n"
                             "按「我自己複製」，我幫你打開「2.照片」資料夾，把現場照片複製進去就好。",
                             [("挑選照片", "#E58135"), ("我自己複製", "#9E9E9E")])
@@ -11746,7 +11803,7 @@ def _cf_export_sync(way):
     if way == "push":                        # 12-11：PPT 手動改過 → 送過去前先補轉 PDF/每頁圖
         try:
             import deck_refresh
-            if not deck_refresh.gate([case["folder"]], "送過去", show_large_choice, update_message, root.update,
+            if not deck_refresh.gate([case["folder"]], "送過去", show_large_pick, update_message, root.update,
                                      __import__("base_dir_helper").get_base_dir()):
                 update_message("📤 先去改分享版，改好再按送過去")
                 return
@@ -12392,7 +12449,7 @@ def _cf_fbpost():
         import deck_refresh
         ex = case_export.find(case["folder"]) or {}
         exp = ex.get("path") if os.path.isdir(ex.get("path") or "") else None
-        if not deck_refresh.gate([case["folder"], exp], "PO", show_large_choice, update_message, root.update,
+        if not deck_refresh.gate([case["folder"], exp], "PO", show_large_pick, update_message, root.update,
                                      __import__("base_dir_helper").get_base_dir()):
             update_message("📣 先去改分享版，改好再按 PO 到公司社團")
             return

@@ -85,6 +85,17 @@ def _guard_sep(cb, v, p):
             last["v"] = v.get()
     cb.bind("<<ComboboxSelected>>", on_sel, add="+")
 GREEN = "#1B7F3B"
+LAND_LIKE = ("land", "farm", "factory")    # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式，marketing_deck.pages_to_make)
+
+
+def _md(t):
+    """mtime → 「12/14」"""
+    import time
+    try:
+        lt = time.localtime(t)
+        return f"{lt.tm_mon}/{lt.tm_mday}"
+    except Exception:
+        return ""
 GOLD_FG = "#8A6416"
 ORANGE = "#B35400"
 FAM = "Microsoft JhengHei"
@@ -92,7 +103,7 @@ EMOJI = "Segoe UI Emoji"
 
 
 def pick(photos, facts, default_out, page="a4l", on_save=None, template="building", suggest="building", show_agents=True,
-         back_cover=False, theme="fzt", get_sections=None, cover_style="A", cover_style_p="A"):
+         back_cover=False, theme="fzt", get_sections=None, cover_style="A", cover_style_p="A", made=None):
     from marketing_deck import TEMPLATES
     try:
         import ctypes
@@ -119,7 +130,7 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
     pages = [p for p in str(page or "").split(",") if p in PAGES] or ["a4l"]     # 12-02：版面可複選(「a4l,a4p」)
     state = {"page": pages[0], "pages": pages, "template": template, "out": default_out, "show_agents": show_agents,
              "back_cover": back_cover, "theme": theme, "sections": None, "sections_tp": None, "cover": cover_style or "A",
-             "cover_p": cover_style_p or "A"}
+             "cover_p": cover_style_p or "A", "made": dict(made or {})}     # made＝{版面: 做過的時間}(12-14)
 
     def sel():
         from marketing_deck import sections_to_sel
@@ -253,6 +264,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             state["theme"] = "green"
             paint_themes()
         paint_cards()
+        paint_pages()                                 # 12-14：土地/農地/工業的 A4 直式要標「會做成橫式」
         show_covers()
 
     for i, (key, (icon, name, fits, pages, ok)) in enumerate(TEMPLATES.items()):
@@ -309,6 +321,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             for w in parts:
                 w.configure(bg=bg)
             parts[1].configure(text=("✓ " if sel else "") + PNAME[key], fg=BLUE if sel else (INK if ok else MUTED))
+            parts[3].configure(text=_page_note(key, ok), fg=ORANGE if not ok or _flat(key) else GREEN)
             cv.configure(bg=bg)
             cv.delete("all")
             pw, ph = wh
@@ -324,6 +337,18 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                 cv.create_rectangle(x0 + w_ * 0.1, yy, x0 + w_ * (0.9 - j * 0.15), yy + max(3, h_ * 0.07),
                                     fill="#D7E7FB" if ok else "#E2E8F0", outline="")
 
+    def _flat(key):
+        """土地、農地、工業版沒有直式設計：選 A4 直式會做成 A4 橫式"""
+        return key == "a4p" and state["template"] in LAND_LIKE
+
+    def _page_note(key, ok):
+        if not ok:
+            return "製作中"
+        if _flat(key):
+            return "此版型沒有直式，會做成 A4 橫式"
+        t = state["made"].get(key)
+        return f"已做過 {_md(t)}" if t else ""
+
     def choose_page(key, ok):
         if not ok:
             ui.message(root, "製作中", "A4 直式還在製作中，等各版型橫式都做好後開放。")
@@ -333,13 +358,33 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             if len(state["pages"]) == 1:
                 return
             state["pages"].remove(key)
+            focus = None
         else:
+            if _flat(key):                            # 12-14：以前悄悄改做橫式，使用者看不懂 → 講清楚、不勾
+                ui.message(root, "這個版型沒有直式",
+                           f"「{TEMPLATES[state['template']][1]}」版型只有橫式設計，沒有 A4 直式。\n\n"
+                           "要印 A4 紙，請選「A4 橫式」。\n"
+                           "一定要直式的話，請改選「透天・別墅」或「大樓・華廈」版型。")
+                return
+            done = [p for p in state["pages"] if p in state["made"]]
+            if done and len(done) == len(state["pages"]):
+                # 12-14 使用者：做過 16:9 想補 A4 直式，點了變兩個都勾、16:9 又重做一次 → 先問
+                old = "＋".join(PNAME[p] for p in done)
+                idx = ui.choice(root, "要一起重做嗎？",
+                                f"「{old}」已經做過了（{_md(max(state['made'][p] for p in done))}）。\n\n"
+                                f"這次只做「{PNAME[key]}」就好，還是「{old}」也重做一次？",
+                                [(f"只做 {PNAME[key]}", "primary"), (f"{old} 也重做", "ghost")], default=0)
+                if idx is None:
+                    return
+                if idx == 0:
+                    state["pages"].clear()
             state["pages"].append(key)
+            focus = key
         order = [k for k, *_ in PAGE_CHOICES]
         state["pages"].sort(key=order.index)
         state["page"] = state["pages"][0]
         paint_pages()
-        show_covers()                                 # 12-02：A4 直式有自己的封面樣式(直式縮圖)
+        show_covers(focus)                            # 12-02：A4 直式有自己的封面樣式(直式縮圖)；12-14 捲到剛選的那組
 
     for i, (key, name, desc, pw, ph, ok) in enumerate(PAGE_CHOICES):
         fr = tk.Frame(prow, bg="white", highlightthickness=1, highlightbackground="#CBD5E1", padx=14, pady=12,
@@ -354,7 +399,8 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         b = tk.Label(txt, text=desc, font=(FAM, 13), fg=INK2 if ok else MUTED, bg="white", anchor="w", justify="left",
                      wraplength=max(120, int((W - 120) / len(PAGE_CHOICES)) - int(PH * 1.6) - 70))
         b.pack(anchor="w")
-        c = tk.Label(txt, text="" if ok else "製作中", font=(FAM, 12, "bold"), fg=ORANGE, bg="white", anchor="w")
+        c = tk.Label(txt, text="" if ok else "製作中", font=(FAM, 12, "bold"), fg=ORANGE, bg="white", anchor="w",
+                     justify="left", wraplength=max(120, int((W - 120) / len(PAGE_CHOICES)) - int(PH * 1.6) - 70))
         c.pack(anchor="w")
         parts = [txt, a, b, c]
         ptiles[key] = (fr, cv, parts, ok, (pw, ph))
@@ -450,16 +496,38 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         tp = state["template"]
         pages = state.get("pages") or [state.get("page")]
         rows = []
-        land_like = tp in ("land", "farm", "factory")       # 只有橫式(選 A4 直式也做橫式)
+        land_like = tp in LAND_LIKE                          # 只有橫式(選 A4 直式也做橫式)
+        flat = list(dict.fromkeys("a4l" if p == "a4p" and land_like else p for p in pages if p))
+        # 12-14 使用者：標題寫清楚是哪一種版面的封面(以前只寫「橫式」，選了 A4 直式還以為沒換)
         if tp in ("land", "farm") or (tp in ("villa", "shop") and any(p != "a4p" for p in pages)):
             rows.append(("cover", "marketing_deck_land" if tp in ("land", "farm") else "marketing_deck_street",
-                         "選擇封面樣式" + ("（橫式）" if "a4p" in pages and not land_like else ""), False))
+                         f"選擇 {'＋'.join(PNAME[p] for p in flat if p != 'a4p')} 的封面樣式", False))
         if "a4p" in pages and not land_like:
-            rows.append(("cover_p", "marketing_deck_portrait",
-                         "選擇封面樣式（A4 直式）" if len(pages) > 1 else "選擇封面樣式", True))
+            rows.append(("cover_p", "marketing_deck_portrait", "選擇 A4 直式 的封面樣式", True))
         return rows
 
-    def show_covers():
+    def focus_cover(page):
+        """12-14：剛勾的版面 → 捲到它那組封面、標題亮一下"""
+        hd = (cov.get("heads") or {}).get("cover_p" if page == "a4p" else "cover")
+        if hd is None:
+            return
+        try:
+            _cv.update_idletasks()
+            y = hd.winfo_rooty() - body.winfo_rooty()
+            _cv.yview_moveto(max(0.0, (y - 20) / max(1, body.winfo_height())))
+            ws = [hd] + list(hd.winfo_children())
+            for w in ws:
+                w.configure(bg="#FFF3C4")
+            root.after(1800, lambda: [w.configure(bg=ui.BG) for w in ws if w.winfo_exists()])
+        except tk.TclError:
+            pass
+
+    def show_covers(focus=None):
+        _show_covers()
+        if focus:
+            focus_cover(focus)
+
+    def _show_covers():
         tp = state["template"]
         rows = cover_rows()
         # 11-27：點封面不重畫整區(重畫會讓畫面跳回最上面)→ key 不含選了哪個封面，選取只改框線顏色(paint_covers)
@@ -472,6 +540,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             w.destroy()
         cov["imgs"] = []
         cov["tiles"] = []
+        cov["heads"] = {}
         if not key:
             return
         try:
@@ -489,6 +558,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                 continue
             hd4 = tk.Frame(cov_box, bg=ui.BG)
             hd4.pack(fill=tk.X, pady=(16, 6))
+            cov["heads"][skey] = hd4
             tk.Label(hd4, text=title, font=(FAM, 20, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT)
             tk.Label(hd4, text="用這個案件的封面照片示範；字的位置跟做出來的簡報一樣", font=(FAM, 14), fg=INK2,
                      bg=ui.BG).pack(side=tk.LEFT, padx=16)

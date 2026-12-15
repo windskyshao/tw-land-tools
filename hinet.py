@@ -659,7 +659,17 @@ def _back_to_docquery(driver, date_text=None, pick_date=True):
     """重新整理領件區：網站已登出就自動重新登入(領件用第二類登入、不用自然人憑證)，
     再回【領件區】選回原本的日期。成功回 True"""
     try:
-        driver.refresh()
+        was = driver.current_url or ""
+    except Exception:
+        was = ""
+    # 12-14 使用者：選好日期後網址是 /EpaperDoc/DownloadData(清單頁)，以前只認 DocQuery → 明明還登入著，
+    # 按 R 卻每次都說「被登出了」又重新登入一次。清單頁不重新整理(那是送出表單的結果頁)，直接回領件區再選回日期
+    on_query = "/EpaperDoc/DocQuery" in was
+    try:
+        if on_query:
+            driver.refresh()
+        else:
+            driver.get(DOCQUERY_URL)
         time.sleep(3)
     except UnexpectedAlertPresentException:
         pass
@@ -668,6 +678,8 @@ def _back_to_docquery(driver, date_text=None, pick_date=True):
     if not _session_lost(driver):
         try:
             if "/EpaperDoc/DocQuery" in (driver.current_url or ""):
+                if pick_date and not on_query:
+                    select_date(driver, preset=date_text)
                 return True
         except Exception:
             pass
