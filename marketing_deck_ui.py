@@ -85,7 +85,7 @@ def _guard_sep(cb, v, p):
             last["v"] = v.get()
     cb.bind("<<ComboboxSelected>>", on_sel, add="+")
 GREEN = "#1B7F3B"
-LAND_LIKE = ("land", "farm", "factory")    # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式，marketing_deck.pages_to_make)
+LAND_LIKE = ("factory",)    # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式，marketing_deck.FLAT_ONLY)；土地/農地 12-15 起有直式
 
 
 def _md(t):
@@ -252,11 +252,28 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                     pass
             fr.check.configure(text=" ✓ 已選 " if sel else "", bg=BLUE if sel else bg)
 
+    def fix_flat(tell=True):
+        """12-15 同事：土地版型勾著 A4 直式(上次的設定、或先勾直式再換版型)→ 預覽、成品都是橫式卻沒講。
+        沒有直式的版型 → 直接把 A4 直式換成 A4 橫式，並說一聲"""
+        if state["template"] not in LAND_LIKE or "a4p" not in state["pages"]:
+            return False
+        pages = list(dict.fromkeys("a4l" if p == "a4p" else p for p in state["pages"]))
+        order = [k for k, *_ in PAGE_CHOICES]
+        state["pages"][:] = sorted(pages, key=order.index)
+        state["page"] = state["pages"][0]
+        if tell:
+            ui.message(root, "這個版型沒有直式",
+                       f"「{TEMPLATES[state['template']][1]}」版型只有橫式設計，沒有 A4 直式，\n"
+                       "已幫你改成「A4 橫式」（一樣是 A4 紙）。\n\n"
+                       "（其他版型都有 A4 直式）")
+        return True
+
     def choose_tpl(key, ok):
         if not ok:
             ui.message(root, "製作中", f"「{TEMPLATES[key][1]}」版型還在製作中，做好會在這裡開放。\n目前先用「大樓・華廈」版。")
             return
         state["template"] = key
+        fix_flat()
         if key == "factory" and state.get("theme") == "fzt":     # 工業版預設工業咖啡；還是可以在下面換色系
             state["theme"] = "ind"
             paint_themes()
@@ -315,13 +332,15 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
     def paint_pages():
         for key, (fr, cv, parts, ok, wh) in ptiles.items():
             sel = key in state["pages"]
+            ok = ok and not _flat(key)                # 12-15 使用者：沒有的不要讓人選 → 工業版的 A4 直式整格變灰
+            fr.configure(cursor="hand2" if ok else "arrow")
             bg = BLUE_BG if sel else ("white" if ok else "#F1F5F9")
             fr.configure(bg=bg, highlightbackground=BLUE if sel else ("#CBD5E1" if ok else "#E2E8F0"),
                          highlightthickness=3 if sel else 1)
             for w in parts:
                 w.configure(bg=bg)
             parts[1].configure(text=("✓ " if sel else "") + PNAME[key], fg=BLUE if sel else (INK if ok else MUTED))
-            parts[3].configure(text=_page_note(key, ok), fg=ORANGE if not ok or _flat(key) else GREEN)
+            parts[3].configure(text=_page_note(key, ok), fg=ORANGE if not ok else GREEN)
             cv.configure(bg=bg)
             cv.delete("all")
             pw, ph = wh
@@ -338,14 +357,14 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                                     fill="#D7E7FB" if ok else "#E2E8F0", outline="")
 
     def _flat(key):
-        """土地、農地、工業版沒有直式設計：選 A4 直式會做成 A4 橫式"""
+        """工業版還沒有直式設計(土地/農地 12-15 起有)：A4 直式不能選"""
         return key == "a4p" and state["template"] in LAND_LIKE
 
     def _page_note(key, ok):
+        if _flat(key):
+            return "工業版還沒有直式，請選 A4 橫式"
         if not ok:
             return "製作中"
-        if _flat(key):
-            return "此版型沒有直式，會做成 A4 橫式"
         t = state["made"].get(key)
         return f"已做過 {_md(t)}" if t else ""
 
@@ -364,7 +383,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                 ui.message(root, "這個版型沒有直式",
                            f"「{TEMPLATES[state['template']][1]}」版型只有橫式設計，沒有 A4 直式。\n\n"
                            "要印 A4 紙，請選「A4 橫式」。\n"
-                           "一定要直式的話，請改選「透天・別墅」或「大樓・華廈」版型。")
+                           "（其他版型都有 A4 直式）")
                 return
             done = [p for p in state["pages"] if p in state["made"]]
             if done and len(done) == len(state["pages"]):
@@ -499,7 +518,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         land_like = tp in LAND_LIKE                          # 只有橫式(選 A4 直式也做橫式)
         flat = list(dict.fromkeys("a4l" if p == "a4p" and land_like else p for p in pages if p))
         # 12-14 使用者：標題寫清楚是哪一種版面的封面(以前只寫「橫式」，選了 A4 直式還以為沒換)
-        if tp in ("land", "farm") or (tp in ("villa", "shop") and any(p != "a4p" for p in pages)):
+        if tp in ("land", "farm", "villa", "shop") and any(p != "a4p" for p in pages):
             rows.append(("cover", "marketing_deck_land" if tp in ("land", "farm") else "marketing_deck_street",
                          f"選擇 {'＋'.join(PNAME[p] for p in flat if p != 'a4p')} 的封面樣式", False))
         if "a4p" in pages and not land_like:
@@ -610,10 +629,16 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         state[skey] = k
         paint_covers()
 
+    flat0 = fix_flat(tell=False)                      # 上次存的是 A4 直式、這次是土地版 → 一開就換成 A4 橫式
     paint_cards()
     paint_pages()
     paint_themes()
     show_covers()
+    if flat0:
+        root.after(300, lambda: ui.message(root, "這個版型沒有直式",
+                                           f"「{TEMPLATES[state['template']][1]}」版型只有橫式設計，沒有 A4 直式，\n"
+                                           "上次選的「A4 直式」已改成「A4 橫式」（一樣是 A4 紙）。\n\n"
+                                           "（其他版型都有 A4 直式）"))
 
     # ---- 頁尾 ----
     tk.Label(foot, text="選好按「下一步」選頁面內容；之後也可以按「‹ 上一步」回來改", font=(FAM, 13), fg=INK2,

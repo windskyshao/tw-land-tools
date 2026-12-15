@@ -602,6 +602,30 @@ def facilities(M, deck, C, f, pdf):
 
 
 # ---------------------------------------------------------------- 使用分區：都市計畫截圖(只取地圖區)＋分區/建蔽容積
+def zoning_map(png, tmp):
+    """使用分區截圖 → 只留地圖區的 PNG。回傳 (圖檔, 資料來源字)。A4 直式(marketing_deck_portrait)也用"""
+    from PIL import Image
+    if png.lower().endswith(".pdf"):
+        import fitz
+        pm = fitz.open(png)[0].get_pixmap(dpi=200)
+        im = Image.frombytes("RGB", (pm.width, pm.height), pm.samples)
+        w, h = im.size
+        box_ = (int(w * 0.395), int(h * 0.145), w, int(h * 0.985))
+    else:
+        im = Image.open(png).convert("RGB")
+        w, h = im.size
+        box_ = None
+    nlsc = "國土測繪" in os.path.basename(png)
+    if nlsc:
+        box_ = (int(w * 0.045), int(h * 0.16), w, int(h * 0.89))
+    crop = im.crop(box_ or (int(w * 0.215), int(h * 0.18), w, int(h * 0.92)))
+    out = os.path.join(tmp, f"zone_map_{abs(hash(png)) % 100000}.png")
+    crop.save(out)
+    src = ("國土測繪圖資服務雲(地籍)；分區依物件資料" if nlsc else
+           "全國土地使用分區資料查詢系統，僅供參考" if box_ else "都市計畫地理資訊系統")
+    return out, src
+
+
 def zoning(M, deck, C, f, png):
     from PIL import Image
     from pptx.util import Inches

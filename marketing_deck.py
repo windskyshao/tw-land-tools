@@ -2534,10 +2534,11 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
         import marketing_deck_factory
         return marketing_deck_factory.build(sys.modules[__name__], case_dir, base_dir, d, exp, chosen, out_path, f,
                                             show_agents=show_agents, sel=sel)
-    if template in ("land", "farm"):         # 土地版也只有橫式(滿版空拍)
-        if REAL_H > REAL_W:
-            log("（土地版目前只有橫式，已改用 A4 橫式）")
-            set_page("a4l")
+    if template in ("land", "farm") and REAL_H > REAL_W:      # 12-15 使用者：土地版也要 A4 直式 → 直式排版(土地內容)
+        import marketing_deck_portrait
+        return marketing_deck_portrait.build(sys.modules[__name__], case_dir, base_dir, d, exp, chosen, out_path, f,
+                                             show_agents=show_agents, back_cover=True, sel=sel, template=template)
+    if template in ("land", "farm"):         # 土地版橫式(滿版空拍)
         import marketing_deck_land
         return marketing_deck_land.build(sys.modules[__name__], case_dir, base_dir, d, exp, chosen, out_path, f,
                                          show_agents=show_agents, sel=sel, farm=is_farm(d))
@@ -3237,14 +3238,17 @@ def main():
             pass
 
 
+FLAT_ONLY = ("factory",)     # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式)
+
+
 def pages_to_make(page, template):
-    """「a4l,a4p」→ ["a4l", "a4p"]；土地、工業版只有橫式 → A4 直式改 A4 橫式(重複的只做一次)"""
+    """「a4l,a4p」→ ["a4l", "a4p"]；工業版只有橫式 → A4 直式改 A4 橫式(重複的只做一次)。土地/農地 12-15 起有直式"""
     out = []
     for p in str(page or "").split(","):
         p = p.strip()
         if p not in PAGES:
             continue
-        if p == "a4p" and template in ("land", "farm", "factory"):
+        if p == "a4p" and template in FLAT_ONLY:
             p = "a4l"
         if p not in out:
             out.append(p)

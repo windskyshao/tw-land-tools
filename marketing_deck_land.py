@@ -471,6 +471,47 @@ def Pt_(n):
     return Pt(n)
 
 
+def farm_rows(M, f, d):
+    """農地資訊左邊的資料卡＋右邊說明要用的數字(橫式、A4 直式共用)：(rows, 公頃, 坪, 都市農業區?, 高雄?)"""
+    land = M._num(f.get("land"))
+    m2 = land * PING_M2 if land else 0
+    ha = m2 / 10000
+    urban = _is_urban_farm(f, d)
+    kh = urban and _city(d) == "高雄市"
+    zone = ("都市計畫農業區" if urban else
+            str(d.get("非都市土地使用地類別") or "").replace("(空白) / (空白)", "").strip() or mf._zone(f, d))
+    rows = [("使用分區" if urban else "使用地類別", zone),
+            ("土地面積", f"{land:g} 坪（約 {ha:.3f} 公頃、{m2:,.0f} ㎡）" if land else ""),
+            ("臨路寬度", f.get("road_w", "")), ("面寬／深度", f.get("dims_show") or "")]
+    if kh and land:
+        if ha >= 0.25:
+            a = m2 * 0.10
+            rows.append(("農舍可建（上限估算）",
+                         f"建築面積 ≤ {a:,.0f} ㎡（約 {a / PING_M2:,.0f} 坪）・總樓地板 ≤ {min(KH_HOUSE_M2, a * 4):,.0f} ㎡"))
+        else:
+            rows.append(("農舍", "面積未達 0.25 公頃，不能單獨申請農舍"))
+    return [r for r in rows if r[1]], ha, land, urban, kh
+
+
+def farm_blocks(M, f, d):
+    """農地資訊右邊說明(A4 直式用)：(標題, 狀態字, 達標?, [(小標, [條列])], 出處)"""
+    _, ha, land, urban, kh = farm_rows(M, f, d)
+    if _is_farmland(f, d):
+        ok = ha >= 0.25
+        st = ("✓ 本筆面積已達 0.25 公頃" if ok else "✗ 本筆面積未達 0.25 公頃，不能單獨申請農舍") if land else ""
+        return "農舍興建條件（一般規定）", st, ok, [("", list(FARM_HOUSE))], "依農業用地興建農舍辦法，實際以申請人資格與主管機關審查為準。"
+    if urban:
+        ok = ha >= 0.25
+        st = (f"✓ 本筆約 {ha:.3f} 公頃，已達申請農舍的 0.25 公頃門檻" if ok else
+              f"✗ 本筆約 {ha:.3f} 公頃，未達 0.25 公頃，不能單獨申請農舍") if land else ""
+        blocks = [("可以做" + ("（高雄市規定）" if kh else ""), list(KH_FARM_DO if kh else URBAN_FARM_DO)),
+                  ("持有與交易優勢", list(URBAN_FARM_PLUS)), ("誰能申請農舍", [FARM_HOUSE_WHO])]
+        src = ("依都市計畫法高雄市施行細則（115.6.1 修正）" if kh else f"依{_city(d) or '當地'}都市計畫施行細則") + \
+            "、農業發展條例、農業用地興建農舍辦法整理；實際以主管機關審查為準。"
+        return "都市計畫農業區：能做什麼", st, ok, blocks, src
+    return "使用說明", "", True, [("", ["此筆不是非都市「農牧用地」，可作的用途與興建條件請洽專案人員確認。"])], ""
+
+
 def farm_slide(M, deck, C, f, d):
     from pptx.util import Inches
     from pptx.enum.text import MSO_ANCHOR
