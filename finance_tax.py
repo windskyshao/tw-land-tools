@@ -3431,8 +3431,16 @@ def enhanced_main():
         flush_print(f"[警告] 讀取 data.json 比對失敗：{_e}")
 
     if not folder_name:
-        folder_name = label_for_lot_dir(district0, section0, lot_display)
-        flush_print(f"✓ 與 data.json 無交集，依謄本第一筆建立資料夾：{folder_name}")
+        # 12-16：用手上的謄本建案件時，主程式資料夾用「地號最小」那筆；這裡也一樣(同段裡最小)，
+        #        不然稅額結果跑到另一個資料夾，物件編輯器讀不到
+        def _lot_key(p):
+            m = re.match(r"^\s*(\d+)(?:-(\d+))?", str(p.get("lot_display", "") or p.get("lot_number", "")))
+            return (int(m.group(1)), int(m.group(2) or 0)) if m else (10 ** 9, 0)
+        same = [p for p in payloads if p.get("district", "").strip() == district0
+                and p.get("section_hint", "").strip() == section0]
+        pmin = min(same or [p0], key=_lot_key)
+        folder_name = label_for_lot_dir(district0, section0, pmin.get("lot_display", "") or pmin.get("lot_number", ""))
+        flush_print(f"✓ 與 data.json 無交集，依謄本上最小的地號建立資料夾：{folder_name}")
 
     # 🔥 使用 get_work_folder 確保在主程式目錄下建立資料夾
     from base_dir_helper import get_work_folder

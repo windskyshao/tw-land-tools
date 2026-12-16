@@ -149,7 +149,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 BUILD_DATE = "2026-12-14"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -4444,6 +4444,19 @@ def convert_transcript_to_final_data(transcript_json_path):
             update_message("[錯誤] 結構化 JSON 為空")
             return
 
+        # 12-16：已建好的案件重跑結構化 → 謄本上有、data.json 沒有的地號自動補進去(以前用謄本建的只寫了第一筆)
+        try:
+            _added = _sync_lots_from_transcript(transcript_data)
+            if _added:
+                update_message(f"📝 data.json 補上謄本裡的 {len(_added)} 筆地號：" +
+                               "、".join(f"{e.get('section', '')} {e.get('lot_number', '')}" for e in _added))
+                with open(os.path.join(PROGRAM_DIR, 'data.json'), 'r', encoding='utf-8') as _f:
+                    _dl_now = json.load(_f)
+                update_message("📋 data.json 現在" + _lots_summary(_dl_now, limit=50).replace("\n", "\n   "))
+                update_message("   → 新補的地號還沒查過附件資料(都市計畫分區…)，要的話重跑一次那幾項")
+        except Exception as _e:
+            update_message(f"[提示] 檢查 data.json 地號時略過：{_e}")
+
         # 🔥 先分離土地謄本和建物謄本（支援第一類和第二類）
         land_transcripts = [t for t in transcript_data if "土地謄本" in t.get("謄本類型", "")]
         building_transcripts = [t for t in transcript_data if "建物謄本" in t.get("謄本類型", "")]
@@ -4740,14 +4753,23 @@ def convert_transcript_to_final_data(transcript_json_path):
                 except Exception:
                     pass
 
-                # 依 data.json 順序排序（未匹配附在後面）
+                # 依 data.json 順序排序；data.json 沒有的附在後面、照地號由小到大
+                # (12-16 使用者：「101-1,105,120,101-3,110-1,110」→ 原本照謄本處理順序，看起來亂)
+                def _lot_num(l):
+                    try:
+                        a, b = _norm_lot(l).split('-', 1)
+                        return (int(a), int(b))
+                    except (ValueError, AttributeError):
+                        return (10 ** 9, 0)
+
                 def _sort_key(land_id):
                     a, s, l = _parse_land_id(land_id)
                     if a and s and l:
                         k = (a, s, _norm_lot(l))
                         if k in data_order_keys:
-                            return data_order_keys.index(k)
-                    return len(data_order_keys) + 1
+                            return (data_order_keys.index(k), 0, 0)
+                        return (len(data_order_keys),) + _lot_num(l)
+                    return (len(data_order_keys) + 1, 0, 0)
 
                 ordered = sorted(all_land_ids, key=_sort_key)
 
@@ -8223,6 +8245,8 @@ def _apply_filter_and_convert(latest_json):
     ):
         update_message(f"[載入] 全部 {kept} 筆記錄、所有權人未過濾")
         convert_transcript_to_final_data(latest_json)
+        for _m in _tax_follow_picked(all_records, _case_other_dir()):   # 12-16 之前只勾部分的 → 稅額還原成全部合計
+            update_message(_m)
         # 🔥 全選分支也刷新狀態列（latest_json 可能在前面被重排過）
         try:
             update_json_status_display()
@@ -8258,6 +8282,9 @@ def _apply_filter_and_convert(latest_json):
 
     # convert 會把全域 selected_json_path 設成 filtered_path（這正是我們要的）
     convert_transcript_to_final_data(filtered_path)
+    # 12-16 使用者：只勾部分所有權人 → 物件編輯器的土增稅只加總勾選的(結構化程式裡先算好的稅是全部所有權人)
+    for _m in _tax_follow_picked(filtered, other_dir):
+        update_message(_m)
     # 確保全域與 config 都指向 filtered_path（雙保險，避免後續流程拿到原始檔）
     global selected_json_path
     selected_json_path = filtered_path
@@ -8273,6 +8300,102 @@ def _apply_filter_and_convert(latest_json):
     except Exception:
         pass
     return True, f"已載入過濾後 {kept}/{total} 筆（檔案：{filtered_name}）"
+
+
+def _tax_int(v):
+    try:
+        return int(float(str(v).replace(",", "").replace("元", "").strip() or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _picked_land_owners(records):
+    """勾選後的謄本記錄 → 土地的 [(地號key, 所有權人, 統一編號)](土增稅只算土地)"""
+    out = []
+    for r in records or []:
+        if not isinstance(r, dict) or "土地" not in str(r.get("謄本類型", "")):
+            continue
+        m = re.search(r"(\d+)(?:-(\d+))?\s*地號", _norm_digits((r.get("基本資訊") or {}).get("地號建號", "")))
+        lk = (int(m.group(1)), int(m.group(2) or 0)) if m else None
+        for o in r.get("所有權部") or []:
+            if isinstance(o, dict):
+                out.append((lk, str(o.get("所有權人", "")).strip(), str(o.get("統一編號", "")).strip()))
+    return out
+
+
+def _tax_row_picked(row, picked):
+    """土增稅明細的一列是不是勾選的所有權人：名字一樣(公同共有會寫成「王大明等3人…」)；沒名字才比統一編號；
+    明細有地號(財政部版)就要同一筆地號"""
+    name = str(row.get("所有權人", "")).strip()
+    oid = str(row.get("統一編號", "")).strip()
+    lot = str(row.get("地號", "") or "").strip()
+    lk = _lot_no_key(lot) if lot else None
+    for pl, pn, pid in picked:
+        if lk is not None and pl is not None and pl != lk:
+            continue
+        if name and pn:
+            if name == pn or name.startswith(pn + "等"):
+                return True
+        elif oid and pid and oid == pid:
+            return True
+    return False
+
+
+def _tax_follow_picked(records, other_dir):
+    """12-16 使用者：只勾部分所有權人時，物件編輯器的土增稅(自用／一般)要只加總勾選的。
+    結構化程式裡順便算的稅是勾選前算的(全部所有權人) → 照 *tax_result.json 的「詳細資料」只加勾選的人，
+    原本的合計留在「全部所有權人合計」(之後改勾全部會還原)。回傳要說給使用者聽的訊息"""
+    msgs = []
+    picked = _picked_land_owners(records)
+    if not picked or not other_dir or not os.path.isdir(other_dir):
+        return msgs
+    for fn in ("財政部_tax_result.json", "高雄市_tax_result.json"):
+        p = os.path.join(other_dir, fn)
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            rows = [r for r in (d.get("詳細資料") or []) if isinstance(r, dict)]
+            if not rows:
+                continue
+            full = d.get("全部所有權人合計") or {"自用住宅稅額": d.get("自用住宅稅額", 0),
+                                              "一般土地稅額": d.get("一般土地稅額", 0)}
+            keep = [r for r in rows if _tax_row_picked(r, picked)]
+            src = fn.split("_")[0]
+            if len(keep) == len(rows):                      # 勾的是全部(或明細本來就只有勾選的) → 用原本合計
+                if "全部所有權人合計" not in d:
+                    continue
+                d["自用住宅稅額"], d["一般土地稅額"] = _tax_int(full["自用住宅稅額"]), _tax_int(full["一般土地稅額"])
+                d.pop("全部所有權人合計", None)
+                d.pop("只加總勾選的所有權人", None)
+                msgs.append(f"[土增稅] {src}：勾選全部所有權人 → 用全部合計")
+            else:
+                d["全部所有權人合計"] = full
+                d["自用住宅稅額"] = sum(_tax_int(r.get("自用稅額")) for r in keep)
+                d["一般土地稅額"] = sum(_tax_int(r.get("一般稅額")) for r in keep)
+                d["只加總勾選的所有權人"] = [r.get("所有權人", "") for r in keep]
+                msgs.append(f"[土增稅] {src}：只加總勾選的 {len(keep)}/{len(rows)} 筆所有權人 → "
+                            f"自用 {d['自用住宅稅額']:,} 元、一般 {d['一般土地稅額']:,} 元"
+                            f"（全部合計：自用 {_tax_int(full['自用住宅稅額']):,}、一般 {_tax_int(full['一般土地稅額']):,}）")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            msgs.append(f"[土增稅] {fn} 依勾選加總失敗：{e}")
+    if msgs and any("只加總" in m for m in msgs):
+        msgs.append("   （「1.基本資料」裡的土增稅試算表 PDF 還是列全部所有權人；要只列勾選的，重算一次土增稅）")
+    return msgs
+
+
+def _case_other_dir():
+    """目前案件的 4.其他相關(照 data.json 第一筆)"""
+    try:
+        with open(get_data_json_path(), "r", encoding="utf-8") as f:
+            d0 = (json.load(f) or [{}])[0]
+        return get_work_folder(os.path.join(f"{d0.get('area', '')}{d0.get('section', '')}-{d0.get('lot_number', '')}",
+                                            "4.其他相關"))
+    except Exception:
+        return None
 
 
 def show_lot_selection_dialog(title, intro, entries):
@@ -8678,12 +8801,77 @@ def _transcript_intake_run(force=False):
         f"案件【{name}】\n\n{TI.checklist_text(cov)}\n\n"
         "還沒調 → 帶你去調（電子或電傳）。\n已經調好、放在電腦裡 → 從那個資料夾拿進來，程式會幫你看是不是這件的。",
         [("📥 還沒調，現在調", "#55B092"), ("📂 已經調好了，從資料夾拿進來", "#1976D2"), ("先不用", "#9E9E9E")])
+    _intake_remember(case_dir, ("fetch", "import")[ans] if ans in (0, 1) else "skip")
     if ans == 0:
         _intake_fetch()
     elif ans == 1:
         _intake_import(dl, case_dir, name, targets)
     else:
         update_message(f"📄 謄本先不處理（{len(missing)} 筆還沒有謄本）。要調：【謄本與土增稅】全國地政電子謄本／電傳資訊系統")
+
+
+def _intake_remember(case_dir, answer):
+    """記住這件「謄本調了嗎／手上有沒有」的回答(fetch 去調、import 從資料夾拿、skip 先不用)，
+    存在 4.其他相關/case_stage.json 的 intake。第 2 步按鈕看它決定要不要再問(_trans_gate)"""
+    try:
+        p = os.path.join(case_dir, "4.其他相關", "case_stage.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        d["intake"] = answer
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception as e:
+        update_message(f"[提醒] 記住謄本回答失敗：{e}")
+
+
+def _intake_answer(case_dir):
+    try:
+        with open(os.path.join(case_dir, "4.其他相關", "case_stage.json"), encoding="utf-8") as f:
+            return json.load(f).get("intake")
+    except Exception:
+        return None
+
+
+def _trans_gate(kind):
+    """12-16 使用者：手上已經有謄本，還是常被「歡迎回來」/第 2 步的「電子謄本」大按鈕帶去調(要付錢)。
+    按下去先問「這件的謄本手上已經有了嗎？」。這件之前已經回答過(去調／從資料夾拿)就不再問，直接開；
+    之前選「先不用」(自己略過)或從來沒問過 → 再問。回傳 True＝照原本的開調謄本程式"""
+    dl, case_dir, name = _intake_case()
+    if not dl or not case_dir:
+        return True
+    if _intake_answer(case_dir) in ("fetch", "import"):
+        return True
+    check = ""
+    targets = []
+    try:
+        import transcript_intake as TI
+        targets = TI.case_targets(dl)
+        have, tg = _intake_scan(TI.pdfs_in(os.path.join(case_dir, "0.謄本"), limit=300), targets)
+        check = TI.checklist_text(TI.coverage(tg, have)) + "\n\n"
+    except Exception:
+        pass
+    label = "電子謄本" if kind == "epaper" else "電傳"
+    ans = show_large_choice(
+        "這件的謄本手上已經有了嗎？",
+        f"案件【{name}】\n\n{check}"
+        f"還沒有 → 開「{label}」去調（要付費）。\n"
+        "已經有、放在電腦裡 → 從那個資料夾拿進來，程式會幫你看是不是這件的。\n\n"
+        "（這件回答過就不會再問）",
+        [(f"📥 還沒有，去調（{label}）", "#55B092"), ("📂 已經有了，從資料夾拿進來", "#1976D2"), ("取消", "#9E9E9E")])
+    if ans == 0:
+        _intake_remember(case_dir, "fetch")
+        return True
+    if ans == 1:
+        _intake_remember(case_dir, "import")
+        if targets:
+            root.after(100, lambda: _intake_import(dl, case_dir, name, targets))
+        return False
+    update_message("📄 沒有開調謄本")
+    return False
 
 
 def _intake_fetch(missing_note=""):
@@ -8847,8 +9035,15 @@ def open_quick_lookup(text):
         """建好／加好就問：這個案子還有別的地號、門牌嗎？有 → 面板再開，這次「加入○○」是主角"""
         import deal_ui
         name = quick_case.case_name(os.path.join(PROGRAM_DIR, 'data.json')) or "這個案件"
+        lots_txt = ""
+        try:                    # 12-16 使用者：建好 data.json 要秀出已經有哪幾筆，比較明瞭
+            with open(os.path.join(PROGRAM_DIR, 'data.json'), 'r', encoding='utf-8') as _f:
+                lots_txt = "\n\n📋 data.json 目前" + _lots_summary(json.load(_f), limit=8)
+            update_message(lots_txt.strip().replace("\n", "\n   "))
+        except Exception:
+            pass
         if deal_ui.message(root, "還有要加的嗎？",
-                           f"已存進【{name}】。\n\n這個案子還有其他地號或門牌要加進來嗎？",
+                           f"已存進【{name}】。{lots_txt}\n\n這個案子還有其他地號或門牌要加進來嗎？",
                            kind="ask", ok="還有，繼續查", cancel="沒有了",
                            cancel_color="#55B092", center_screen=True):   # 12-04 使用者：放正中間、「沒有了」也上色
             quick_case.set_intent("add", name)
@@ -10831,9 +11026,95 @@ _STRUCT_TOOLS = {"電子": ("電子謄本結構化", "GUI_transcript_pdf 1141021
                  "電傳": ("電傳謄本結構化", "GUI_telereport.py")}
 
 
-def _trans_lot_info(data):
-    """結構化資料 → 第一筆土地謄本的 {city, area, section, lot_number}(lot_number 跟 data.json 一樣：2165、3645-31)；
-    沒有土地謄本或看不懂回 None"""
+def _lots_sorted(entries):
+    """data.json 用的地號清單照地號由小到大排(12-16 使用者：資料夾要用最小的地號，data.json 也照順序)。
+    同一段：101 < 101-1 < 101-3 < 105 < 110 < 110-1；不同段照段第一次出現的先後，不打散。重複的只留第一筆"""
+    _num = _lot_no_key
+    sec_order, seen, out = {}, set(), []
+    for e in entries:
+        k = (e.get("area", ""), e.get("section", ""), _num(e.get("lot_number")))
+        if k in seen:
+            continue
+        seen.add(k)
+        sec_order.setdefault(k[:2], len(sec_order))
+        out.append(e)
+    return sorted(out, key=lambda e: (sec_order[(e.get("area", ""), e.get("section", ""))], _num(e.get("lot_number"))))
+
+
+def _lot_no_key(lot):
+    """地號 → (母號, 子號)：101-1、0101-0001、01010001 都是 (101, 1)；看不懂 → (10**9, 0)"""
+    s = str(lot or "").strip().replace("地號", "")
+    m = re.match(r"^(\d+)-(\d+)$", s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    if re.fullmatch(r"\d{8}", s):
+        return int(s[:4]), int(s[4:])
+    m = re.match(r"^(\d+)", s)
+    return (int(m.group(1)), 0) if m else (10 ** 9, 0)
+
+
+def _lots_summary(dl, limit=12):
+    """data.json 的地號清單 → 給人看的文字(12-16 使用者：建好 data.json 要秀出建了哪幾筆，比較明瞭)
+    「共 3 筆：\\n　1. OO區XX段 101-1 地號（建號 123、OO路100號）…」"""
+    rows = [e for e in (dl or []) if isinstance(e, dict)]
+    out = [f"共 {len(rows)} 筆："]
+    for i, e in enumerate(rows[:limit], 1):
+        t = f"　{i}. {e.get('area', '')}{e.get('section', '')} {e.get('lot_number', '')} 地號"
+        extra = "、".join(x for x in ((f"建號 {e['build_no']}" if e.get("build_no") else ""), e.get("door") or "") if x)
+        out.append(t + (f"（{extra}）" if extra else ""))
+    if len(rows) > limit:
+        out.append(f"　…還有 {len(rows) - limit} 筆")
+    return "\n".join(out)
+
+
+def _merge_lots(existing, new_entries):
+    """已經有的 data.json ＋ 謄本上的地號 → (合併後清單, 補上的那幾筆)。
+    第一筆固定不動(案件資料夾名稱跟著它)，原本的資料(座標、建號、門牌…)都留著；
+    補進來的跟原本第二筆以後的一起照地號由小到大排。沒有要補的 → 原清單原樣回傳、補上的是 []"""
+    def key(e):
+        return (str(e.get("section", "")).strip(), _lot_no_key(e.get("lot_number")))
+    have = {key(e) for e in existing if isinstance(e, dict)}
+    added = []
+    for e in new_entries:
+        k = key(e)
+        if k not in have:
+            have.add(k)
+            added.append(dict(e))
+    if not added or not existing:
+        return list(existing), added
+    return [existing[0]] + _lots_sorted(list(existing[1:]) + added), added
+
+
+def _sync_lots_from_transcript(transcript_data):
+    """重跑謄本結構化(已建好的案件)：謄本上有、data.json 沒有的地號自動補進 data.json(主檔＋案件資料夾兩份)。
+    12-16 使用者：之前用謄本建的案件 data.json 只寫了第一筆，其他地號沒進去 → 都市計畫查詢等附件只查到那一筆。
+    防呆：data.json 第一筆要在這份謄本裡(確定是同一件)才補。回傳補上的清單"""
+    p = os.path.join(PROGRAM_DIR, "data.json")
+    if not os.path.exists(p):
+        return []
+    with open(p, "r", encoding="utf-8") as f:
+        dl = json.load(f)
+    if not isinstance(dl, list) or not dl:
+        return []
+    new = _trans_lot_info(transcript_data, all_lots=True) or _building_case_entries(transcript_data)
+    first = dl[0]
+    fk = (str(first.get("section", "")).strip(), _lot_no_key(first.get("lot_number")))
+    if fk not in {(str(e["section"]).strip(), _lot_no_key(e["lot_number"])) for e in new}:
+        return []                                   # 不是這件的謄本 → 不動
+    for e in new:                                   # 縣市跟原本第一筆一致
+        if first.get("city") and not e.get("city"):
+            e["city"] = first["city"]
+    merged, added = _merge_lots(dl, new)
+    if added:
+        save_data_json(merged)
+    return added
+
+
+def _trans_lot_info(data, all_lots=False):
+    """結構化資料 → 地號最小那筆土地謄本的 {city, area, section, lot_number}(lot_number 跟 data.json 一樣：2165、3645-31)；
+    沒有土地謄本或看不懂回 None。all_lots=True → 回全部土地(照地號由小到大，給 data.json 用)，沒有回 []
+    (12-16 前只取結構化資料的第一筆：轉出來的順序是處理檔案的順序，不一定最小，data.json 也只寫一筆)"""
+    found = []
     for item in (data if isinstance(data, list) else [data]):
         if not isinstance(item, dict) or "土地" not in str(item.get("謄本類型", "")):
             continue
@@ -10863,8 +11144,11 @@ def _trans_lot_info(data):
         if not city:
             city = get_city_from_district(area)[0] or ""
         lot = str(int(m.group(1))) + (f"-{int(m.group(2))}" if m.group(2) and int(m.group(2)) else "")
-        return {"city": city, "area": area, "section": section, "lot_number": lot}
-    return None
+        found.append({"city": city, "area": area, "section": section, "lot_number": lot})
+    found = _lots_sorted(found)
+    if all_lots:
+        return found
+    return found[0] if found else None
 
 
 def _norm_digits(s):
@@ -10932,7 +11216,7 @@ def _building_case_entries(data):
                 entries.append(e)
             if all(b["build_no"] != bno for b in e["builds"]):
                 e["builds"].append({"build_no": bno, "door": door})
-    return entries
+    return _lots_sorted(entries)     # 12-16：照坐落地號由小到大(資料夾用最小的)
 
 
 def _copy_into(src, dst_dir, name=None):
@@ -11079,7 +11363,18 @@ def _solo_make_current(data_json, trans):
     except Exception:
         pass
     try:
-        convert_transcript_to_final_data(trans)      # 物件編輯器要用的資料(跟連續模式一樣，全部帶入不跳勾選)
+        # 12-16 同事：用手上的謄本建案件(不管結構化完按「算土增稅」還是「退出程式」)都沒問要帶哪幾筆、哪些所有權人
+        #       → 原本這條路寫死「全部帶入不跳勾選」。改成跟一般帶入結構化一樣跳勾選視窗；
+        #       勾選視窗按取消/關掉 → 照舊全部帶入(資料夾就是照這批謄本建的，不帶會變空的)
+        update_message("請於勾選視窗選擇要載入的記錄與所有權人...")
+        ok, why = _apply_filter_and_convert(trans)
+        if ok:
+            update_message(f"[載入] {why}")
+        elif "取消" in why:
+            update_message("[載入] 勾選視窗沒選 → 全部帶入")
+            convert_transcript_to_final_data(trans)
+        else:
+            update_message(f"[載入] {why}")
     except Exception as e:
         update_message(f"[提示] 轉物件資料失敗（不影響土增稅）：{e}")
     try:
@@ -11153,9 +11448,11 @@ def _solo_struct_build(st):
     try:
         with open(js, encoding="utf-8") as f:
             data = json.load(f)
-        info = _trans_lot_info(data)
-        # 有土地謄本：照舊用第一筆土地(一筆)；只有建物謄本：用建物坐落地號(可能好幾筆，資料夾用第一筆)
-        entries = [info] if info else _building_case_entries(data)
+        # 12-16：有土地謄本 → 全部土地地號照由小到大寫進 data.json(原本只寫結構化資料的第一筆)；
+        #        只有建物謄本 → 建物坐落地號(也照由小到大)。資料夾一律用第一筆＝地號最小的
+        land_entries = _trans_lot_info(data, all_lots=True)
+        info = land_entries[0] if land_entries else None
+        entries = land_entries or _building_case_entries(data)
     except Exception:
         entries = []
     bld_only = bool(entries) and not info
@@ -11188,7 +11485,20 @@ def _solo_struct_build(st):
         if xl:
             _copy_into(xl, odir)
         dj = os.path.join(odir, "data.json")
-        if not os.path.exists(dj):
+        dj_added = None                         # None＝新寫的；[]＝原本就有、沒缺；[...]＝原本就有、補上這幾筆
+        if os.path.exists(dj):
+            # 12-16：已建好的案件(以前只寫了第一筆)→ 謄本上有、data.json 沒有的地號補進去，原本的資料不動
+            try:
+                with open(dj, encoding="utf-8") as f:
+                    old_dl = json.load(f)
+                merged, dj_added = _merge_lots(old_dl if isinstance(old_dl, list) else [], entries)
+                if dj_added and old_dl:
+                    with open(dj, "w", encoding="utf-8") as f:
+                        json.dump(merged, f, ensure_ascii=False, indent=4)
+            except Exception as e:
+                dj_added = []
+                update_message(f"[謄本結構化] 檢查原本的 data.json 略過：{e}")
+        else:
             with open(dj, "w", encoding="utf-8") as f:
                 json.dump(entries, f, ensure_ascii=False, indent=4)
             sp = os.path.join(odir, "case_stage.json")
@@ -11214,6 +11524,23 @@ def _solo_struct_build(st):
     msg = f"轉好了：{name}\n\n已放進案件資料夾：\n　• 謄本 PDF → 0.謄本\n　• 結構化資料 → 4.其他相關"
     if tax_pdf:
         msg += "\n　• 土增稅試算表 → 1.基本資料（結構化程式裡已經算好）"
+    # 12-16 使用者：建好 data.json 要秀出建了哪幾筆
+    try:
+        with open(dj, encoding="utf-8") as f:
+            dl_now = json.load(f)
+        if dj_added is None:
+            head = "data.json 建好了（照地號由小到大，資料夾用最小的那筆）"
+        elif dj_added:
+            head = (f"這個案件原本就有 data.json，補上謄本裡的 {len(dj_added)} 筆："
+                    + "、".join(f"{e['section']} {e['lot_number']}" for e in dj_added)
+                    + "\n（新補的地號還沒查過附件資料，例如都市計畫分區，要的話重跑那幾項）\ndata.json 現在")
+        else:
+            head = "這個案件原本就有 data.json，謄本裡的地號都已經在裡面"
+        summary = _lots_summary(dl_now)
+        msg += f"\n\n📋 {head}{'' if head.endswith('現在') else '，'}{summary}"
+        update_message(f"📋 {head}{'' if head.endswith('現在') else '，'}" + summary.replace("\n", "\n   "))
+    except Exception:
+        pass
     kind = st.get("kind") or "電子"
     land_in_case = False
     if bld_only:
@@ -12887,6 +13214,11 @@ def _cf_action(key):
         return
     if key not in ("quick", "quick_new"):   # 新版大按鈕沒經過 ON_PRESS：一樣要收掉萬用查詢面板與箭頭
         _close_quick_panel()
+    if key in ("trans_epaper", "trans_telereport"):   # 第 2 步「調閱謄本」的按鈕(含歡迎回來彈窗的大按鈕)
+        if not _trans_gate(key[len("trans_"):]):
+            root.after(800, lambda: _cf_refresh(force=True))
+            return
+        key = key[len("trans_"):]
     btn = _CF_BTN.get(key)
     if btn is not None:
         if is_running and btn is not current_running_button:
@@ -12980,7 +13312,7 @@ def _cf_reminders(case, steps):
                 s["state"] = "todo"
             s["actions"] = [("去領件", "epaper", True, "打開電子謄本，選「領件」。"),
                             ("已經領了", f"pending_ok:{e['id']}", False, "已經用別的方式領了，或不用了，就不再提醒。")] + \
-                [a for a in (s.get("actions") or []) if a[1] != "epaper"]
+                [a for a in (s.get("actions") or []) if a[1] not in ("epaper", "trans_epaper")]
     return lines
 
 

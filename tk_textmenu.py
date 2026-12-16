@@ -45,6 +45,11 @@ def _popup(event):
     st = _state(w)
     editable = st not in ("disabled", "readonly")
     sel = _has_sel(w)
+    masked = False
+    try:                                   # 密碼欄(顯示 *)：不給剪下/複製，免得密碼跑到剪貼簿
+        masked = (not is_text) and bool(str(w.cget("show")))
+    except Exception:
+        pass
     try:
         clip = bool(w.clipboard_get())
     except Exception:
@@ -75,9 +80,9 @@ def _popup(event):
             pass
 
     m.add_command(label="剪下", accelerator="Ctrl+X", command=ev("<<Cut>>"),
-                  state="normal" if (editable and sel) else "disabled")
+                  state="normal" if (editable and sel and not masked) else "disabled")
     m.add_command(label="複製", accelerator="Ctrl+C", command=ev("<<Copy>>"),
-                  state="normal" if sel else "disabled")
+                  state="normal" if (sel and not masked) else "disabled")
     m.add_command(label="貼上", accelerator="Ctrl+V", command=ev("<<Paste>>"),
                   state="normal" if (editable and clip) else "disabled")
     m.add_command(label="刪除", command=delete_sel, state="normal" if (editable and sel) else "disabled")
@@ -414,10 +419,11 @@ def _hotkey(event):
 
 def install(root):
     """在這個 Tk 程式裡所有輸入框/文字區加上右鍵選單(重複呼叫沒關係)"""
-    key = str(root)
-    if key in _installed:
+    # 12-16：原本用 str(root) 當記號，但每個 tk.Tk() 都叫「.」→ 同一個程式另開的第二個 Tk(例：帳密管理的
+    #        「設定帳密」視窗)被當成裝過了，輸入框沒有右鍵。改記在 root 自己身上
+    if getattr(root, "_textmenu_installed", False):
         return
-    _installed.add(key)
+    root._textmenu_installed = True
     for cls in _CLASSES:
         try:
             # add="+"：不蓋掉程式原本綁在 class 上的右鍵功能(個別元件自己綁的優先)

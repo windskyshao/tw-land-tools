@@ -405,6 +405,16 @@ def split_slide(M, deck, C, f, d, extra, ll, img):
 
 
 # ---------------------------------------------------------------- 交通位置：大範圍地圖(距離圈 1、3 公里看聯外)＋航照
+def transport(f):
+    """訴求重點裡講到交流道、國道、工業區、港口…的句子(交通位置頁列出來；橫式、A4 直式共用)"""
+    tr = []
+    for pt in f.get("points") or []:
+        m = re.search(r"[^，。；,]*(交流道|國道|快速道路|工業區|園區|港|機場|高鐵|車站)[^，。；,]*", pt)
+        if m:
+            tr.append(m.group(0).strip())
+    return tr
+
+
 def location(M, deck, C, f, ll):
     from pptx.util import Inches
     y, h = Inches(1.2), M.FOOTER_Y - Inches(1.32)
@@ -427,12 +437,7 @@ def location(M, deck, C, f, ll):
         a.save(pa, quality=90)
         s.shapes.add_picture(pa, M._X(rx), M._Y(yy), M._X(rw), M._Y(ah))
         yy += ah + Inches(0.15)
-    tr = []
-    for pt in f.get("points") or []:
-        m = re.search(r"[^，。；,]*(交流道|國道|快速道路|工業區|園區|港|機場|高鐵|車站)[^，。；,]*", pt)
-        if m:
-            tr.append(m.group(0).strip())
-    rows = [("臨路", f.get("road_w", ""))] + [("交通", x) for x in tr[:3]]
+    rows = [("臨路", f.get("road_w", ""))] + [("交通", x) for x in transport(f)[:3]]
     rows = [(k, v) for k, v in rows if v] or [("位置", f.get("door") or f.get("lots", ""))]
     M.box(s, rx, yy, rw, y + h - yy - Inches(0.4), C["panel"], C["line"])
     M.text(s, rx + Inches(0.1), yy + Inches(0.08), rw - Inches(0.2), y + h - yy - Inches(0.55),

@@ -194,6 +194,8 @@ def cat_menu(template):
 
 
 _GUESS = [
+    # 12-16：格局平面圖排第一 —「辦公室平面圖」「廠房配置圖」「店面格局」不要被分成辦公室/廠房內部/店面照片
+    (LAYOUT_CAT, ("平面圖", "格局", "配置圖", "floorplan", "floor_plan", "layout")),
     ("地界・界樁", ("界樁", "地界", "鑑界", "界址")),
     ("水圳・灌溉", ("水圳", "灌溉", "溝渠")),
     ("地上物・農作物", ("地上物", "農作", "作物", "果樹")),
@@ -204,7 +206,6 @@ _GUESS = [
     ("卸貨區", ("卸貨", "碼頭", "貨櫃", "裝卸")),
     ("廠房內部", ("廠房", "廠內", "倉庫", "機台", "天車", "樑下")),
     ("辦公室", ("辦公",)),
-    (LAYOUT_CAT, ("平面圖", "格局", "配置圖", "floorplan", "floor_plan", "layout")),
     (STREET_CAT, ("街景", "周邊", "週邊", "街道", "路口", "巷口", "商圈", "street")),
     ("車庫", ("車庫", "garage")),
     ("車位", ("停車", "車位", "車道", "parking")),
@@ -1960,15 +1961,21 @@ def slide_location(deck, lat, lng):
 
 
 def find_layouts(roots, limit=2):
-    """使用者自己放的格局平面圖(0.謄本、4.其他相關、案件資料夾裡，檔名含「平面圖/格局/配置圖」，不含建物測量成果圖)，最多 2 張"""
+    """使用者自己放的格局平面圖(0.謄本、4.其他相關、案件資料夾、2.照片(含子資料夾)裡，檔名含「平面圖/格局/配置圖」，
+    不含建物測量成果圖)，最多 2 張。2.照片 只找 PDF：照片檔在「挑照片」那邊(檔名有平面圖/格局 → 自動分成格局平面圖)，
+    這裡再列會重複(12-16 使用者：格局圖、平面圖也可能放在 2.照片)"""
     out = []
     for r in roots:
+        cand = []
         for sub in ("0.謄本", "4.其他相關", ""):
-            for h in sorted(glob.glob(os.path.join(r, sub, "*"))):
-                b = os.path.basename(h)
-                if (h.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".pdf")) and re.search(r"平面圖|格局|配置圖", b)
-                        and "成果圖" not in b and b.lower() not in {os.path.basename(x).lower() for x in out}):
-                    out.append(h)
+            cand += sorted(glob.glob(os.path.join(r, sub, "*")))
+        for d, _, fs in os.walk(os.path.join(r, "2.照片")):
+            cand += [os.path.join(d, n) for n in sorted(fs) if n.lower().endswith(".pdf")]
+        for h in cand:
+            b = os.path.basename(h)
+            if (h.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".pdf")) and re.search(r"平面圖|格局|配置圖", b)
+                    and "成果圖" not in b and b.lower() not in {os.path.basename(x).lower() for x in out}):
+                out.append(h)
     return out[:limit] if limit else out
 
 
@@ -2527,10 +2534,14 @@ def build(case_dir, base_dir, d, exp, chosen, out_path, show_agents=True, back_c
         load_captions([p["path"] for p in chosen if p.get("path")])
     except Exception as e:
         log(f"（照片文字標籤檢查失敗：{e}）")
-    if template == "factory":               # 工業版只有橫式(滿版空拍、分割方案都是橫的)
-        if REAL_H > REAL_W:
-            log("（工業版目前只有橫式，已改用 A4 橫式）")
-            set_page("a4l")
+    if template in FLAT_ONLY and REAL_H > REAL_W:      # 只有橫式的版型(12-16 起工業版也有直式，目前沒有)
+        log("（這個版型只有橫式，已改用 A4 橫式）")
+        set_page("a4l")
+    if template == "factory" and REAL_H > REAL_W:     # 12-16 使用者：工業版也要 A4 直式
+        import marketing_deck_portrait
+        return marketing_deck_portrait.build(sys.modules[__name__], case_dir, base_dir, d, exp, chosen, out_path, f,
+                                             show_agents=show_agents, back_cover=True, sel=sel, template=template)
+    if template == "factory":               # 工業版橫式(滿版空拍、分割方案)
         import marketing_deck_factory
         return marketing_deck_factory.build(sys.modules[__name__], case_dir, base_dir, d, exp, chosen, out_path, f,
                                             show_agents=show_agents, sel=sel)
@@ -2946,7 +2957,7 @@ def collect_sections(case_dir, exp, template, d):
     add("plan", "建物測量成果圖", "可選多張，每張一頁", plans + imgs, plans or imgs[:3], multi=True,
         empty="0.謄本 沒有建物測量成果圖")
     lays = find_layouts(roots, limit=None)
-    add("layout", "格局平面圖", "0.謄本／4.其他相關 裡檔名有平面圖、格局的圖(2.照片裡的在「挑照片」選分類)", lays, lays[:4],
+    add("layout", "格局平面圖", "0.謄本／4.其他相關 裡檔名有平面圖、格局的圖，2.照片裡的 PDF 也算(2.照片裡的照片檔在「挑照片」選分類)", lays, lays[:4],
         multi=True, on=bool(lays), empty="沒有找到平面圖檔(可在挑照片時把照片分類成「格局平面圖」)")
     mk = _globs(roots, os.path.join("3.行情", "104實價登錄-*.pdf"), os.path.join("3.行情", "*.png"))
     mk.sort(key=lambda p: (("租賃" in os.path.basename(p)) != rent, not os.path.basename(p).startswith("104"),
@@ -3238,11 +3249,11 @@ def main():
             pass
 
 
-FLAT_ONLY = ("factory",)     # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式)
+FLAT_ONLY = ()     # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式)；12-16 起每個版型都有直式
 
 
 def pages_to_make(page, template):
-    """「a4l,a4p」→ ["a4l", "a4p"]；工業版只有橫式 → A4 直式改 A4 橫式(重複的只做一次)。土地/農地 12-15 起有直式"""
+    """「a4l,a4p」→ ["a4l", "a4p"]；FLAT_ONLY 的版型 A4 直式改 A4 橫式(重複的只做一次)。土地 12-15、工業 12-16 起有直式"""
     out = []
     for p in str(page or "").split(","):
         p = p.strip()

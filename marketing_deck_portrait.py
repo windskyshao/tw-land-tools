@@ -32,8 +32,13 @@ def cover_texts(f, phones, show_agents):
     rent = f.get("deal") == "租"
     area = f"{f['area']} 坪" if str(f.get("area", "")).strip() else ""
     land = f"{f['land']} 坪" if str(f.get("land", "")).strip() and not _zero(f.get("land")) else ""
-    if is_land(f):                     # 12-15 土地版直式：沒有建坪樓層格局，列坐落、地坪、分區、建蔽容積、臨路
-        rows = [("坐落", f.get("lots") or f.get("door") or "", False), ("地坪", land, True),
+    if f.get("tpl") == "factory":      # 12-16 工業版直式：坐落、地坪、建坪(廠房才有)、分區、建蔽容積、臨路
+        rows = [("坐落", short_lots(f.get("lots")) or f.get("door") or "", False), ("地坪", land, True),
+                ("建坪", area if not _zero(f.get("area")) else "", True),
+                ("分區", f.get("zone") or "", False), ("建蔽／容積", f.get("bcr_far") or "", False),
+                ("臨路", f.get("road_w") or "", False)]
+    elif is_land(f):                   # 12-15 土地版直式：沒有建坪樓層格局，列坐落、地坪、分區、建蔽容積、臨路
+        rows = [("坐落", short_lots(f.get("lots")) or f.get("door") or "", False), ("地坪", land, True),
                 ("分區", f.get("zone") or "", False), ("建蔽／容積", f.get("bcr_far") or "", False),
                 ("臨路", f.get("road_w") or "", False)]
     else:
@@ -46,6 +51,16 @@ def cover_texts(f, phones, show_agents):
         price = f"{f['price']} {f.get('price_unit') or ''}".strip()
     agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in (f.get("agents") or [])[:3]] if show_agents else []
     return {"rows": rows, "price_label": "租金" if rent else "售價", "price": price, "agents": agents}
+
+
+def short_lots(lots):
+    """封面一行放不下好幾筆地號(會換行壓到下一行)：「OO段1-2.1-3.5地號」→「OO段1-2等3筆地號」"""
+    s = str(lots or "").strip()
+    m = re.match(r"^(.*?)(\d+(?:-\d+)?)((?:[.、,，]\d+(?:-\d+)?)+)(地號)?$", s)
+    if not m or len(s) <= 20:
+        return s
+    n = 1 + len(re.findall(r"[.、,，]", m.group(3)))
+    return f"{m.group(1)}{m.group(2)}等{n}筆地號"
 
 
 def is_land(f):
@@ -324,17 +339,18 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     f["tpl"] = template
     land = template in ("land", "farm")       # 12-15 使用者：土地版也要 A4 直式
     farm = land and (template == "farm" or M.is_farm(d))
-    if land:
+    ind = template == "factory"               # 12-16 使用者：工業版也要 A4 直式
+    import marketing_deck_factory as mf
+    if land or ind:
         cover = (by["封面"] or by["空拍"] or by["基地現況"] or by[M.EXT_CAT] or by[M.STREET_CAT] or [None])[0]
     else:
         cover = (by["封面"] or by[M.EXT_CAT] or by[M.STREET_CAT] or by["陽台景觀"] or by["客廳"] or [None])[0]
     rent = f["deal"] == "租"
-    if land:
-        import marketing_deck_factory as mf
-        ll_all = mf._coords(M, case_dir, base_dir, d)          # 土地版：案件座標找不到再用地號定位
+    if land or ind:
+        ll_all = mf._coords(M, case_dir, base_dir, d)          # 土地/工業版：案件座標找不到再用地號定位
     else:
         ll_all = M.case_coords(case_dir, base_dir, d)
-    if land and not cover and ll_all:          # 土地沒放照片：封面用航照(跟橫式一樣)
+    if (land or ind) and not cover and ll_all:  # 土地/工業沒放照片：封面用航照(跟橫式一樣)
         a_ = M.tile_map(ll_all[0], ll_all[1], 18, 1600, 1100, "PHOTO2")
         if a_ is not None:
             cp = os.path.join(tmp, "cover_aerial.jpg")
@@ -368,8 +384,10 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     names = {os.path.basename(x).lower() for x in layouts}
     layouts += [x for x in M.sel_paths(sel, "layout", M.find_layouts(roots)) if os.path.basename(x).lower() not in names]
     cad_aerial = False
-    if land:                                  # 土地沒有成果圖、格局圖；地籍圖照土地版的選法(行銷圖、可多份、可加航照)
-        plans, layouts = [], []
+    if land or ind:                           # 土地沒有成果圖、格局圖；地籍圖照土地版的選法(行銷圖、可多份、可加航照)
+        layouts = []
+        if land:
+            plans = []
         cad_pages, cad_aerial = M.cad_choice(sel, roots)
         if not f.get("dims"):
             for p in [p for p in M.cadastral_pdfs(roots) if "_行銷" not in os.path.basename(p)][:1]:
@@ -467,7 +485,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         cw = W - Inches(0.9) - Inches(0.7)
         M.text(s, x0, y0, cw, Inches(0.75), f["title"], 30 if len(f["title"]) <= 14 else 23, True, M.WHITE,
                anchor=M.MSO_ANCHOR.MIDDLE)
-        M.text(s, x0, y0 + Inches(0.75), cw, Inches(0.4), (f.get("lots") if land else "") or f.get("door") or "", 15, True,
+        M.text(s, x0, y0 + Inches(0.75), cw, Inches(0.4), (f.get("lots") if land or ind else "") or f.get("door") or "", 15, True,
                M.RGBColor(0xE6, 0xEC, 0xF5),
                anchor=M.MSO_ANCHOR.MIDDLE)
         if T["price"]:
@@ -506,7 +524,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         M.box(s, 0, ph, W, Inches(0.09), M.SKY, radius=False)
         y = ph + Inches(0.3)
         M.text(s, L0, y, CW0, Inches(0.95), f["title"], 26 if len(f["title"]) <= 16 else 21, True, M.INK)
-        M.text(s, L0, y + Inches(0.9), CW0, Inches(0.4), (f.get("lots") or f["door"]) if land else f["door"], 16, True,
+        M.text(s, L0, y + Inches(0.9), CW0, Inches(0.4), (f.get("lots") or f["door"]) if land or ind else f["door"], 16, True,
                M.SKY_DK)
         M.gold(s, L0, y + Inches(1.4), Inches(4.0), Inches(0.9))
         M.text(s, L0, y + Inches(1.4), Inches(4.0), Inches(0.9),
@@ -515,7 +533,12 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         stats = [(k, v) for k, v in (("權狀坪數", f"{f['area']} 坪" if str(f.get("area", "")).strip() else ""),
                                      ("樓層", f.get("floor")), ("面寬／深度", _short_dims(f.get("dims_show"))),
                                      ("面臨道路", f.get("road_w")), ("格局", f.get("layout")), ("屋齡", f.get("age"))) if v][:4]
-        if land:
+        if ind:
+            stats = [(k, v) for k, v in (("土地坪數", f"{f['land']} 坪" if mf._val(f.get("land")) else ""),
+                                         ("建物坪數", f"{f['area']} 坪" if mf._val(f.get("area")) else ""),
+                                         ("使用分區", mf._zone(f, d)), ("面臨道路", f.get("road_w")),
+                                         ("面寬／深度", _short_dims(f.get("dims_show")))) if v][:4]
+        elif land:
             stats = [(k, v) for k, v in (("土地坪數", f"{f['land']} 坪" if str(f.get("land", "")).strip() else ""),
                                          ("使用分區", f.get("zone")), ("面臨道路", f.get("road_w")),
                                          ("面寬／深度", _short_dims(f.get("dims_show")))) if v][:4]
@@ -587,8 +610,13 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                    anchor=M.MSO_ANCHOR.MIDDLE)
             yy += each
 
+    # ================================================================ 基本資訊(工業版：開價、土地/建物面積、分區…＋廠房規格＋訴求重點)
+    if ind:
+        M.log("製作：基本資訊")
+        _ind_basics(M, new, mf, f, d, L, CW, TOP, BOT, card, navy)
+
     # ================================================================ 物件資料
-    if not land and M.sel_on(sel, "overview"):
+    if not land and not ind and M.sel_on(sel, "overview"):
         M.log("製作：物件資料")
         s = new("物件介紹" if card else "物件資料")
         alt = [(k, v) for k, v in (("格局", f.get("layout")), ("面臨道路", f.get("road_w")), ("土地坪數",
@@ -645,7 +673,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             yy += each
 
     # ================================================================ 樓層配置(透天)
-    if f.get("floors") and len(f["floors"]) > 1 and M.sel_on(sel, "floors"):
+    if not ind and f.get("floors") and len(f["floors"]) > 1 and M.sel_on(sel, "floors"):
         M.log("製作：樓層配置")
         s = new("樓層配置")
         fl = sorted(f["floors"], key=lambda x: M._floor_order(x[0]), reverse=True)
@@ -691,12 +719,18 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     # ================================================================ 地理位置
     ll = ll_all if M.sel_on(sel, "location") else None
     if ll:
-        M.log("製作：地理位置")
+        M.log("製作：交通位置" if ind else "製作：地理位置")
         mh = Inches(5.6)
-        big = M.tile_map(ll[0], ll[1], 16, int(CW / 914400 * 200), int(mh / 914400 * 200), "EMAP",
-                         rings=((500, "500 公尺・步行約 6 分"), (1000, "1 公里")))
+        if ind:                               # 工業版看聯外交通：大範圍、1/3 公里圈(同橫式「交通位置」)
+            big = M.tile_map(ll[0], ll[1], 14, int(CW / 914400 * 200), int(mh / 914400 * 200), "EMAP",
+                             rings=((1000, "1 公里"), (3000, "3 公里")))
+        else:
+            big = M.tile_map(ll[0], ll[1], 16, int(CW / 914400 * 200), int(mh / 914400 * 200), "EMAP",
+                             rings=((500, "500 公尺・步行約 6 分"), (1000, "1 公里")))
+        if big is None and ind:
+            M.log("（交通位置：國土測繪圖磚抓不到，略過這頁）")
         if big is not None:
-            s = new("地理位置")
+            s = new("交通位置" if ind else "地理位置")
             pb = os.path.join(tmp, "loc_map.png")
             big.save(pb, optimize=True)
             M.box(s, L - Inches(0.05), TOP - Inches(0.05), CW + Inches(0.1), mh + Inches(0.1), M.WHITE, M.LINE)
@@ -716,6 +750,9 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                                         ("所在商圈", f.get("district")), ("鄰近學校", f.get("school")),
                                         ("面臨道路", f.get("road_w")), ("使用分區", f.get("zone")),
                                         ("座向", f.get("facing"))) if v][:5]
+            if ind:
+                rows = [(k, v) for k, v in [("地段地號", f.get("lots") or f.get("door")), ("臨路", f.get("road_w"))]
+                        + [("交通", x) for x in mf.transport(f)[:3]] if v][:5]
             each = ah // max(1, len(rows))
             for k, v in rows:
                 M.box(s, rx, yy, rw, each - Inches(0.1), M.PANEL, M.LINE)
@@ -785,6 +822,26 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         if notes and M.sel_on(sel, "notes"):
             M.log("製作：" + ("現況說明" if farm else "利多消息"))
             _notes_page(M, new("現況說明" if farm else "利多消息"), notes, L, CW, TOP, BOT)
+
+    # ================================================================ 工業版：分割銷售方案、法規與應注意事項、周邊廠商(同橫式順序)
+    if ind:
+        extra = mf.load_extra(case_dir)
+        if M.sel_on(sel, "split") and extra.get("split"):
+            M.log("製作：分割銷售方案")
+            _split_page(M, new, f, d, extra, ll_all, (M.sel_paths(sel, "split", []) or [None])[0], L, CW, TOP, BOT, tmp)
+        if M.sel_on(sel, "law") and (extra.get("notes") or mf._law_rows(f, d)):
+            M.log("製作：法規與應注意事項")
+            _law_page(M, new, mf, f, d, extra, L, CW, TOP, BOT, card, navy)
+        if ll_all and M.sel_on(sel, "neighbors"):
+            try:
+                nb = mf.nearby(d, ll_all)
+                if nb:
+                    M.log("製作：周邊廠商")
+                    _neighbors_page(M, new, nb, L, CW, TOP, BOT)
+                else:
+                    M.log("（周邊廠商：2 公里內查無登記工廠，略過）")
+            except Exception as e:
+                M.log(f"（周邊廠商頁略過：{str(e)[:80]}）")
 
     # ================================================================ 周邊機能(土地、透天、店面)
     if land or template in ("villa", "shop"):
@@ -884,6 +941,11 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                    anchor=M.MSO_ANCHOR.MIDDLE)
         M.text(s, L, BOT - Inches(0.3), CW, Inches(0.28), f"資料來源：{src_}（提供客戶前請再查證）", 10, False, M.INK)
 
+    # ================================================================ 工業版：免費諮詢服務＋本案承辦(橫式最後一頁「專案團隊」)
+    if ind:
+        M.log("製作：專案團隊")
+        _team_page(M, new, mf, f, phones, show_agents, L, CW, TOP, BOT, card, navy)
+
     # ================================================================ 封底(富住通)
     if back_cover:
         M.log("製作：封底")
@@ -910,7 +972,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         for i, (nm, ph_) in enumerate(ag):
             M.text(s, L, Inches(7.9) + Inches(0.55) * i, CW, Inches(0.5), f"{nm}　{ph_}", 18, True, M.INK,
                    M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
-        place = (f.get("lots") if land else "") or f.get("door") or ""
+        place = (f.get("lots") if land or ind else "") or f.get("door") or ""
         M.text(s, L, Inches(9.8), CW, Inches(0.5), f"{f['title']}　｜　{place}" if place else f["title"], 13, True,
                navy if card else M.SKY_DK,
                M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
@@ -1144,3 +1206,146 @@ def _facility_page(M, new, pdf, L, CW, TOP, BOT, tmp):
         M.text(s, x + cw - Inches(0.9), yy, Inches(0.9), rh, f"{dist} m" if dist else "", 13, True, M.NUM, M.PP_ALIGN.RIGHT,
                M.MSO_ANCHOR.MIDDLE)
     M.text(s, L, BOT - Inches(0.3), CW, Inches(0.28), "資料來源：重要環境設施查詢（僅供參考）", 10, False, M.INK)
+
+
+# ---------------------------------------------------------------- 12-16 工業版 A4 直式專用頁(橫式在 marketing_deck_factory)
+def _ind_basics(M, new, mf, f, d, L, CW, TOP, BOT, card, navy):
+    """基本資訊：上面六格大字(開價、土地、建物或分區…)、中間廠房規格兩欄、下面訴求重點"""
+    from pptx.util import Inches
+    s = new("基本資訊")
+    main_p, unit_p = mf._price_text(M, f, d)
+    stats = dict(mf._stats(f, d))
+    cards = [(f["price_label"], f["price"] or "—", f["price_unit"] if f["price"] else "")]
+    for k in ("土地面積", "建物面積", "使用分區", "建蔽／容積", "臨路寬度", "面寬／深度", "屋齡"):
+        if len(cards) >= 6:
+            break
+        v = stats.get(k)
+        if not v:
+            continue
+        if k in ("土地面積", "建物面積"):
+            cards.append((k, v.replace(" 坪", ""), "坪"))
+        else:
+            cards.append((k, _short_dims(v) if k == "面寬／深度" else v, ""))
+    shown = {k for k, *_ in cards}
+    cw, chh, g = (CW - Inches(0.2)) // 2, Inches(1.05), Inches(0.14)
+    for i, (k, v, u) in enumerate(cards):
+        x, yy = L + (cw + Inches(0.2)) * (i % 2), TOP + (chh + g) * (i // 2)
+        M.box(s, x, yy, cw, chh, M.WHITE, M.LINE)
+        if i == 0:
+            M.gold(s, x, yy, Inches(0.1), chh, radius=False)
+        else:
+            M.box(s, x, yy, Inches(0.1), chh, M.SKY, radius=False)
+        M.text(s, x + Inches(0.25), yy + Inches(0.07), cw - Inches(0.3), Inches(0.32), k, 14, True, M.INK)
+        tb = M.text(s, x + Inches(0.25), yy + Inches(0.4), cw - Inches(0.3), Inches(0.58), str(v),
+                    28 if len(str(v)) <= 7 else 19, True, M.GOLD_LO if i == 0 else M.NUM, anchor=M.MSO_ANCHOR.MIDDLE)
+        if u:
+            r_ = tb.text_frame.paragraphs[0].add_run()
+            r_.text = f" {u}"
+            M._font(r_, 13, True, M.INK)
+    yy = TOP + (chh + g) * ((len(cards) + 1) // 2) + Inches(0.05)
+    rows = [(k, v) for k, v in mf._stats(f, d) if k not in shown]
+    if unit_p:
+        rows.insert(0, ("建物單價" if mf.is_plant(f) else "土地單價", unit_p))
+    if rows:
+        half = (len(rows) + 1) // 2
+        rh = Inches(0.55)
+        _grid_rows(M, s, rows, L, yy, CW, yy + rh * half)
+        yy += rh * half + Inches(0.3)
+    pts = (f.get("points") or [])[:5] or ["（請在物件編輯器填寫「訴求重點」）"]
+    M.text(s, L, yy, CW, Inches(0.42), "訴求重點" if card else "物件特色", 18, True, navy if card else M.SKY_DK)
+    yy += Inches(0.5)
+    while len(pts) > 1 and (BOT - yy) // len(pts) < Inches(0.55):     # 放不下就少列幾點(不擠成一團)
+        pts = pts[:-1]
+    each = min(Inches(0.95), (BOT - yy) // max(1, len(pts)))
+    for i, p_ in enumerate(pts):
+        M.gold(s, L, yy + (each - Inches(0.44)) // 2, Inches(0.44), Inches(0.44), oval=True)
+        M.text(s, L, yy + (each - Inches(0.44)) // 2, Inches(0.44), Inches(0.44), str(i + 1), 15, True, M.WHITE,
+               M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
+        M.box(s, L + Inches(0.6), yy + Inches(0.05), CW - Inches(0.6), each - Inches(0.1), M.WHITE, M.LINE)
+        M.text(s, L + Inches(0.75), yy, CW - Inches(0.9), each, p_, 16 if len(p_) <= 30 else 13, True, M.INK,
+               anchor=M.MSO_ANCHOR.MIDDLE)
+        yy += each
+
+
+def _law_page(M, new, mf, f, d, extra, L, CW, TOP, BOT, card, navy):
+    """法規與應注意事項：上面分區、建蔽容積、工廠登記…一格一格，下面應注意事項"""
+    from pptx.util import Inches
+    s = new("法規與應注意事項" if not card else "法規注意事項")
+    y = TOP
+    for k, v in mf._law_rows(f, d):
+        M.box(s, L, y, CW, Inches(0.88), M.WHITE, M.LINE, radius=False)
+        M.box(s, L, y, Inches(0.1), Inches(0.88), M.SKY, radius=False)
+        M.text(s, L + Inches(0.3), y + Inches(0.05), CW - Inches(0.4), Inches(0.32), k, 13, True, M.SKY_DK)
+        M.text(s, L + Inches(0.3), y + Inches(0.36), CW - Inches(0.4), Inches(0.46), v, 18 if len(v) <= 30 else 14, True, M.INK,
+               anchor=M.MSO_ANCHOR.MIDDLE)
+        y += Inches(1.0)
+    y += Inches(0.1)
+    notes = [ln.strip() for ln in str(extra.get("notes") or "").splitlines() if ln.strip()]
+    body = "\n".join("• " + n for n in notes) or "（請洽專案人員確認可進駐行業別、環保與水保規定）"
+    ph = min(BOT - y, max(Inches(1.6), M._wrap_h(body, 17, CW - Inches(0.5)) + Inches(1.0)))   # 框跟著內容長，不留一大片空白
+    M.box(s, L, y, CW, ph, M.PANEL, M.LINE, radius=False)
+    M.text(s, L + Inches(0.25), y + Inches(0.12), CW - Inches(0.5), Inches(0.45), "應注意事項", 20, True, navy if card else M.SKY_DK)
+    M.text(s, L + Inches(0.25), y + Inches(0.7), CW - Inches(0.5), ph - Inches(0.85), body, 17, True, M.INK)
+
+
+def _neighbors_page(M, new, items, L, CW, TOP, BOT):
+    """周邊廠商：2 公里內家數、主要產業長條、最近的工廠清單"""
+    from collections import Counter
+    from pptx.util import Inches
+    s = new("周邊廠商")
+    M.text(s, L, TOP, CW, Inches(0.5), f"半徑 2 公里內共 {len(items)} 家登記工廠", 20, True, M.SKY_DK)
+    y = TOP + Inches(0.7)
+    M.text(s, L, y, CW, Inches(0.4), "主要產業", 16, True, M.INK)
+    y += Inches(0.45)
+    top = Counter(c for _, _, c in items if c).most_common(6)
+    mx = top[0][1] if top else 1
+    bw = CW - Inches(4.2)
+    for name, n in top:
+        M.text(s, L, y, Inches(3.3), Inches(0.5), name.replace("製造業", ""), 14, True, M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
+        M.box(s, L + Inches(3.3), y + Inches(0.1), max(Inches(0.1), bw * n // mx), Inches(0.3), M.SKY, radius=False)
+        M.text(s, L + Inches(3.38) + bw * n // mx, y, Inches(0.8), Inches(0.5), str(n), 14, True, M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
+        y += Inches(0.55)
+    y += Inches(0.25)
+    M.text(s, L, y, CW, Inches(0.4), "最近的工廠", 16, True, M.INK)
+    y += Inches(0.45)
+    rh = Inches(0.56)
+    n_ = max(0, min(10, int((BOT - Inches(0.45) - y) // rh)))
+    for dist, name, cat in items[:n_]:
+        M.box(s, L, y, CW, rh - Inches(0.06), M.WHITE, M.LINE, radius=False)
+        M.text(s, L + Inches(0.1), y, Inches(3.6), rh - Inches(0.06), name, 13 if len(name) <= 16 else 11, True, M.INK,
+               anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, L + Inches(3.75), y, CW - Inches(4.85), rh - Inches(0.06), cat.replace("製造業", ""), 11, False, M.INK,
+               anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, L + CW - Inches(1.05), y, Inches(0.95), rh - Inches(0.06), f"{dist} 米", 12, True, M.SKY_DK, M.PP_ALIGN.RIGHT,
+               M.MSO_ANCHOR.MIDDLE)
+        y += rh
+    M.text(s, L, BOT - Inches(0.32), CW, Inches(0.3), "資料來源：經濟部生產中工廠清冊（距離依登記地址定位推估）", 10, False, M.INK)
+
+
+def _team_page(M, new, mf, f, phones, show_agents, L, CW, TOP, BOT, card, navy):
+    """專案團隊：免費諮詢服務＋本案承辦(公司 LOGO、電話在封底)"""
+    from pptx.util import Inches
+    s = new("專案團隊")
+    y = TOP + Inches(0.2)
+    M.text(s, L, y, CW, Inches(0.6), "富住通商用不動產　大型工業地產團隊", 22, True, navy if card else M.SKY_DK,
+           M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE)
+    y += Inches(0.9)
+    bh = Inches(0.62) * len(mf.SERVICES) + Inches(0.9)
+    M.box(s, L, y, CW, bh, M.PANEL, M.LINE)
+    M.text(s, L + Inches(0.3), y + Inches(0.15), CW - Inches(0.6), Inches(0.5), "免費諮詢服務", 20, True, navy if card else M.SKY_DK)
+    for i, v in enumerate(mf.SERVICES):
+        yy = y + Inches(0.75) + Inches(0.62) * i
+        M.gold(s, L + Inches(0.35), yy + Inches(0.13), Inches(0.3), Inches(0.3), oval=True)
+        M.text(s, L + Inches(0.85), yy, CW - Inches(1.2), Inches(0.56), v, 18, True, M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
+    y += bh + Inches(0.5)
+    agents = [(nm, phones.get(nm, "")) for nm in f["agents"][:3]] if show_agents else []
+    if agents:
+        M.text(s, L, y, CW, Inches(0.5), "本案承辦", 20, True, navy if card else M.SKY_DK)
+        y += Inches(0.6)
+    for nm, ph in agents:
+        M.box(s, L, y, CW, Inches(0.8), M.WHITE, M.LINE)
+        M.text(s, L + Inches(0.3), y, Inches(2.8), Inches(0.8), nm, 24, True, M.INK, anchor=M.MSO_ANCHOR.MIDDLE)
+        M.text(s, L + Inches(3.1), y, CW - Inches(3.4), Inches(0.8), ph, 24, True, M.NUM, anchor=M.MSO_ANCHOR.MIDDLE)
+        y += Inches(0.95)
+    M.text(s, L, BOT - Inches(0.5), CW, Inches(0.45), f"{M.COMPANY}　{M.COMPANY_TEL}", 16, True, M.INK, M.PP_ALIGN.CENTER,
+           M.MSO_ANCHOR.MIDDLE)

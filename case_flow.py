@@ -142,7 +142,8 @@ def scan(case, stage="委託", running=None, account=None):
     elif not got:
         det += "　還缺土地或建物謄本"
     add("trans", "調", "調閱謄本", "done" if full else ("opt" if dev else "todo"), det,
-        [("電子謄本", "epaper", not full), ("電傳", "telereport", False)],
+        # 12-16 使用者：手上已有謄本還是常直接點下去 → 主程式先問「謄本手上已經有了嗎？」(問過就不再問，見 main._trans_gate)
+        [("電子謄本", "trans_epaper", not full), ("電傳", "trans_telereport", False)],
         tip="要付費：電子謄本（全國地政）或電傳資訊系統。\n調好後會問你要不要接著做謄本結構化。\n"
             "✓＝已有　□＝還沒有　—＝可不用（土地、建物有一種就好；成果圖有建物才要）")
 

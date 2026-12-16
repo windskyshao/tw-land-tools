@@ -85,7 +85,7 @@ def _guard_sep(cb, v, p):
             last["v"] = v.get()
     cb.bind("<<ComboboxSelected>>", on_sel, add="+")
 GREEN = "#1B7F3B"
-LAND_LIKE = ("factory",)    # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式，marketing_deck.FLAT_ONLY)；土地/農地 12-15 起有直式
+LAND_LIKE = ()    # 只有橫式設計的版型(選 A4 直式會做成 A4 橫式，marketing_deck.FLAT_ONLY)；土地 12-15、工業 12-16 起都有直式
 
 
 def _md(t):
@@ -357,12 +357,12 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                                     fill="#D7E7FB" if ok else "#E2E8F0", outline="")
 
     def _flat(key):
-        """工業版還沒有直式設計(土地/農地 12-15 起有)：A4 直式不能選"""
+        """還沒有直式設計的版型(LAND_LIKE；12-16 起沒有了)：A4 直式不能選"""
         return key == "a4p" and state["template"] in LAND_LIKE
 
     def _page_note(key, ok):
         if _flat(key):
-            return "工業版還沒有直式，請選 A4 橫式"
+            return "這個版型還沒有直式，請選 A4 橫式"
         if not ok:
             return "製作中"
         t = state["made"].get(key)
