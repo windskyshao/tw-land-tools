@@ -612,6 +612,64 @@ def open_perf_report():
 #   ① 物調表 → ② 行銷簡報(要用物調表的資料) → ③ 業績分配表(簡報做好或不做都可以)
 DOC_ORDER = ("survey", "deck", "perf")
 _EDITOR_WIN = [None]
+_EDITOR_RELOAD = [None]       # 12-16 開著的物件編輯器的「重新帶入附件資料」(附件查好時主程式叫它)
+_OPEN_AFTER_ATTACH = [False]  # 12-16 使用者選「等附件查好再開」→ 查好時提醒打開物件編輯器
+
+
+def _attach_pending():
+    """附件清單還在查、還沒查好的「物件編輯器會帶入的」項目名稱(都市計畫、土增稅)；沒有回 []"""
+    ca = sys.modules.get("case_attach")
+    try:
+        return ca.editor_pending() if ca else []
+    except Exception:
+        return []
+
+
+def _attach_gate():
+    """12-16 使用者：附件還在背景查時打開物件編輯器 → 都市計畫、土增稅還沒好的話先問(要等還是先開，查好自動帶入)"""
+    pend = _attach_pending()
+    w = _EDITOR_WIN[0]
+    try:
+        if not pend or (w is not None and w.winfo_exists()):
+            return True
+    except Exception:
+        return True
+    left = ""
+    try:
+        info = sys.modules["case_attach"].running_info() or {}
+        if info.get("left_sec"):
+            left = f"（大約還要 {sys.modules['case_attach'].fmt_sec(info['left_sec'])}）"
+    except Exception:
+        pass
+    try:
+        import deal_ui as _ui
+        ans = _ui.choice(root, "物件編輯器",
+                         f"附件還在背景查{left}，這幾項還沒查好：\n　" + "、".join(pend) + "\n\n"
+                         "它們會帶進物件編輯器的「使用分區、建蔽率、容積率」和「土地增值稅」。\n\n"
+                         "・建議等查好再開：查好會提醒你。\n"
+                         "・也可以先打開填別的欄位：查好會自動帶進去（使用分區這些只填空白的欄位，"
+                         "土增稅換成最新算的），上面也有「🔄 重新帶入附件資料」可以自己按。",
+                         [("先打開，查好自動帶入", "primary"), ("等查好再開", "ghost"), ("取消", "ghost")])
+    except Exception:
+        return True
+    if ans == 0:
+        return True
+    if ans == 1:
+        _OPEN_AFTER_ATTACH[0] = True
+        if update_message:
+            update_message("📝 好，附件查好會提醒你打開物件編輯器")
+    return False
+
+
+def reload_attach_data(auto=True, kinds=None):
+    """附件查好(或其中一項好了)→ 開著的物件編輯器重新帶入；沒開回 None"""
+    f, w = _EDITOR_RELOAD[0], _EDITOR_WIN[0]
+    try:
+        if f is None or w is None or not w.winfo_exists():
+            return None
+    except Exception:
+        return None
+    return f(auto=auto, kinds=kinds)
 
 
 def _mix_white(c, t=0.55):
@@ -4343,6 +4401,9 @@ def open_data_editor():
         entry_widget.bind('<Button-3>', _show_text_menu)
         return entry_widget
 
+    if not _attach_gate():                    # 12-16 附件還在查：都市計畫、土增稅還沒好 → 先問要不要等
+        return
+
     # 🔥 宣告全域變數
     global map_widget, current_map_zoom, entries
     map_widget = None
@@ -8006,6 +8067,132 @@ def open_data_editor():
         padx=10,
         pady=5
     ).pack(side=tk.LEFT, padx=5)
+
+    # === 12-16 附件查好 → 重新帶入(都市計畫分區/建蔽率/容積率、土增稅) ===
+    def _att_get(k):
+        w = entries.get(k)
+        try:
+            return (w.get() if not isinstance(w, tk.Text) else w.get("1.0", "end-1c")).strip() if w is not None else ""
+        except Exception:
+            return ""
+
+    def _att_set(k, v):
+        w = entries.get(k)
+        if w is None or isinstance(w, tk.Text) or not hasattr(w, "delete"):
+            return False
+        try:
+            w.delete(0, tk.END)
+            w.insert(0, v)
+            data[k] = v
+            return True
+        except Exception:
+            return False
+
+    _att_bar = tk.Frame(editor_window, bg="#FFF4C2", highlightthickness=1, highlightbackground="#E0B300")
+    _att_lbl = tk.Label(_att_bar, text="", font=("Microsoft JhengHei", 12, "bold"), bg="#FFF4C2", fg="#7A4B00",
+                        justify="left", anchor="w", wraplength=900)
+    _att_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=6)
+
+    def _att_show(text, ok=False):
+        bgc, fgc, edge = ("#E3F4EA", "#1E6B3A", "#8CCBA4") if ok else ("#FFF4C2", "#7A4B00", "#E0B300")
+        try:
+            _att_bar.configure(bg=bgc, highlightbackground=edge)
+            _att_lbl.configure(text=text, bg=bgc, fg=fgc)
+            _att_x.configure(bg=bgc, fg=fgc)
+            if not _att_bar.winfo_ismapped():
+                _att_bar.pack(fill=tk.X, padx=10, pady=(8, 0), before=main_frame)
+        except tk.TclError:
+            pass
+
+    def _reload_attach(auto=False, kinds=None):
+        """auto＝附件查好自動帶：使用分區這些只填空白的、你填過不一樣的只提醒；自己按＝不一樣的會問要不要換"""
+        kinds = set(kinds or ("zone", "tax"))
+        got, notes = [], []
+        if "zone" in kinds:
+            pdata = None
+            try:
+                d_ = dict(data)
+                d_["土地標示"] = _att_get("土地標示") or data.get("土地標示", "")
+                pdata = load_urban_planning_data(target_lots=parse_land_lots_from_data(d_))
+            except Exception as e_:
+                notes.append(f"讀都市計畫資料失敗：{e_}")
+            if pdata:
+                vals = [("都市土地使用分區", "、".join(pdata.get("zones", []))),
+                        ("建蔽率", "、".join(pdata.get("building_coverage_ratios", []))),
+                        ("容積率", "、".join(pdata.get("floor_area_ratios", [])))]
+                try:
+                    import zone_check as ZC
+                    zpend = ZC.pending(*_zone_case())         # 只看記住的結果，不連網
+                except Exception:
+                    zpend = []
+                diff = []
+                for k, v in vals:
+                    if not v or k not in entries:
+                        continue
+                    if k == "都市土地使用分區" and (v == "都市計畫外" or zpend):
+                        if zpend:
+                            notes.append("⚠ 分區待確認：使用分區不自動帶入，請查證後自己填")
+                        continue
+                    cur = _att_get(k)
+                    if not cur:
+                        if _att_set(k, v):
+                            got.append(f"{k} {v}")
+                    elif cur != v:
+                        diff.append((k, cur, v))
+                if diff and not auto and show_large_yesno(
+                        "要換成查到的嗎？", "這幾個欄位你已經填了，跟附件查到的不一樣：\n\n" +
+                        "\n".join(f"・{k}：現在「{c}」→ 查到「{v}」" for k, c, v in diff) + "\n\n按「是」換成查到的。"):
+                    for k, c, v in diff:
+                        if _att_set(k, v):
+                            got.append(f"{k} {v}")
+                    diff = []
+                for k, c, v in diff:
+                    notes.append(f"{k}：你填的是「{c}」，附件查到「{v}」，沒有換")
+            elif not pdata and not auto:
+                notes.append("還沒有都市計畫資料（要先跑附件的「07 高雄都市計畫」）")
+        if "tax" in kinds:
+            try:
+                import glob as _gl
+                fs = _gl.glob(os.path.join(os.path.dirname(get_data_final_path()), "*tax_result.json"))
+                fs.sort(key=lambda p_: (0 if "財政部" in os.path.basename(p_) else 1 if "高雄市" in os.path.basename(p_) else 2))
+                if fs:
+                    with open(fs[0], "r", encoding="utf-8") as f_:
+                        t_ = json.load(f_)
+                    for k, key_ in (("自用增值稅", "自用住宅稅額"), ("一般增值稅", "一般土地稅額")):
+                        v = t_.get(key_)
+                        if v is None or k not in entries:
+                            continue
+                        sv = f"{int(v):,}"
+                        if _att_get(k) != sv and _att_set(k, sv):
+                            got.append(f"{k} {sv}")
+                    if t_.get("只加總勾選的所有權人"):
+                        notes.append("土增稅只加總你勾選的所有權人")
+                elif not auto:
+                    notes.append("還沒有土增稅結果（要先跑附件的「01 財政部土增稅」）")
+            except Exception as e_:
+                notes.append(f"讀土增稅失敗：{e_}")
+        pend = _attach_pending()
+        head = "✓ 已帶入附件資料：" + "；".join(got) if got else ("附件資料沒有新的要帶入" if not pend else "")
+        tail = ("\n⏳ 還在查：" + "、".join(pend) + "（查好會再自動帶入）") if pend else ""
+        txt = (head + ("\n" + "\n".join(notes) if notes else "") + tail).strip()
+        if got or notes or not auto or pend:
+            _att_show(txt + ("\n（記得按「💾 儲存」才會寫入）" if got else ""), ok=not pend)
+        if update_message:
+            for line_ in txt.split("\n"):
+                update_message("[物件編輯器] " + line_)
+        return got
+    _EDITOR_RELOAD[0] = _reload_attach
+    tk.Button(urban_planning_button_row, text="🔄 重新帶入附件資料（分區、土增稅）", font=("微軟正黑體", 10),
+              command=lambda: _reload_attach(auto=False), bg="#2E9E6B", fg="white", padx=10, pady=5
+              ).pack(side=tk.LEFT, padx=5)
+    tk.Button(_att_bar, text="🔄 重新帶入附件資料", font=("微軟正黑體", 11, "bold"), command=lambda: _reload_attach(auto=False),
+              bg="#2E9E6B", fg="white", padx=10, pady=3).pack(side=tk.RIGHT, padx=8, pady=4)
+    _att_x = tk.Label(_att_bar, text="✕", font=("Microsoft JhengHei", 12, "bold"), cursor="hand2")
+    _att_x.pack(side=tk.RIGHT, before=_att_lbl)
+    _att_x.bind("<Button-1>", lambda e: _att_bar.pack_forget())
+    if _attach_pending():
+        _att_show("⏳ 附件還在背景查：" + "、".join(_attach_pending()) + "。\n"
+                  "查好會自動帶進來（使用分區、建蔽率、容積率只填空白的欄位；土增稅換成最新算的），不用關掉重開。")
   
     # === 訴求重點（文字框）===
     selling_frame = create_section(scrollable_frame, "✨ 訴求重點")

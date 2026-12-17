@@ -149,7 +149,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 BUILD_DATE = "2026-12-14"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -5232,9 +5232,8 @@ def toggle_continuous_mode():
                                 on_line=update_message,          # 每項的過程提示也顯示在訊息欄
                                 tax_check=_structured_problem,   # 土增稅前跟按鈕一樣檢查結構化是不是這個案件
                                 json_path=lambda: selected_json_path,
-                                on_finish=lambda res: (update_message(
-                                    "[連續模式] 完成：" + "、".join(f"{n}{'✓' if s == 'done' else '✗'}" for n, s, _m in res)),
-                                    root.after(800, lambda: _cf_after_attach(res))))   # 12-10 帶到下一步
+                                on_item=_cf_attach_item,          # 12-16 都市計畫/土增稅好了 → 開著的物件編輯器馬上帶入
+                                on_finish=_cf_attach_finished)    # 12-10 帶到下一步；12-16 縮小/在做別的 → 先通知
     except Exception as e:
         update_message(f"[錯誤] 無法開啟連續模式：{e}")
         start_continuous_mode()
@@ -12191,6 +12190,20 @@ def _cf_export_open():
     os.startfile(p if os.path.isdir(p) else os.path.dirname(p))
 
 
+def _cf_attach_stop():
+    w = _cfw.get("attach")
+    try:
+        if w is not None and w.winfo_exists():
+            w._stop()
+        else:
+            import case_attach as _CA
+            if _CA.ACTIVE[0]:
+                _CA.ACTIVE[0].stop = True
+        update_message("[連續模式] 正在停止…（等目前這一項結束）")
+    except Exception as e:
+        update_message(f"[連續模式] 停止失敗：{e}")
+
+
 def _cf_open_attach(then=None):
     """連續模式視窗(附件查詢、合併列印)；已經開著就拿來用"""
     w = _cfw["attach"]
@@ -12294,8 +12307,17 @@ def _cf_steps_now():
     return [s for s in ((f._last or ([],))[0] if f else []) if s.get("state") != "extra"]
 
 
-def _cf_after_attach(res):
-    """12-10 附件查完 → 有地籍圖就帶到「地籍圖標註」；沒有就帶到下一個還沒做的"""
+def _cf_attach_took(last):
+    try:
+        import case_attach as CA
+        return f"（花了 {CA.fmt_sec(last['sec'])}）" if last and last.get("sec") else ""
+    except Exception:
+        return ""
+
+
+def _cf_after_attach(res, last=None, always=False):
+    """12-10 附件查完 → 有地籍圖就帶到「地籍圖標註」；沒有就帶到下一個還沒做的
+    12-16 標題加花了多久；always＝都做完了也跳一下說查好了(縮小時使用者在等通知)"""
     if not _cfw.get("on") or is_running:
         return
     try:
@@ -12304,17 +12326,108 @@ def _cf_after_attach(res):
         pass
     steps = _cf_steps_now()
     bad = [n for n, s, _m in (res or []) if s not in ("done", "nodata", "pending", "skipped")]
-    head = f"附件查完了（{len(bad)} 項沒成功）" if bad else "附件查好了！"
+    head = (f"附件查完了（{len(bad)} 項沒成功）" if bad else "附件查好了！") + _cf_attach_took(last)
     tail = "\n（沒成功的可以在附件清單單獨重跑）" if bad else ""
     mp = next((s for s in steps if s["key"] == "map"), None)
-    if mp and mp["state"] == "todo":
+    if mp and mp["state"] == "todo" and not _cf_tool_open():
         _cf_guide_to("map", head, "下一步：地籍圖標註",
                      "標出標的邊長、臨路路名路寬、附近地標。" + tail, ("開啟地籍圖工具", lambda: _cf_action("cadastral")))
         return
-    nxt = next((s for s in steps if s["state"] == "todo" and s["key"] not in ("case", "query")), None)
+    nxt = next((s for s in steps if s["state"] == "todo" and s["key"] not in ("case", "query", "map")), None)
     if nxt:
         _cf_guide_to(nxt["key"], head, f"下一步：第 {steps.index(nxt) + 1} 步 {nxt['title']}",
                      (nxt.get("detail") or "") + tail)
+    elif always:
+        _cf_popup(head, "", tail.strip())
+
+
+_ATTACH_EDITOR_KIND = {"urbangis": "zone", "ftax": "tax", "ktax": "tax"}
+
+
+def _cf_attach_item(key, st):
+    """12-16 附件一項做完：都市計畫、土增稅好了，物件編輯器開著 → 馬上帶進去(不用關掉重開)"""
+    kind = _ATTACH_EDITOR_KIND.get(key)
+    if st != "done" or not kind or not _cf_editor_open():
+        return
+    try:
+        data_editor.reload_attach_data(auto=True, kinds=[kind])
+    except Exception as e:
+        print(f"[附件→物件編輯器] {e}")
+
+
+def _cf_attach_finished(res):
+    """12-16 使用者：附件清單縮小去做別的事(例如地籍圖)，查好要跳通知、說花了多久；下一步的提醒要合理：
+    ・物件編輯器開著 → 都市計畫、土增稅自動帶進去，通知裡說一聲
+    ・之前選「等查好再開」物件編輯器 → 通知的主要按鈕就是「打開物件編輯器」
+    ・正在做別的(地籍圖工具開著、別的功能在跑、對話框開著) → 只跳小通知，下一步等手上的事做完再帶
+    ・縮小但手上沒事 → 小通知(會叮一聲、跳到前面)，按「下一步」才帶
+    ・視窗開著在看 → 跟以前一樣直接帶到下一步(標題加花了多久)"""
+    update_message("[連續模式] 完成：" + "、".join(f"{n}{'✓' if s == 'done' else '✗'}" for n, s, _m in res))
+    try:
+        import case_attach as _CA
+        last = _CA.LAST[0] or {}
+    except Exception:
+        last = {}
+    want_ed, data_editor._OPEN_AFTER_ATTACH[0] = data_editor._OPEN_AFTER_ATTACH[0], False
+    ed_got = None
+    if _cf_editor_open():
+        try:
+            ed_got = data_editor.reload_attach_data(auto=True)
+        except Exception as e:
+            print(f"[附件→物件編輯器] {e}")
+    busy = is_running or not _cf_quiet()
+    if not last.get("mini") and not busy and not want_ed:
+        root.after(800, lambda: _cf_after_attach(res, last))
+        return
+    try:
+        import case_attach as CA
+    except Exception:
+        return
+    ok = sum(1 for _n, s, _m in res if s == "done")
+    bad = [n for n, s, _m in res if s not in ("done", "nodata", "pending", "skipped")]
+    none = sum(1 for _n, s, _m in res if s == "nodata")
+    lines = [f"{(_cf_case() or {}).get('title', '')}",
+             f"共 {len(res)} 項：{ok} 項完成" + (f"、{none} 項官方查無" if none else "") +
+             (f"、{len(bad)} 項沒成功（{'、'.join(bad[:3])}{'…' if len(bad) > 3 else ''}）" if bad else ""),
+             f"總共花了 {CA.fmt_sec(last.get('sec', 0))}"]
+    if ed_got:
+        lines.append("✓ 已把都市計畫分區、土增稅帶進物件編輯器（記得按「💾 儲存」）")
+    elif _cf_editor_open():
+        lines.append("物件編輯器開著：附件資料已經重新看過一次")
+    btns = []
+    if want_ed and not _cf_editor_open():
+        lines.append("你剛剛想打開物件編輯器，現在都市計畫、土增稅都好了")
+        btns.append(("打開物件編輯器", _cf_open_editor))
+    if busy:
+        if _cf_tool_open():
+            lines.append("你正在做地籍圖／別的工具，做完再帶你到下一步")
+        else:
+            lines.append("手上的事做完，再帶你到下一步")
+        if _cfw.get("on") and not want_ed:
+            _cfw["attach_guide"] = (res, last)
+    elif _cfw.get("on") and not want_ed:
+        btns.append(("👉 下一步", lambda: _cf_after_attach(res, last, always=True)))
+    btns.append(("📋 看清單", lambda: _cf_open_attach()))
+    CA.done_toast(root, "✅ 附件查好了" if not bad else f"附件查完了（{len(bad)} 項沒成功）", lines, btns, ok=not bad)
+
+
+def _cf_attach_guide_later():
+    """12-16 附件查好時手上在做別的 → 做完(工具關了、對話框都關了)再帶到下一步；
+    剛好別的「做完一步」彈窗要跳，就不再疊一個"""
+    pend = _cfw.get("attach_guide")
+    if not pend or is_running or not _cf_quiet():
+        return
+    _cfw["attach_guide"] = None
+    if time.time() - _cfw.get("adv_popped", 0) < 8:
+        return
+    try:
+        import next_step_popup
+        w = next_step_popup._STATE.get("win")
+        if w is not None and w.winfo_exists():
+            return
+    except Exception:
+        pass
+    _cf_after_attach(*pend)
 
 
 def _cf_deck_files(folder):
@@ -12451,6 +12564,7 @@ def _cf_advance(case, steps, stage="委託"):
     if kind == "fin":
         _cfw.setdefault("adv_said", set()).add((folder, "fin"))
     key, headline, step_line, detail, go = msg
+    _cfw["adv_popped"] = time.time()          # 12-16 附件查好的「下一步」就不要再疊一個
     if key:
         root.after(300, lambda: _cf_guide_to(key, headline, step_line, detail, go))
     else:
@@ -13154,6 +13268,7 @@ _CF_FN = {
     "lm_view": lambda: _cf_map("lm_view"), "lm_near": lambda: _cf_map("lm_near"), "lm_avm": lambda: _cf_map("lm_avm"),
     "query_run": lambda: _cf_open_attach(lambda w: w._start()),
     "query_list": lambda: _cf_open_attach(),
+    "query_stop": lambda: _cf_attach_stop(),
     "struct": lambda: _offer_structuring("把謄本轉成資料（面積、持分、前次移轉現值…）"),
     "cadastral": launch_cadastral_map_tool,
     # 單項工具(不用先建案件)：工具箱、第 1 步卡片、開始面板都接這幾個
@@ -13688,7 +13803,12 @@ def _cf_refresh(force=False):
         import case_flow as CF
         st = _cf_state(case)
         stage = st["stage"]
-        steps = CF.scan(case, stage, account=_cfw["acct"])
+        try:                                                     # 12-16 附件縮小在背景查 → 卡片顯示進度
+            import case_attach as _CA
+            _att_run = _CA.running_info()
+        except Exception:
+            _att_run = None
+        steps = CF.scan(case, stage, running=_att_run, account=_cfw["acct"])
         _cf_say_reminders(case, _cf_reminders(case, steps), steps, st["skip"])   # 12-10 上次沒做完／付了錢還沒領／做到哪
         _cf_advance(case, steps, stage)                          # 12-10 做完一步 → 帶到下一步
         if _cf_back_after_tool(steps, st["skip"]):               # 12-10 工具關了 → 卡片回到真正的下一步
@@ -13742,6 +13862,7 @@ def _cf_open_list_on_close():
 def _cf_tick():
     _cf_open_list_on_close()
     _cf_refresh()
+    _cf_attach_guide_later()
     _show_new_tips(startup=False)        # 剛出現在畫面上的新功能(例如第一次走到第 8 步)才提示
     root.after(2500, _cf_tick)
 

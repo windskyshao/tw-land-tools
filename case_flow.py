@@ -117,7 +117,10 @@ def scan(case, stage="委託", running=None, account=None):
         det = f"阿生查詢中 {running.get('done', len(have))}/{running.get('total', len(items))}"
         if running.get("wait"):
             det += f"・{running['wait']}"
-        acts = [("停止", "query_stop", False), ("📋 清單", "query_list", False)]
+        elif running.get("left_sec") and CA:    # 12-16 縮小在背景查：卡片上看得到還要多久
+            det += f"・還剩約 {CA.fmt_sec(running['left_sec'])}"
+        acts = [("停止", "query_stop", False),
+                ("📋 展開清單看進度" if running.get("mini") else "📋 清單", "query_list", bool(running.get("mini")))]
     else:
         st = "done" if items and not miss else "todo"
         det = f"已查\u00a0{len(have)}/{len(items)}" + (f"（查無 {none}）" if none else "") + (f"　缺：{miss[0]}" + (f" 等 {len(miss)} 項" if len(miss) > 1 else "") if miss else "")

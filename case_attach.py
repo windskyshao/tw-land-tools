@@ -606,6 +606,52 @@ class Runner:
 
 
 ACTIVE = [None]                              # 正在跑的 Runner(主程式輸入欄按 Enter 要轉給它)
+# 12-16 使用者：附件清單可以縮小去做別的事 → 主程式看這裡顯示進度、判斷物件編輯器要不要等
+LAST = [None]                                # 上一次跑完：{sec, mini, ok, total}(主程式通知用)
+STATUS = {}                                  # 跑著時：done/total/left(還沒做完的 key)/sec(還剩約幾秒)/wait/mini
+EDITOR_KEYS = ("urbangis", "ftax", "ktax")   # 物件編輯器打開時會自動帶入的(使用分區/建蔽率/容積率、土增稅)
+
+
+def running_info():
+    """主程式大卡片用：{key:"query", done, total, wait, left_sec, mini} 或 None(沒在跑)"""
+    if not ACTIVE[0] or not STATUS:
+        return None
+    return {"key": "query", "done": STATUS.get("done", 0), "total": STATUS.get("total", 0),
+            "wait": STATUS.get("wait", ""), "left_sec": STATUS.get("sec", 0), "mini": STATUS.get("mini", False)}
+
+
+def editor_pending():
+    """還沒查完、物件編輯器會用到的項目名稱(例：["07 高雄都市計畫", "01 財政部土增稅"])；沒在跑回 []"""
+    if not ACTIVE[0]:
+        return []
+    names = STATUS.get("names") or {}
+    return [names.get(k, k) for k in STATUS.get("left", []) if k in EDITOR_KEYS]
+
+
+def _prefs_path():
+    return os.path.join(_paths()[0], "連續模式設定.json")
+
+
+def pref(key, default=None):
+    try:
+        with open(_prefs_path(), encoding="utf-8") as f:
+            return json.load(f).get(key, default)
+    except Exception:
+        return default
+
+
+def set_pref(key, val):
+    try:
+        try:
+            with open(_prefs_path(), encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        d[key] = val
+        with open(_prefs_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def open_folder(path):
@@ -951,9 +997,10 @@ def pick_merge_files(parent, folder):
     return res["v"]
 
 
-def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=None, json_path=None):
+def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=None, json_path=None, on_item=None):
     """on_line(text)：每一項的過程訊息也送一份到主程式的訊息欄(跟單獨執行時一樣看得到提示)
-    tax_check()：謄本結構化有沒有問題(""=沒問題，否則是原因)；json_path()：目前選用的結構化 JSON"""
+    tax_check()：謄本結構化有沒有問題(""=沒問題，否則是原因)；json_path()：目前選用的結構化 JSON
+    on_item(key, 狀態)：每做完一項通知主程式(例：都市計畫、土增稅好了 → 開著的物件編輯器馬上帶入)"""
     def tax_problem():
         if not tax_check:
             return ""
@@ -996,7 +1043,14 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     except (tk.TclError, ValueError):
         win.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(0, (sh - H) // 2 - 20)}")
     win.transient(root)
-    ui.header(win, "🧩 連續模式・案件附件", f"{case['title']}　勾選要抓的附件，按「開始」逐項自動完成")
+    hdr = ui.header(win, "🧩 連續模式・案件附件", f"{case['title']}　勾選要抓的附件，按「開始」逐項自動完成")
+    # 12-16 使用者：加一個縮小［－］→ 在背景繼續查，可以先去做地籍圖等別的事(這個視窗掛在主程式底下，沒有系統的縮小鈕)
+    mini = [False]
+    mini_btn = tk.Label(hdr, text="－ 縮小", font=(FAM, 13, "bold"), fg="white", bg="#0D47A1", cursor="hand2",
+                        padx=12, pady=4)
+    mini_btn.place(relx=1.0, x=-10, y=8, anchor="ne")
+    mini_btn.bind("<Enter>", lambda e: mini_btn.configure(bg="#1565C0"))
+    mini_btn.bind("<Leave>", lambda e: mini_btn.configure(bg="#0D47A1"))
     foot = ui.footer(win)
     # 12-09 使用者：下面按鈕列、進度區跟上面清單分不出來 → 各上淡淡的底色(按鈕列淡米色、進度區淡薄荷綠)
     FOOT_BG, PROG_BG, PROG_EDGE = "#EFE3CD", "#DCEFE5", "#A3CFBA"     # 12-09 第二次：太淡 → 再深一點點
@@ -1025,6 +1079,15 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     ui.big_check(opt3, duplex_var).pack(side=tk.LEFT)
     tk.Label(opt3, text="合併列印時每份文件從新的一張紙開始", font=(FAM, 14, "bold"), fg=INK, bg=bg).pack(side=tk.LEFT, padx=(6, 4))
     tk.Label(opt3, text="（單數頁的文件後面會補空白頁；不勾＝直接接著印，不浪費紙）", font=(FAM, 12), fg=INK2, bg=bg).pack(side=tk.LEFT)
+
+    opt4 = tk.Frame(body, bg=bg)
+    opt4.pack(fill=tk.X, pady=(0, 8))
+    auto_var = tk.BooleanVar(master=win, value=bool(pref("auto_mini")))
+    ui.big_check(opt4, auto_var).pack(side=tk.LEFT)
+    tk.Label(opt4, text="按「開始」後自動縮小", font=(FAM, 14, "bold"), fg=INK, bg=bg).pack(side=tk.LEFT, padx=(6, 4))
+    tk.Label(opt4, text="（背景查，可以先去做別的事，查好會通知你；不勾＝開始後再問你）", font=(FAM, 12), fg=INK2,
+             bg=bg).pack(side=tk.LEFT)
+    auto_var.trace_add("write", lambda *_: set_pref("auto_mini", bool(auto_var.get())))
 
     # 12-10 使用者：謄本轉好、選完所有權人 → 自動打開這裡，提醒先看哪些要查，再問要不要開始
     intro_box = tk.Frame(body, bg=bg)
@@ -1283,6 +1346,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     bar_all.pack(fill=tk.X, pady=(2, 4))
     line_lbl = tk.Label(prog, text="", font=(FAM, 11), fg=INK2, bg=PROG_BG, anchor="w", justify="left", wraplength=W - 80)
     line_lbl.pack(fill=tk.X)
+    ask_box = tk.Frame(prog, bg=PROG_BG)                # 12-16 開始後問要不要縮小
+    ask_box.pack(fill=tk.X)
     cont_btn = ui.button(prog, "畫面好了，截圖 ▶", lambda: runner_box[0] and runner_box[0].send(""), "primary")
     float_box = [None]
 
@@ -1366,7 +1431,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
             except Exception:
                 pass
             float_box[0] = None
-        if restore:                                      # 這一項做完：連續模式視窗再叫回來
+        if restore and not mini[0]:                      # 這一項做完：連續模式視窗再叫回來(使用者縮小的就不叫)
             try:
                 if win.state() == "withdrawn":
                     win.deiconify()
@@ -1419,8 +1484,70 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         bar_all.configure(maximum=len(items), value=0)
         r = Runner(case, items, show_var.get(), deal_var.get(), q, json_path=jp)
         runner_box[0] = ACTIVE[0] = r
+        STATUS.clear()
+        STATUS.update(done=0, total=len(items), left=list(state["left"]), wait="", mini=mini[0],
+                      sec=sum(est_sec(i["key"]) for i in items) // PARALLEL,
+                      names={i["key"]: i["name"] for i in items})
         refresh_run()
         threading.Thread(target=r.run, daemon=True).start()
+        ask_mini(STATUS["sec"], [i for i in items if i["key"] in INTERACTIVE])
+
+    def ask_mini(sec, inter):
+        """12-16 開始後問要不要縮小去做別的事(記住「以後直接縮小」就不問)"""
+        for c in ask_box.winfo_children():
+            c.destroy()
+        if mini[0] or sec < 45 or show_var.get():      # 很快就好、已縮小、要看瀏覽器的 → 不問
+            return
+        if auto_var.get():
+            win.after(600, lambda: minimize(auto=True))
+            return
+        box = tk.Frame(ask_box, bg="#FFF4C2", highlightthickness=1, highlightbackground="#E0B300", padx=12, pady=8)
+        box.pack(fill=tk.X, pady=(8, 0))
+        t = (f"⏳ 這次大約要 {fmt_sec(sec)}，會在背景自己查，不用盯著。\n"
+             "要不要先縮小，去做別的事（例如地籍圖標註、整理照片）？查好會跳通知告訴你花了多久。")
+        if inter:
+            t += "\n（最後「" + "、".join(i["name"] for i in inter) + "」要你操作，輪到時會跳提示框叫你）"
+        tk.Label(box, text=t, font=(FAM, 13), fg=INK, bg="#FFF4C2", justify="left", anchor="w",
+                 wraplength=max(300, W - 110)).pack(fill=tk.X)
+        row = tk.Frame(box, bg="#FFF4C2")
+        row.pack(fill=tk.X, pady=(6, 0))
+        ui.button(row, "－ 縮小，去做別的事", lambda: minimize(), "primary", font=(FAM, 14, "bold")).pack(side=tk.LEFT)
+        ui.button(row, "留在這裡看", lambda: [c.destroy() for c in ask_box.winfo_children()], "ghost").pack(
+            side=tk.LEFT, padx=(10, 0))
+
+        def always():
+            auto_var.set(True)
+            say("[連續模式] 好，以後按「開始」就直接縮小（要改回來：把附件清單上面「按「開始」後自動縮小」的勾拿掉）")
+            minimize()
+        ui.button(row, "以後都直接縮小", always, "ghost").pack(side=tk.LEFT, padx=(10, 0))
+
+    def minimize(auto=False):
+        """縮小：視窗藏起來，背景照跑；主程式大卡片「附件查詢」那一步顯示進度，按「📋 清單」叫回來"""
+        for c in ask_box.winfo_children():
+            c.destroy()
+        mini[0] = True
+        if STATUS:
+            STATUS["mini"] = True
+        try:
+            win.withdraw()
+        except tk.TclError:
+            return
+        if runner_box[0]:
+            say(("[連續模式] 已自動縮小（你設定了以後都直接縮小）" if auto else "[連續模式] 附件清單縮小了") +
+                f"，在背景繼續查（大約還要 {fmt_sec(STATUS.get('sec', 0))}）。查好會通知你；"
+                "要看進度：主畫面「附件查詢」那一步按「📋 清單」")
+        else:
+            say("[連續模式] 附件清單縮小了；要再打開：主畫面「附件查詢」那一步按「📋 清單」")
+
+    def restore(e=None):
+        """被叫回來(主程式 deiconify)：不算縮小了"""
+        if e is not None and e.widget is not win:
+            return
+        mini[0] = False
+        if STATUS:
+            STATUS["mini"] = False
+    win.bind("<Map>", restore, add="+")
+    mini_btn.bind("<Button-1>", lambda e: minimize())
 
     def stop():
         if runner_box[0]:
@@ -1464,6 +1591,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                     _, key, n, total, inter = m
                     state["cur"] = key
                     state.setdefault("running", []).append(key)
+                    if inter:
+                        STATUS["wait"] = "要你操作"
                     rows[key]["status"].configure(text="⏳ 執行中…", fg=BLUE)
                     row_stop_btn(key, True)
                     rows[key]["running"]()
@@ -1484,6 +1613,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                     _, key, sec = m
                     if key == state["cur"]:
                         prog_lbl.configure(text=state["title"] + "\n" + time_line(key, sec))
+                        STATUS["sec"] = int((sum(est_sec(k) for k in state.get("left", []) if k != key)
+                                             + max(0, est_sec(key) - sec)) / PARALLEL)
                 elif kind == "line" and m[2].startswith("STEP:"):     # 子程式說「現在輪到誰」→ 只改提示框，不進訊息欄
                     if float_box[0] is not None:
                         try:
@@ -1541,12 +1672,24 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                         rows[key]["status"].configure(text=f"✗ {msg[:18]}", fg=RED)
                         rows[key]["failed"]()
                     state["results"].append((rows[key]["item"]["name"], st, msg))
+                    STATUS.update(done=state["done"], left=list(state.get("left", [])), wait="")
+                    if on_item:
+                        try:
+                            on_item(key, st)
+                        except Exception as e_:
+                            print(f"[連續模式] on_item：{e_}")
                 elif kind == "mline":
                     line_lbl.configure(text=m[1][:120])
                 elif kind == "merged":
                     merged(*m[1:])
                 elif kind == "alldone":
                     runner_box[0] = ACTIVE[0] = None
+                    win._last = {"sec": int(time.time() - state.get("t_all", time.time())), "mini": mini[0],
+                                 "ok": sum(1 for _, s, _m in state["results"] if s == "done"), "total": state["total"]}
+                    LAST[0] = win._last
+                    STATUS.clear()
+                    for c in ask_box.winfo_children():
+                        c.destroy()
                     for k_ in rows:
                         row_stop_btn(k_, False)
                     for r_ in rows.values():              # 保險：還在閃的(被停止的)恢復原狀
@@ -1577,6 +1720,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                 return
             stop()
         hide_float(restore=False)
+        STATUS.clear()
         win.destroy()
     win.protocol("WM_DELETE_WINDOW", on_close)
     if old_mode:                                     # 謄本、結構化、土增稅、編輯物件資料這些要人操作的，照舊版連續模式跑
@@ -1737,6 +1881,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         side=tk.LEFT, padx=(0, 8))
     merge_btn = tint_btn(ui.button(foot, "📑 合併列印", do_merge, "ghost", font=BF), "#0F8F84")         # 藍綠
     merge_btn.pack(side=tk.LEFT)
+    tint_btn(ui.button(btns, "－ 縮小", lambda: minimize(), "ghost"), "#0D47A1").pack(side=tk.LEFT, padx=(0, 8))
     tint_btn(ui.button(btns, "關閉", on_close, "ghost"), "#64748B").pack(side=tk.LEFT, padx=(0, 8))      # 灰藍(比原本淡灰深一點)
     tint_btn(ui.button(btns, "■ 停止", stop, "ghost"), "#64748B").pack(side=tk.LEFT, padx=(0, 8))
     run_btn = run_box[0] = ui.button(btns, "▶ 開始", lambda: start(), "primary")
@@ -1771,6 +1916,66 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
             c.destroy()
     win._intro = show_intro                         # 主程式：謄本轉好後帶到這一步時顯示提醒
     win._merge = do_merge                           # 新版主頁「合併列印」直接接這個
+    win._minimize = minimize
+    win._stop = stop
+    win._last = None
     run_btn.pack(side=tk.LEFT)
     win.after(300, pump)
     return win
+
+_TOAST = [None]
+
+
+def done_toast(root, headline, lines, buttons=(), ok=True):
+    """12-16 使用者：附件縮小在背景查，查好要跳通知(花了多久)。右下角小卡片＋叮一聲；
+    一出現先頂到前面，0.8 秒後就取消最上層(不會一直擋著別的程式)。buttons＝[(字, 函式)]，最後自動加「知道了」"""
+    try:
+        if _TOAST[0] is not None and _TOAST[0].winfo_exists():
+            _TOAST[0].destroy()
+    except Exception:
+        pass
+    head_bg = "#2E9E6B" if ok else "#D98A2B"
+    t = tk.Toplevel(root)
+    _TOAST[0] = t
+    t.withdraw()
+    t.title(headline)
+    t.configure(bg=head_bg)
+    t.resizable(False, False)
+    fr = tk.Frame(t, bg="white")
+    fr.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
+    tk.Label(fr, text=headline, font=(FAM, 17, "bold"), fg="white", bg=head_bg, anchor="w", padx=14, pady=8).pack(fill=tk.X)
+    tk.Label(fr, text="\n".join(x for x in lines if x), font=(FAM, 13), fg=INK, bg="white", justify="left", anchor="w",
+             wraplength=440, padx=14, pady=10).pack(fill=tk.X)
+    row = tk.Frame(fr, bg="white")
+    row.pack(fill=tk.X, padx=14, pady=(0, 12))
+
+    def close():
+        try:
+            t.destroy()
+        except tk.TclError:
+            pass
+    for i, (txt, fn) in enumerate(buttons):
+        ui.button(row, txt, lambda fn=fn: (close(), fn()), "primary" if i == 0 else "ghost",
+                  font=(FAM, 14, "bold") if i == 0 else (FAM, 14)).pack(side=tk.LEFT, padx=(0, 8))
+    ui.button(row, "知道了", close, "ghost").pack(side=tk.LEFT)
+    t.protocol("WM_DELETE_WINDOW", close)
+    t.update_idletasks()
+    try:
+        x0, y0, x1, y1 = ui.work_area(root)
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{max(x0, x1 - w - 24)}+{max(y0, y1 - h - 24)}")
+    except Exception:
+        pass
+    t.deiconify()
+    try:
+        t.attributes("-topmost", True)
+        t.lift()
+        t.after(800, lambda: t.winfo_exists() and t.attributes("-topmost", False))
+    except tk.TclError:
+        pass
+    try:
+        import winsound
+        winsound.MessageBeep(0x40)
+    except Exception:
+        pass
+    return t
