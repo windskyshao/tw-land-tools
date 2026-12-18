@@ -133,6 +133,11 @@ def scan(case, stage="委託", running=None, account=None):
     # ③ 調閱謄本(付費)
     tr = _glob(f, "0.謄本/*.pdf")
     kinds = [_tr_kinds(os.path.basename(p)) for p in tr]
+    try:                                    # 12-17：檔名看不出來的(電子謄本 114TC097145PIC1.pdf)→ 看第一頁是不是地籍圖謄本
+        import transcript_intake as _TI
+        kinds = [(False, False, False, True) if not any(k) and _TI.looks_cadastral(p) else k for p, k in zip(tr, kinds)]
+    except Exception:
+        pass
     land, bldg, survey = (any(k[i] for k in kinds) for i in range(3))
     cad = [p for p, k in zip(tr, kinds) if k[3]]
     got = land or bldg                      # 土地、建物至少要有一種；成果圖有建物才需要

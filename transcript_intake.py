@@ -115,6 +115,28 @@ def _refs_from_name(path):
     return refs
 
 
+_map_cache = {}
+_OTHER_KIND = ("成果圖", "謄本-", "標示部", "所有權", "他項", "異動索引", "使用分區", "分區證明", "使照", "使用執照",
+               "平面圖", "格局", "合併列印", "_temp")
+
+
+def looks_cadastral(path):
+    """檔名沒寫「地籍圖」的 PDF 是不是地籍圖謄本(12-17 使用者：電子謄本下載的叫 114TC097145PIC1.pdf，
+    行銷簡報、案件進度都認不出來)：只讀第一頁，開頭印著「地籍圖謄本」就是。地籍圖工具標註後的也還有這幾個字。
+    檔名一看就是別種(成果圖、登記謄本、異動索引…)的不讀。同一個檔沒改過不重讀"""
+    name = os.path.basename(path)
+    if not name.lower().endswith(".pdf") or any(k in name for k in _OTHER_KIND):
+        return False
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_mtime, st.st_size)
+    except OSError:
+        return False
+    if key not in _map_cache:
+        _map_cache[key] = "地籍圖謄本" in _text_of(path, max_pages=1)[:300]
+    return _map_cache[key]
+
+
 def read_pdf(path):
     """一份謄本 PDF → dict(refs=[(地方, 號, 地號/建號/坐落)], src=text/name/"", tool=電子/電傳/None, is_map)"""
     try:

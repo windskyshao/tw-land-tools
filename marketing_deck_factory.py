@@ -79,6 +79,11 @@ def _fit(path, w_px, h_px):
     """照片 cover 裁成指定像素(EXIF 轉正)"""
     from PIL import Image, ImageOps
     im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    try:                                              # 12-18 遮擋區(門牌、車牌…)
+        import marketing_deck_cover as MC
+        im = MC.apply_masks(im, path)
+    except Exception:
+        pass
     return ImageOps.fit(im, (w_px, h_px), Image.LANCZOS)
 
 
@@ -129,6 +134,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             f["dims_show"] = f"約 {dm['frontage']:g}／{dm['depth']:g} 米"
     phones = M.lookup_phones(f["agents"], base_dir)
     M.log(f"製作：封面（工業版・{_kind(f)}）"); cover_slide(M, deck, C, f, cover, ll, phones, show_agents)
+    M.cover_done()                        # 12-18 只做封面
     M.log("製作：基本資訊"); basics(M, deck, C, f, d, side, ll)
     for cad_src in cad_srcs:                     # 12-11 使用者：地籍圖一格(可多選，每份一頁)＋「加航照」另外勾
         png = M.pdf_png(cad_src) if (cad_aerial or not cad_src.lower().endswith(".pdf")) else None
@@ -191,6 +197,7 @@ def _chrome(M, deck, C, f):
     def new(title=None):
         s = deck.prs.slides.add_slide(deck.blank)
         deck.n += 1
+        deck.titles.append(title or "")      # 12-17 整份預覽：每頁叫什麼(拿來配「換照片／換資料／拿掉這頁」)
         bg = s.background.fill
         bg.solid()
         bg.fore_color.rgb = M.BG
@@ -228,10 +235,8 @@ def cover_slide(M, deck, C, f, cover, ll, phones, show_agents):
     p = os.path.join(deck.tmp, "ind_cover.jpg")
     im.save(p, quality=90)
     s.shapes.add_picture(p, 0, 0, M.REAL_W, M.REAL_H)
-    st = M.box(s, Inches(0.45), Inches(0.4), Inches(1.05), Inches(1.05), C["red"])
-    st.adjustments[0] = 0.12
-    M.text(s, Inches(0.45), Inches(0.4), Inches(1.05), Inches(1.05), f["deal"], 54, True, C["white"], PP_ALIGN.CENTER,
-           MSO_ANCHOR.MIDDLE)
+    import marketing_deck_cover as MC          # 12-18 售/租章樣式、字體、大小、位置(畫成圖片)
+    MC.put_stamp(M, s, Inches(0.45), Inches(0.4), Inches(1.05), f["deal"], deck.tmp)
     x, w = Inches(3.1), SW - Inches(6.2)
     title = f["title"] if len(f["title"]) <= 16 else f["short"]
     M.text(s, x, Inches(2.55), w, Inches(0.95), title, 36 if len(title) <= 12 else 28, True, C["white"], PP_ALIGN.CENTER,
@@ -426,7 +431,7 @@ def location(M, deck, C, f, ll):
         return
     s = deck.new("交通位置")
     p = os.path.join(deck.tmp, "ind_map.png")
-    big.save(p, optimize=True)
+    big.save(p)  # 12-18 PNG 不開 optimize：慢 3 倍、檔案只小 2%(預覽一份省 30 秒)
     s.shapes.add_picture(p, M._X(Inches(0.5)), M._Y(y), M._X(mw), M._Y(h))
     rx, rw = Inches(9.0), M.SW - Inches(9.5)
     ah = h - Inches(1.75)

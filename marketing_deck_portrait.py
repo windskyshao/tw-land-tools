@@ -15,7 +15,9 @@ import glob
 
 COVER_STYLES = {"A": ("同事常用款", "上照片、藍色大標題、資料一行行，右下大紅售/租"),
                 "B": ("上照片下資訊", "原本的直式封面，開價金色牌"),
-                "C": ("滿版照片", "照片撐滿整頁，下方深色資訊卡")}
+                "C": ("滿版照片", "照片撐滿整頁，下方深色資訊卡"),
+                "D": ("公司套版", "照公司直套版：照片滿上半頁、深藍標題條、右下大紅售/租、下方藍色公司帶")}
+BAND = "487CAC"           # 12-18 公司套版：下方公司帶的藍(直套版.pptx 取色)
 
 CREAM = "F2EADB"          # 米黃外框(同事 DM 的底色)
 NAVY = "1E3F8F"           # 頁名、大標題的藍
@@ -78,6 +80,48 @@ def _zero(v):
         return False
 
 
+def _cover_company(M, s, f, T, cover, tmp, W, H):
+    """公司套版封面(直套版.pptx 的位置比例)"""
+    from pptx.util import Inches
+    import marketing_deck_cover as MC
+    navy, red, band = _rgb(M, NAVY_CO), _rgb(M, RED), _rgb(M, BAND)
+    ph = int(H * 0.497)
+    if cover:
+        M.picture(s, cover["path"], 0, 0, W, ph, tmp)
+    else:
+        M.box(s, 0, 0, W, ph, M.SKY_DK, radius=False)
+    bx, by, bw, bh = int(W * 0.17), int(H * 0.453), int(W * 0.66), int(H * 0.088)
+    bar = M.box(s, bx, by, bw, bh, navy)
+    bar.adjustments[0] = 0.18
+    title = str(f.get("title") or "")
+    M.text(s, bx + Inches(0.15), by, bw - Inches(0.3), bh, title, 30 if len(title) <= 10 else 24, True, M.WHITE,
+           M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE, spacing=1.0)
+    L = int(W * 0.06)
+    y = int(H * 0.565)
+    rh = int(H * 0.043)
+    rw = int(W * 0.56) - L                          # 右邊留給名片 QR、大紅章
+    for k, v, hot in T["rows"]:
+        _kv(M, s, L, y, rw, rh, k, v, 18, M.INK if not hot else red, red if hot else M.INK)
+        y += rh
+    if T["price"]:
+        _kv(M, s, L, y + int(rh * 0.15), rw, int(rh * 1.3), T["price_label"], T["price"], 26, red, red)
+    MC.put_stamp(M, s, int(W * 0.77), int(H * 0.751), int(W * 0.188), f["deal"], tmp)
+    fy = int(H * 0.908)
+    M.box(s, 0, fy, W, H - fy, band, radius=False)
+    logo = M.asset(M.ASSET_LOGO)                       # 白字 LOGO
+    if logo:
+        from PIL import Image
+        iw, ih = Image.open(logo).size
+        lh = int((H - fy) * 0.5)
+        s.shapes.add_picture(logo, L, fy + (H - fy - lh) // 2, int(lh * iw / ih), lh)
+    if T["agents"]:
+        M.text(s, int(W * 0.45), fy, int(W * 0.5), H - fy, chr(10).join(T["agents"][:2]), 13, True, M.WHITE,
+               M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE, spacing=1.0)
+
+
+NAVY_CO = "1E317E"        # 公司套版標題條的深藍(富住通深藍)
+
+
 def cover_preview(photo_path, style, f, accent_hex=None, w=180, h=254):
     """步驟①封面樣式的直式縮圖(PIL)：用這個案件的封面照片，位置跟正式簡報一樣"""
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -88,6 +132,8 @@ def cover_preview(photo_path, style, f, accent_hex=None, w=180, h=254):
             src = Image.open(photo_path)
             src.draft("RGB", (W2, H2))
             im = ImageOps.exif_transpose(src).convert("RGB")
+            import marketing_deck_cover as MC                   # 12-18 遮擋區也畫進小樣
+            im = MC.apply_masks(im, photo_path)
         except Exception:
             im = None
     try:
@@ -143,6 +189,32 @@ def cover_preview(photo_path, style, f, accent_hex=None, w=180, h=254):
         dr.text((L + 2.0 * u, ph + 1.85 * u), T["price"][:10], font=font(0.36 * u), fill="white", anchor="mm")
         dr.rounded_rectangle((0.4 * u, 0.4 * u, 1.45 * u, 1.45 * u), radius=int(u * .12), fill=red)
         dr.text((0.925 * u, 0.925 * u), deal, font=font(0.7 * u), fill="white", anchor="mm")
+    elif style == "D":                               # 公司套版
+        bg = Image.new("RGB", (W2, H2), "white")
+        ph = int(H2 * 0.497)
+        if im is not None:
+            bg.paste(ImageOps.fit(im, (W2, ph), Image.LANCZOS), (0, 0))
+        else:
+            bg.paste(Image.new("RGB", (W2, ph), (74, 85, 104)), (0, 0))
+        dr = ImageDraw.Draw(bg)
+        dr.rounded_rectangle((W2 * .17, H2 * .453, W2 * .83, H2 * .541), radius=int(u * .15), fill=hx(NAVY_CO))
+        dr.text((W2 / 2, H2 * .497), title, font=font(0.34 * u), fill="white", anchor="mm")
+        y, L = H2 * .565, W2 * .06
+        for k, v, hot in T["rows"]:
+            dr.text((L, y), f"{k}：", font=font(0.2 * u), fill=ink if not hot else red)
+            dr.text((L + 0.75 * u, y), str(v)[:16], font=font(0.2 * u), fill=red if hot else ink)
+            y += H2 * .043
+        if T["price"]:
+            dr.text((L, y + 0.05 * u), f"{T['price_label']}：{T['price']}", font=font(0.3 * u), fill=red)
+        dr.rectangle((0, H2 * .908, W2, H2), fill=hx(BAND))
+        try:
+            import marketing_deck_cover as MC
+            sim, _w = MC.stamp_image(deal, int(W2 * .188))
+            bg = bg.convert("RGBA")
+            bg.alpha_composite(sim, (int(W2 * .77), int(H2 * .751)))
+            bg = bg.convert("RGB")
+        except Exception:
+            pass
     else:
         bg = cover_full_photo(im, W2, H2)
         dr = ImageDraw.Draw(bg)
@@ -282,6 +354,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     def new(title=None):
         s = deck.prs.slides.add_slide(deck.blank)
         deck.n += 1
+        deck.titles.append(title or "")      # 12-17 整份預覽：每頁叫什麼(拿來配「換照片／換資料／拿掉這頁」)
         bg = s.background.fill
         bg.solid()
         bg.fore_color.rgb = M.BG
@@ -329,9 +402,14 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             iw, ih = 1, 1
         fh = min((CW - Inches(0.16)) * ih / iw, avail - rows_h - Inches(0.16)) + Inches(0.16)
         top = TOP + max(0, int((avail - fh - rows_h) // 2))
-        yb = figure(s, png, top, top + int(fh))
-        if rows:
-            _grid_rows(M, s, rows, L, yb + Inches(0.2), CW, yb + Inches(0.2) + half * rh)
+        if rows and M.data_swap(deck.titles[-1] if deck.titles else ""):
+            # 12-17 使用者：資料頁版面可以選 → 「對調」＝資料欄在上、圖在下
+            _grid_rows(M, s, rows, L, top, CW, top + half * rh)
+            figure(s, png, top + half * rh + Inches(0.2), top + half * rh + Inches(0.2) + int(fh))
+        else:
+            yb = figure(s, png, top, top + int(fh))
+            if rows:
+                _grid_rows(M, s, rows, L, yb + Inches(0.2), CW, yb + Inches(0.2) + half * rh)
         M.text(s, L, src_y, CW, Inches(0.28), source, 10, False, M.INK)
 
     roots = [r for r in (case_dir, exp) if r]
@@ -427,13 +505,15 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         # ---- 同事常用款：米黃框白卡片、上照片、藍色大標題、資料一行行、右下大紅售/租、左下 LOGO
         if card:
             card_bg(s)
-        ph = Inches(5.6)
+        # 12-18 使用者：上面的空白好怪 → 不是米黃卡片(別的色系)時，TOP 是留給內頁頁首的，封面沒有頁首 → 照片從上面就開始
+        top_c = TOP if card else Inches(0.45)
+        ph = Inches(5.6) + (TOP - top_c)
         if cover:
-            M.picture(s, cover["path"], L, TOP, CW, ph, tmp)
+            M.picture(s, cover["path"], L, top_c, CW, ph, tmp)
         else:
-            M.box(s, L, TOP, CW, ph, M.SKY_DK, radius=False)
+            M.box(s, L, top_c, CW, ph, M.SKY_DK, radius=False)
         tc = navy if card else M.SKY_DK
-        y = TOP + ph + Inches(0.25)
+        y = top_c + ph + Inches(0.25)
         M.text(s, L, y, CW, Inches(0.8), f["title"], 32 if len(f["title"]) <= 12 else 25, True, tc, anchor=M.MSO_ANCHOR.MIDDLE)
         y += Inches(0.88)
         for k, v, hot in T["rows"]:
@@ -456,6 +536,10 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                        anchor=M.MSO_ANCHOR.MIDDLE)
             M.text(s, L, H - Inches(0.45), CW, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
                    anchor=M.MSO_ANCHOR.MIDDLE)
+    elif style == "D":
+        # ---- 12-18 公司套版(直套版.pptx)：照片滿上半頁(貼齊三邊)、深藍圓角標題條壓在照片下緣、資料一行行、
+        #      右下大紅售/租章、最下面藍色公司帶(LOGO＋專案人員)
+        _cover_company(M, s, f, T, cover, tmp, W, H)
     elif style == "C":
         # ---- 滿版照片：照片撐滿整頁＋下方深色資訊卡(合成進圖片)
         from PIL import ImageOps
@@ -467,15 +551,15 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                 src = Image.open(cover["path"])
                 src.draft("RGB", (px_w, px_h))
                 im = ImageOps.exif_transpose(src).convert("RGB")
+                import marketing_deck_cover as MC                          # 12-18 遮擋區
+                im = MC.apply_masks(im, cover["path"])
             except Exception:
                 im = None
         bgp = os.path.join(tmp, "cover_full.jpg")
         cover_full_photo(im, px_w, px_h).save(bgp, quality=90)
         s.shapes.add_picture(bgp, 0, 0, W, H)
-        st = M.box(s, Inches(0.45), Inches(0.45), Inches(1.05), Inches(1.05), M.STAMP_RED)
-        st.adjustments[0] = 0.12
-        M.text(s, Inches(0.45), Inches(0.45), Inches(1.05), Inches(1.05), f["deal"], 54, True, M.WHITE, M.PP_ALIGN.CENTER,
-               M.MSO_ANCHOR.MIDDLE)
+        import marketing_deck_cover as MC          # 12-18 售/租章樣式、字體、大小、位置(畫成圖片)
+        MC.put_stamp(M, s, Inches(0.45), Inches(0.45), Inches(1.05), f["deal"], tmp)
         logo = M.asset(M.ASSET_LOGO)                 # 白字 LOGO(上緣已壓暗)
         if logo:
             lw = Inches(3.2)
@@ -506,10 +590,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
             _, img = M.picture(s, cover["path"], 0, 0, W, ph, tmp)
         else:
             M.box(s, 0, 0, W, ph, M.SKY_DK, radius=False)
-        st = M.box(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), M.STAMP_RED)          # 紅色售/租章
-        st.adjustments[0] = 0.12
-        M.text(s, Inches(0.4), Inches(0.4), Inches(1.05), Inches(1.05), f["deal"], 54, True, M.WHITE, M.PP_ALIGN.CENTER,
-               M.MSO_ANCHOR.MIDDLE)
+        import marketing_deck_cover as MC          # 12-18 售/租章樣式、字體、大小、位置(畫成圖片)
+        MC.put_stamp(M, s, Inches(0.4), Inches(0.4), Inches(1.05), f["deal"], tmp)
         logo = M.asset(M.ASSET_LOGO)                                                                # 右上富住通 LOGO
         if logo:
             lw = Inches(3.3)
@@ -556,6 +638,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         M.text(s, L0, H - Inches(0.42), CW0, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
                anchor=M.MSO_ANCHOR.MIDDLE)
 
+    M.cover_done()                        # 12-18 只做封面(整份預覽先做好各種封面，換樣式不用整份重做)
     # ================================================================ 土地介紹(土地版：開價、面積、分區、臨路…＋訴求重點)
     if land:
         import marketing_deck_land as lm
@@ -732,7 +815,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         if big is not None:
             s = new("交通位置" if ind else "地理位置")
             pb = os.path.join(tmp, "loc_map.png")
-            big.save(pb, optimize=True)
+            big.save(pb)  # 12-18 PNG 不開 optimize：慢 3 倍、檔案只小 2%(預覽一份省 30 秒)
             M.box(s, L - Inches(0.05), TOP - Inches(0.05), CW + Inches(0.1), mh + Inches(0.1), M.WHITE, M.LINE)
             M.picture(s, pb, L, TOP, CW, mh, tmp, lossless=True)
             yy = TOP + mh + Inches(0.2)
@@ -1020,11 +1103,17 @@ def _draw_photos(M, s, items, x, y, w, h, gap, tmp):
     """照片依直橫比例智慧排(跟橫式同一套；A4 直式可排三排)；放不滿鋪模糊背景；左下角小標籤"""
     from pptx.util import Inches
     items = items[:4]
-    cells, fill = M.smart_layout([M.photo_ar(p["path"]) for p in items], x, y, w, h, gap, maxg=3)
-    if fill < M.BLUR_FILL:
+    ars = [M.photo_ar(p["path"]) for p in items]
+    pick = M.chosen_cells(items, x, y, w, h, gap)          # 12-17：視窗裡選過這頁的排法
+    cells, fill = (pick, 1.0) if pick else M.smart_layout(ars, x, y, w, h, gap, maxg=3)
+    full = M.fill_rows(cells, ars, x, y, w, h, gap) if fill < M.FILL_TRY else None
+    if full:        # 12-17 使用者：上下霧化/留白太明顯 → 橫照多裁一點填滿(直照不裁)；兩張橫照上下留白的也一樣
+        cells = full
+    elif fill < M.BLUR_FILL:
         M.blur_backdrop(s, items[0]["path"], x, y, w, h, tmp)
-    for p, (cx, cy, cw, rh) in zip(items, cells):
-        _, img = M.picture(s, p["path"], cx, cy, cw, rh, tmp)
+    focs = M.chosen_focus(items) if pick else [None] * len(items)      # 12-17 自己排時拖過露出哪一塊
+    for p, (cx, cy, cw, rh), foc in zip(items, cells, focs):
+        _, img = M.picture(s, p["path"], cx, cy, cw, rh, tmp, focus=foc)
         cap = p["cap"] if "cap" in p else M.caption_of(p)
         if cap:
             bh = Inches(0.38)

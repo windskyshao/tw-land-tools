@@ -25,7 +25,8 @@ def _quiet_image_del():
     """12-10 使用者：做簡報時訊息欄出現一串「Exception ignored in: Image.__del__ … main thread is not in main loop」
     → 挑照片視窗關掉後(或在背景執行緒)才清縮圖，tk 已經不能用了；簡報照樣做好，只是訊息嚇人。
     清不掉就算了(這支程式做完就結束，不會累積)"""
-    for cls in (tk.Image, getattr(ImageTk, "PhotoImage", None)):
+    # 12-18 再加 tk.Variable：背景做預覽時清掉視窗的 StringVar 也會跳「RuntimeError: main thread is not in main loop」
+    for cls in (tk.Image, getattr(ImageTk, "PhotoImage", None), tk.Variable):
         orig = getattr(cls, "__del__", None) if cls else None
         if not orig or getattr(orig, "_quiet", False):
             continue
@@ -103,7 +104,8 @@ EMOJI = "Segoe UI Emoji"
 
 
 def pick(photos, facts, default_out, page="a4l", on_save=None, template="building", suggest="building", show_agents=True,
-         back_cover=False, theme="fzt", get_sections=None, cover_style="A", cover_style_p="A", made=None):
+         back_cover=False, theme="fzt", get_sections=None, cover_style="A", cover_style_p="A", made=None, case_dir=None,
+         preview=None, preview_bg=None):
     from marketing_deck import TEMPLATES
     try:
         import ctypes
@@ -130,19 +132,64 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
     pages = [p for p in str(page or "").split(",") if p in PAGES] or ["a4l"]     # 12-02：版面可複選(「a4l,a4p」)
     state = {"page": pages[0], "pages": pages, "template": template, "out": default_out, "show_agents": show_agents,
              "back_cover": back_cover, "theme": theme, "sections": None, "sections_tp": None, "cover": cover_style or "A",
-             "cover_p": cover_style_p or "A", "made": dict(made or {})}     # made＝{版面: 做過的時間}(12-14)
+             "cover_p": cover_style_p or "A", "made": dict(made or {}),     # made＝{版面: 做過的時間}(12-14)
+             "case_dir": case_dir, "added": []}
 
     def sel():
         from marketing_deck import sections_to_sel
         return sections_to_sel(state["sections"]) if state["sections"] else None
+
+    def snapshot():
+        chosen = [p for p in photos if p["cat"] != "不使用"]
+        return (chosen, state["out"], ",".join(state["pages"]), state["template"], state["show_agents"], state["back_cover"],
+                state["theme"], sel(), state["cover"], state["cover_p"])
+
+    def finish():
+        """產生：整份預覽看過、之後沒再改 → 附上預覽那份(不再重做一次)"""
+        pv = state.get("preview") or {}
+        pre = {}
+        if pv.get("outs") and pv.get("sig") == _sig(photos, state):
+            pre = {o["page"]: {"pptx": o["pptx"], "pdf": o.get("pdf"), "cover_pptx": o.get("cover_pptx")}
+                   for o in pv["outs"]}                   # 12-18 cover_pptx＝第⑤步換過封面(就用這份時再換進簡報檔)
+        return snapshot() + (pre,)
 
     def save():
         if on_save:
             on_save(",".join(state["pages"]), state["template"], state["show_agents"], state["back_cover"], state["theme"],
                     sel() or {}, state["cover"], state["cover_p"])
 
+    # 12-18 使用者：預覽太久 → 第④步一進來就在背景(另一個程式)照現在的選擇先做；改了東西停 3 秒再重做
+    bg = _BgPreview(preview_bg) if preview_bg else None
+    state["_bg"] = bg
+    if bg:
+        tick_st = {"sig": None, "t": 0.0}
+
+        def tick():
+            import time as _t
+            try:
+                if not root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            if state.get("_step") == 4:
+                cur_sig = _sig(photos, state)
+                if cur_sig != bg.sig:
+                    if cur_sig != tick_st["sig"]:
+                        tick_st.update(sig=cur_sig, t=_t.time())
+                    elif _t.time() - tick_st["t"] >= 3:
+                        from marketing_deck import pages_to_make
+                        snap_ = snapshot()
+                        pgs = pages_to_make(snap_[2], snap_[3])
+                        first = state.get("preview_tab")
+                        if first in pgs:                       # 上次看的那種先做
+                            pgs = [first] + [x for x in pgs if x != first]
+                        bg.start(cur_sig, snap_, pgs)
+            root.after(1000, tick)
+        root.after(1500, tick)
+        root.bind("<Destroy>", lambda e: e.widget is root and (bg.stop(), state.get("_cbg") and state["_cbg"].stop()))
     step = 1
     while True:
+        state["_step"] = step
         if step == 1:
             r = _step_template(root, facts, state, suggest, sc, W, photos)
             step = 2 if r == "next" else 0
@@ -154,26 +201,49 @@ def pick(photos, facts, default_out, page="a4l", on_save=None, template="buildin
                     print(f"（收集頁面內容失敗：{e}）", flush=True)
                     state["sections"] = []
                 state["sections_tp"] = state["template"]
+            elif get_sections:
+                # 12-17 使用者：改了檔名、剛放進資料夾，按上一步再下一步還是沒有 → 每次進來都重新找，已經勾好的照留
+                try:
+                    from marketing_deck import merge_sections
+                    state["sections"] = merge_sections(state["sections"], get_sections(state["template"]), state["added"])
+                except Exception as e:
+                    print(f"（重新找檔案失敗：{e}）", flush=True)
+                state["added"] = []
             if not state["sections"]:
                 step = 3
                 continue
             r = _step_sections(root, state, facts, sc, W)
-            step = {"back": 1, "next": 3}.get(r, 0)
+            step = {"back": 1, "next": 3, "refresh": 2}.get(r, 0)
         elif step == 3:
             r = _step_photos(root, photos, facts, state, sc, W)
             step = {"back": 2 if state["sections"] else 1, "next": 4}.get(r, 0)
         elif step == 4:
-            r = _step_arrange(root, photos, facts, state, sc, W)
+            r = _step_arrange(root, photos, facts, state, sc, W, can_preview=bool(preview))
             if r == "back":
                 step = 3
+                continue
+            if r == "preview":                      # 12-17 整份預覽
+                save()
+                step = 5
                 continue
             save()
             _close(root)
             if r != "go":
                 return None
-            chosen = [p for p in photos if p["cat"] != "不使用"]
-            return (chosen, state["out"], ",".join(state["pages"]), state["template"], state["show_agents"], state["back_cover"],
-                    state["theme"], sel(), state["cover"], state["cover_p"])
+            return finish()
+        elif step == 5:
+            r = _step_preview(root, photos, facts, state, sc, W, preview, snapshot)
+            if r in ("back", "sections"):
+                step = 4 if r == "back" else 2
+                continue
+            if r == "again":
+                save()
+                continue
+            save()
+            _close(root)
+            if r != "go":
+                return None
+            return finish()
         if step == 0:
             save()
             _close(root)
@@ -184,6 +254,112 @@ def _page_names(state):
     """「A4 橫式＋A4 直式」(標題用)"""
     from marketing_deck import PAGES
     return "＋".join(PAGES.get(p, PAGES["a4l"])[0] for p in state.get("pages") or [state.get("page", "a4l")])
+
+
+class _BgPreview:
+    """背景預覽(另一個程式做，見 marketing_deck.start_preview_job)：做好一種版面就回報一次。
+    sig＝開始做時的選擇；整份預覽那步 sig 一樣就直接拿來用(adopted 之後檔案不刪)"""
+
+    def __init__(self, launcher):
+        self.launcher = launcher
+        self.proc = None
+        self.sig = None
+        self.pages = []
+        self.done_pages = {}
+        self.ended = True
+        self.adopted = False
+        self.od = None
+        self.q = queue.Queue()
+        self.covers = []
+        self.t0 = self.page_t0 = None
+
+    def start(self, sig, snap, pages, covers=None):
+        """pages＝要做整份的版面；covers＝只做封面的 [(版面, 樣式), …](12-18)"""
+        import tempfile
+        import time as _t
+        self.stop()
+        self.sig, self.pages, self.done_pages, self.ended, self.adopted = sig, list(pages), {}, False, False
+        self.covers = [tuple(c) for c in covers or []]
+        self.q = queue.Queue()
+        self.od = tempfile.mkdtemp(prefix="deck_preview_")
+        self.t0 = self.page_t0 = _t.time()
+        try:
+            self.proc = self.launcher(snap, self.od, self.pages, **({"covers": self.covers} if self.covers else {}))
+        except Exception as e:
+            print(f"（背景預覽沒開成：{e}）", flush=True)
+            self.proc, self.ended = None, True
+            return
+        q, proc = self.q, self.proc
+
+        def reader():
+            import json as _j
+            from marketing_deck import PREVIEW_PAGE_MARK, PREVIEW_COVER_MARK
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip("\n")
+                    if line.startswith(PREVIEW_COVER_MARK):          # 只做封面的做好一張
+                        try:
+                            o = _j.loads(line[len(PREVIEW_COVER_MARK):])
+                            q.put(("cover", (o.get("page"), o.get("style")), o))
+                        except Exception:
+                            pass
+                    elif line.startswith(PREVIEW_PAGE_MARK):
+                        try:
+                            o = _j.loads(line[len(PREVIEW_PAGE_MARK):])
+                            q.put(("page", o.get("page"), o))
+                        except Exception:
+                            pass
+                    elif line.strip():
+                        q.put(("log", line))
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            q.put(("end", None))
+        threading.Thread(target=reader, daemon=True).start()
+
+    def active(self):
+        return bool(self.proc) and not self.ended
+
+    def current(self):
+        """正在做哪一種(還沒做完的第一個)"""
+        if not self.active():
+            return None
+        return next((p for p in self.pages if p not in self.done_pages), None)
+
+    def poll(self):
+        """拿出新的消息：("log", 字) / ("page", 版面, 那份) / ("end", None)"""
+        import time as _t
+        evs = []
+        try:
+            while True:
+                ev = self.q.get_nowait()
+                if ev[0] == "page" and ev[1]:
+                    self.done_pages[ev[1]] = ev[2]
+                    ev = ev + (_t.time() - (self.page_t0 or _t.time()),)
+                    self.page_t0 = _t.time()
+                elif ev[0] == "end":
+                    self.ended = True
+                evs.append(ev)
+        except queue.Empty:
+            pass
+        return evs
+
+    def stop(self):
+        """不要了：程式關掉；沒被拿去用的暫存檔刪掉"""
+        p, self.proc = self.proc, None
+        self.ended = True
+        if p and p.poll() is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if self.od and not self.adopted:
+            import shutil
+            shutil.rmtree(self.od, ignore_errors=True)
+        self.od = None if not self.adopted else self.od
 
 
 def _close(root):
@@ -197,7 +373,7 @@ def _steps_bar(parent, active):
     """步驟條：① 版型與版面 → ② 頁面內容 → ③ 挑照片 → ④ 整理與確認"""
     bar = tk.Frame(parent, bg=ui.BG, padx=18, pady=10)
     bar.pack(fill=tk.X)
-    names = ("版型與版面", "頁面內容", "挑照片", "整理與確認")
+    names = ("版型與版面", "頁面內容", "挑照片", "整理與確認", "整份預覽")
     for i, name in enumerate(names):
         on = i + 1 == active
         done = i + 1 < active
@@ -521,6 +697,9 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
         if tp in ("land", "farm", "villa", "shop") and any(p != "a4p" for p in pages):
             rows.append(("cover", "marketing_deck_land" if tp in ("land", "farm") else "marketing_deck_street",
                          f"選擇 {'＋'.join(PNAME[p] for p in flat if p != 'a4p')} 的封面樣式", False))
+        if tp in ("building", "office") and any(p != "a4p" for p in pages):     # 12-18 大樓・商辦橫式也能選(資訊卡貼片)
+            rows.append(("cover", "marketing_deck_cover", f"選擇 {'＋'.join(PNAME[p] for p in flat if p != 'a4p')} 的封面樣式",
+                         False))
         if "a4p" in pages and not land_like:
             rows.append(("cover_p", "marketing_deck_portrait", "選擇 A4 直式 的封面樣式", True))
         return rows
@@ -581,6 +760,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
             tk.Label(hd4, text=title, font=(FAM, 20, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT)
             tk.Label(hd4, text="用這個案件的封面照片示範；字的位置跟做出來的簡報一樣", font=(FAM, 14), fg=INK2,
                      bg=ui.BG).pack(side=tk.LEFT, padx=16)
+            # 12-18 使用者：封面細節(售/租章、遮擋區、換封面照)搬到第⑤步整份預覽(看得到真的樣子)；這裡只選樣式
             row = tk.Frame(cov_box, bg=ui.BG)
             row.pack(fill=tk.X, pady=(0, 10))
             if state[skey] not in ml.COVER_STYLES:     # 例：存的樣式這組沒有(直式只有 A~C)
@@ -594,7 +774,7 @@ def _step_template(root, facts, state, suggest, sc, W, photos=()):
                               padx=8, pady=8, cursor="hand2")
                 fr.grid(row=0, column=i, padx=6, pady=6, sticky="nsew")
                 try:
-                    img = ImageTk.PhotoImage((ml.cover_preview(ph, k, facts, acc, cw_, ch_) if portrait or tp in ("villa", "shop")
+                    img = ImageTk.PhotoImage((ml.cover_preview(ph, k, facts, acc, cw_, ch_) if portrait or tp in ("villa", "shop", "building", "office")
                                               else ml.cover_preview(ph, k, facts, kind, acc, CW_, CH_)), master=root)
                     cov["imgs"].append(img)
                     pic = tk.Label(fr, image=img, bg=bg)
@@ -781,13 +961,6 @@ def _step_photos(root, photos, facts, state, sc, W):
     tk.Label(left, text="存到：", font=(FAM, 13, "bold"), fg=INK, bg=foot.cget("bg")).pack(side=tk.LEFT)
     tk.Label(left, textvariable=shown, font=(FAM, 12), fg=INK2, bg=foot.cget("bg"), anchor="w").pack(side=tk.LEFT)
 
-    def change_out():
-        p = filedialog.asksaveasfilename(parent=root, title="簡報存檔位置", defaultextension=".pptx",
-                                         initialdir=os.path.dirname(out_var.get()), initialfile=os.path.basename(out_var.get()),
-                                         filetypes=[("PowerPoint 簡報", "*.pptx")])
-        if p:
-            out_var.set(os.path.normpath(p))
-
     result = {}
 
     def go():
@@ -795,7 +968,7 @@ def _step_photos(root, photos, facts, state, sc, W):
 
     root.protocol("WM_DELETE_WINDOW", lambda: done.set("close"))
     ui.button(btns, "‹ 上一步", lambda: done.set("back"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
-    ui.button(btns, "變更位置…", change_out, "ghost").pack(side=tk.LEFT, padx=(0, 8))
+    # 12-18 使用者：「變更位置」看不懂、也用不到 → 拿掉(固定存案件的 7.行銷簡報，下面「存到」照樣顯示)
     ui.button(btns, "取消", lambda: done.set("close"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
     ui.button(btns, "下一步：整理與確認  ›", go, "primary").pack(side=tk.LEFT)
     root.wait_variable(done)
@@ -1012,6 +1185,195 @@ def _factory_extra(root, sec, on):
     root.wait_window(dlg)
 
 
+_FIG_CACHE = {}
+
+
+def _data_tile(fig_path, page, swap, tw):
+    """資料頁版面小樣：頁首、圖(用這頁真的資料縮圖)、資料欄(灰條示意)。
+    橫式/16:9：圖左資料右，對調＝圖右資料左；直式：圖上資料下，對調＝資料上圖下"""
+    import marketing_deck as MD
+    from PIL import ImageDraw
+    _n, pw, ph = MD.PAGES[page]
+    th = int(tw * ph / pw)
+    img = Image.new("RGB", (tw, th), (246, 248, 250))
+    dr = ImageDraw.Draw(img)
+    inch = th / ph
+    dr.rectangle((0, 0, tw, int((1.0 if page == "a4p" else 0.95) * inch)), fill=(62, 131, 182))
+    dr.rectangle((0, th - int(0.3 * inch), tw, th), fill=(43, 87, 121))
+    key = (fig_path, 600)
+    fig = _FIG_CACHE.get(key)
+    if fig is None and fig_path:
+        fig = _thumb(fig_path, 600, 600)
+        _FIG_CACHE[key] = fig
+    m, t0, t1 = int(0.35 * inch), int(1.15 * inch), th - int(0.45 * inch)
+
+    def put_fig(box):
+        x0, y0, x1, y1 = box
+        dr.rectangle(box, fill="white", outline=(190, 200, 212))
+        if fig is not None:
+            f = fig.copy()
+            f.thumbnail((max(4, x1 - x0 - 6), max(4, y1 - y0 - 6)))
+            img.paste(f, (x0 + (x1 - x0 - f.width) // 2, y0 + (y1 - y0 - f.height) // 2))
+        else:                                   # 沒有檔案(做簡報時才畫的地圖、長條圖)→ 畫一個「圖」的示意
+            cx, cy, r = (x0 + x1) // 2, (y0 + y1) // 2, max(4, min(x1 - x0, y1 - y0) // 4)
+            dr.rectangle((x0 + 4, y0 + 4, x1 - 4, y1 - 4), fill=(226, 234, 242))
+            dr.polygon([(cx - r * 2, cy + r), (cx - r // 2, cy - r), (cx + r // 2, cy + r // 3),
+                        (cx + r, cy - r // 3), (cx + r * 2, cy + r)], fill=(150, 175, 205))
+            dr.ellipse((cx + r, cy - r * 2, cx + r * 2 - r // 3, cy - r - r // 3), fill=(240, 190, 90))
+
+    def put_rows(box, cols=1):
+        x0, y0, x1, y1 = box
+        n = 5 if cols == 1 else 3
+        rh = (y1 - y0) / n
+        cw = (x1 - x0 - (6 if cols == 2 else 0)) / cols
+        for c in range(cols):
+            for r in range(n):
+                xa = x0 + c * (cw + 6)
+                ya = int(y0 + r * rh)
+                dr.rectangle((int(xa), ya, int(xa + cw), int(ya + rh - 4)), fill="white", outline=(200, 208, 218))
+                dr.rectangle((int(xa + 5), ya + 5, int(xa + cw * 0.45), ya + 9), fill=(120, 150, 190))
+    if page == "a4p":
+        rows_h = int((t1 - t0) * 0.24)
+        if swap:
+            put_rows((m, t0, tw - m, t0 + rows_h), 2)
+            put_fig((m, t0 + rows_h + 8, tw - m, t1))
+        else:
+            put_fig((m, t0, tw - m, t1 - rows_h - 8))
+            put_rows((m, t1 - rows_h, tw - m, t1), 2)
+    else:
+        split = int(tw * 0.66)
+        if swap:
+            put_rows((m, t0, tw - split - 4, t1))
+            put_fig((tw - split + 4, t0, tw - m, t1))
+        else:
+            put_fig((m, t0, split - 4, t1))
+            put_rows((split + 4, t0, tw - m, t1))
+    return img
+
+
+def _data_layout_pages(sec, state):
+    """這個單元在勾的版面裡，哪幾種有「對調」可選 → 小樣要畫哪幾種(橫式取一種代表＋直式)"""
+    import marketing_deck as MD
+    pages = list(state.get("pages") or [state.get("page") or "a4l"])
+    land = [p_ for p_ in pages if p_ != "a4p"] if sec["key"] in MD.SWAP_LANDSCAPE else []
+    port = ["a4p"] if ("a4p" in pages and sec["key"] in MD.SWAP_PORTRAIT) else []
+    return land[:1] + port, bool(land), bool(port)
+
+
+def _sub_box(card, title, note, bg, border):
+    """12-18 使用者：卡片裡「用哪份資料」「這頁怎麼排」分不出來 → 各自一個框＋大字標題(＋灰字說明)"""
+    box = tk.Frame(card, bg=bg, padx=10, pady=8, highlightthickness=1, highlightbackground=border)
+    box.pack(fill=tk.X, pady=(10, 0), padx=(40, 0))
+    hd = tk.Frame(box, bg=bg)
+    hd.pack(fill=tk.X)
+    tk.Label(hd, text=title, font=(FAM, 15, "bold"), fg=INK, bg=bg).pack(side=tk.LEFT)
+    if note:
+        tk.Label(hd, text=note, font=(FAM, 12), fg=INK2, bg=bg).pack(side=tk.LEFT, padx=(10, 0))
+    return box
+
+
+LAY_BG, LAY_BORDER = "#EAF2FD", "#8FB3E6"        # 「這頁怎麼排」框：淡藍底
+SRC_BG, SRC_BORDER = "white", "#B8C2CF"          # 「用哪份資料」框：白底
+
+
+def _data_layout_row(root, box, sec, state, sc):
+    """12-17 使用者：資料頁也要能選版面 → 「原本／對調」兩個小樣(用這頁勾的那份資料縮圖)。
+    第一次點＝選；點已經選的＝放大看。只在對調有作用的版面列(橫式/16:9 左右對調、直式資料移到上面)。
+    12-18 放進「② 這頁怎麼排」框；回傳 refresh()：上面改勾別份資料 → 小樣跟著換"""
+    import marketing_deck as MD
+    shows, land, port = _data_layout_pages(sec, state)
+    if not shows:
+        return None
+    bg = box.cget("bg")
+    row = tk.Frame(box, bg=bg)
+    row.pack(fill=tk.X, pady=(6, 0))
+    keep = box.__dict__.setdefault("_imgs", [])
+    tiles = []
+    names = {"orig": "原本", "swap": "對調"}
+    hint = []
+    if land:
+        hint.append("橫式／16:9＝圖和資料左右對調")
+    if port:
+        hint.append("直式＝資料移到圖上面")
+
+    def fig():
+        return (sec.get("pick") or [None])[0] or ((sec.get("cands") or [(None, "")])[0][0])
+
+    def paint():
+        cur = MD.DATA_LAYOUTS.get(sec["key"], "orig")
+        for v, cell, cap, _pics in tiles:
+            on = v == cur
+            cell.configure(bg="#1565C0" if on else "#C9D3E0", padx=3 if on else 1, pady=3 if on else 1)
+            cap.configure(text=("✓ " if on else "") + names[v], fg="white" if on else INK, bg="#1565C0" if on else "white")
+
+    def big(v):
+        import tempfile
+        try:
+            ims = [_data_tile(fig(), pg, v == "swap", 900 if pg != "a4p" else 640) for pg in shows]
+            W_ = sum(i.width for i in ims) + 30 * (len(ims) - 1)
+            out = Image.new("RGB", (W_, max(i.height for i in ims)), (40, 52, 70))
+            x_ = 0
+            for i in ims:
+                out.paste(i, (x_, 0))
+                x_ += i.width + 30
+            fd, path = tempfile.mkstemp(prefix="datalay_", suffix=".png")
+            os.close(fd)
+            out.save(path)
+            _preview(root, path, f"{sec['title']}－{names[v]}")
+        except Exception as e:
+            ui.message(root, "放大", f"放大不了：{e}")
+
+    def choose(v):
+        if MD.DATA_LAYOUTS.get(sec["key"], "orig") == v:      # 點已經選的 → 放大看
+            big(v)
+            return
+        if v == "orig":
+            MD.DATA_LAYOUTS.pop(sec["key"], None)
+        else:
+            MD.DATA_LAYOUTS[sec["key"]] = v
+        paint()
+
+    def draw(pics, v):
+        for w_ in pics.winfo_children():
+            w_.destroy()
+        f_ = fig()
+        for pg in shows:
+            try:
+                ph = ImageTk.PhotoImage(_data_tile(f_, pg, v == "swap", int((150 if pg != "a4p" else 86) * sc)),
+                                        master=root)
+                keep.append(ph)
+                lb = tk.Label(pics, image=ph, bd=0, bg="white", cursor="hand2")
+            except Exception:
+                lb = tk.Label(pics, text="(小樣)", bg="white")
+            lb.pack(side=tk.LEFT, padx=2, pady=2)
+            lb.bind("<Button-1>", lambda e, v=v: choose(v))
+
+    for v in ("orig", "swap"):
+        cell = tk.Frame(row, bg="#C9D3E0", padx=1, pady=1, cursor="hand2")
+        cell.pack(side=tk.LEFT, padx=(0, 10), anchor="n")
+        pics = tk.Frame(cell, bg="white")
+        pics.pack()
+        draw(pics, v)
+        cap = tk.Label(cell, text=names[v], font=(FAM, 12, "bold"), fg=INK, bg="white", cursor="hand2")
+        cap.pack(fill=tk.X)
+        for w_ in (cell, pics, cap):
+            w_.bind("<Button-1>", lambda e, v=v: choose(v))
+        tiles.append((v, cell, cap, pics))
+    tk.Label(row, text="\n".join(hint), font=(FAM, 13), fg=INK, bg=bg,
+             justify="left").pack(side=tk.LEFT, anchor="n", padx=(6, 0), pady=(6, 0))
+    paint()
+    last = {"fig": fig()}
+
+    def refresh():
+        if fig() == last["fig"]:
+            return
+        last["fig"] = fig()
+        keep.clear()
+        for v, _c, _cap, pics in tiles:
+            draw(pics, v)
+    return refresh
+
+
 def _step_sections(root, state, facts, sc, W):
     """每個單元一張卡：大勾選＝要不要這頁；有好幾份資料的列出縮圖(點縮圖放大預覽)，勾選要用哪幾份"""
     from marketing_deck import PAGES, TEMPLATES
@@ -1023,8 +1385,13 @@ def _step_sections(root, state, facts, sc, W):
               f"{facts.get('short') or facts.get('title', '')}　勾選要放哪些頁、用哪份資料（點縮圖可放大預覽；會記住）")
     foot = ui.footer(stage)
     _steps_bar(stage, 2)
-    tk.Label(stage, text="封面、基本資料、照片頁一定會有；照片在下一步挑。", font=(FAM, 13), fg=MUTED, bg=ui.BG,
-             anchor="w").pack(fill=tk.X, padx=20)
+    tip = tk.Frame(stage, bg=ui.BG)
+    tip.pack(fill=tk.X, padx=20)
+    tk.Label(tip, text="封面、基本資料、照片頁一定會有；照片在下一步挑。", font=(FAM, 13), fg=MUTED, bg=ui.BG,
+             anchor="w").pack(side=tk.LEFT)
+    # 12-17 使用者：資料夾裡剛放進檔案、改了檔名 → 按這顆重新找(已經勾好的會留著)
+    ui.button(tip, "🔄 重新找檔案", lambda: done.set("refresh"), "ghost").pack(side=tk.RIGHT)
+    tk.Label(tip, text="剛放進資料夾、改了檔名：", font=(FAM, 12), fg=MUTED, bg=ui.BG).pack(side=tk.RIGHT, padx=(0, 6))
     body, canvas = ui.scroll_body(stage)
     TW, TH = int(150 * sc), int(112 * sc)
     cols = max(3, (W - 120) // (TW + 30))
@@ -1079,10 +1446,26 @@ def _step_sections(root, state, facts, sc, W):
         paint()
         if sec.get("editor"):
             ui.button(head, "填寫", lambda sec=sec, on=on: _factory_extra(root, sec, on), "ghost").pack(side=tk.RIGHT)
+        if state.get("case_dir") and _addable(sec["key"]):
+            ui.button(head, "＋ 加入檔案", lambda sec=sec: _add_files(root, state, sec, done), "ghost").pack(side=tk.RIGHT)
+        # 12-18 使用者：上面版面、下面來源分不出來 → 照做事順序：① 用哪份資料(白框) ② 這頁怎麼排(淡藍框)
+        has_lay = not sec["empty"] and bool(_data_layout_pages(sec, state)[0])
+        refresh = {"fn": None}
+        if sec["cands"]:
+            src = _sub_box(card, ("① " if has_lay else "") + "用哪份資料",
+                           "點縮圖放大看；" + ("可勾選多份，每份一頁" if sec["multi"] else "只能選一份"),
+                           SRC_BG, SRC_BORDER)
+            grid = tk.Frame(src, bg=SRC_BG)
+            grid.pack(fill=tk.X, pady=(4, 0))
+        if has_lay:
+            lay = _sub_box(card, ("② " if sec["cands"] else "") + "這頁怎麼排", "點一下選；再點一次放大看",
+                           LAY_BG, LAY_BORDER)
+            try:
+                refresh["fn"] = _data_layout_row(root, lay, sec, state, sc)       # 12-17 資料頁版面：原本／對調
+            except Exception as e:
+                print(f"（資料頁版面小樣沒畫成：{e}）", flush=True)
         if not sec["cands"]:
             continue
-        grid = tk.Frame(card, bg="white")
-        grid.pack(fill=tk.X, pady=(8, 0), padx=(40, 0))
         for i, (path, label) in enumerate(sec["cands"]):
             cell = tk.Frame(grid, bg="white", padx=4, pady=4)
             cell.grid(row=i // cols, column=i % cols, sticky="n", padx=4, pady=4)
@@ -1097,9 +1480,10 @@ def _step_sections(root, state, facts, sc, W):
             tk.Label(row, text=label, font=(FAM, 11, "bold"), fg=INK, bg="white", wraplength=TW - 30, justify="left",
                      anchor="w").pack(side=tk.LEFT, padx=(4, 0))
 
-            def on_pick(*_, sec=sec, path=path, v=v, on=on):
+            def on_pick(*_, sec=sec, path=path, v=v, on=on, refresh=refresh):
                 if (sec.get("_g") or {}).get("on"):     # 大勾選帶動的，不改記住的選擇
                     return
+                root.after_idle(lambda: refresh["fn"] and refresh["fn"]())    # 換了資料 → 版面小樣跟著換
                 if v.get():
                     if path not in sec["pick"]:
                         sec["pick"].append(path)
@@ -1116,8 +1500,6 @@ def _step_sections(root, state, facts, sc, W):
                         on.set(False)                 # 一份都沒勾 → 這頁也不要
             v.trace_add("write", on_pick)
             sec.setdefault("_vars", []).append((path, v))
-        tk.Label(card, text="（點縮圖放大預覽）" + ("　可勾選多份，每份一頁" if sec["multi"] else "　只能選一份"),
-                 font=(FAM, 11), fg=MUTED, bg="white").pack(anchor="w", padx=(44, 0))
 
     def loader():
         for th, path in jobs:
@@ -1162,7 +1544,36 @@ def _step_sections(root, state, facts, sc, W):
         stage.destroy()
     except tk.TclError:
         pass
-    return r if r in ("back", "next") else None
+    return r if r in ("back", "next", "refresh") else None
+
+
+def _addable(key):
+    try:
+        from marketing_deck import ADD_FILE
+        return key in ADD_FILE
+    except Exception:
+        return False
+
+
+def _add_files(root, state, sec, done):
+    """「＋ 加入檔案」：選檔 → 複製進案件對的資料夾(檔名沒有關鍵字就幫忙加，下次也找得到) → 重新找、自動勾起來"""
+    from marketing_deck import ADD_FILE, add_files
+    sub, kw, exts = ADD_FILE[sec["key"]]
+    paths = filedialog.askopenfilenames(parent=root, title=f"選要放進「{sec['title']}」的檔案",
+                                        filetypes=[("可以用的檔案", " ".join("*" + e for e in exts)), ("所有檔案", "*.*")])
+    if not paths:
+        return
+    try:
+        got = add_files(state["case_dir"], sec["key"], paths)
+    except Exception as e:
+        messagebox.showerror("加入檔案", f"複製失敗：{e}", parent=root)
+        return
+    if not got:
+        messagebox.showinfo("加入檔案", "選的檔案不能用在這裡（要 " + "、".join(exts) + " 檔）。", parent=root)
+        return
+    print(f"已放進 {sub}：" + "、".join(os.path.basename(p) for p in got), flush=True)
+    state["added"] = list(state.get("added") or []) + got
+    done.set("refresh")
 
 
 # ---------------------------------------------------------------- ③ 整理與確認
@@ -1170,7 +1581,916 @@ SEL_BG = "#EAF3FF"      # 已選用區(淡藍)
 OFF_BG = "#EEF1F5"      # 不使用區(淡灰)
 
 
-def _step_arrange(root, photos, facts, state, sc, W):
+
+_THUMB_CACHE = {}        # 照片路徑 → 小圖(排法小樣用)
+
+
+def _small_photo(path, size=480):
+    im = _THUMB_CACHE.get((path, size))
+    if im is None:
+        try:
+            im = Image.open(path)
+            im.draft("RGB", (size, size))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((size, size))
+        except Exception:
+            im = Image.new("RGB", (200, 150), (200, 205, 212))
+        _THUMB_CACHE[(path, size)] = im
+    return im
+
+
+def _layout_tile(items, cells, area, page, tw, size=480, theme="fzt"):
+    """排法小樣：整頁縮小，照片照這種排法放進去(用真的照片)。
+    12-17 使用者：放大看上面一大片白 → 頁首/頁尾照真的位置畫(以前只畫一條細邊，看起來像空白)"""
+    import marketing_deck as MD
+    _n, pw, ph = MD.PAGES[page]
+    th = int(tw * ph / pw)
+    img = Image.new("RGB", (tw, th), "white")
+    from PIL import ImageDraw
+    dr = ImageDraw.Draw(img)
+    inch = th / ph                                   # 每吋幾點
+    blue, foot = (62, 131, 182), (43, 87, 121)
+    if page == "a4p" and theme == "fzt":            # 直式卡片版：米黃邊框＋底部 LOGO/頁名
+        beige = (244, 236, 214)
+        dr.rectangle((0, 0, tw, th), fill=beige)
+        m = int(0.28 * inch)
+        dr.rectangle((m, m, tw - m, th - m), fill="white")
+        dr.rectangle((m, th - m - int(0.9 * inch), tw - m, th - m), fill=(236, 240, 246))
+        dr.rectangle((int(tw * 0.62), th - m - int(0.62 * inch), tw - m - int(0.1 * inch), th - m - int(0.28 * inch)),
+                     fill=foot)
+    else:
+        hh = 1.0 if page == "a4p" else MD.HEADER_H / 914400 * (ph / (MD._DESIGN[1] / 914400))
+        dr.rectangle((0, 0, tw, int(hh * inch)), fill=blue)                         # 頁首
+        fy = (ph - 0.27) if page == "a4p" else MD._DESIGN[2] / MD._DESIGN[1] * ph
+        dr.rectangle((0, int(fy * inch), tw, th), fill=foot)                        # 頁尾
+    rx = lambda v: int(MD._X(v) / MD.REAL_W * tw)
+    ry = lambda v: int(MD._Y(v) / MD.REAL_H * th)
+    x, y, w, h, _g = area
+    dr.rectangle((rx(x), ry(y), rx(x + w), ry(y + h)), fill=(232, 237, 243))
+    for p, c in zip(items, cells):
+        if not c:
+            continue
+        X, Y, Wd, Hd = rx(c[0]), ry(c[1]), rx(c[0] + c[2]) - rx(c[0]), ry(c[1] + c[3]) - ry(c[1])
+        if Wd > 2 and Hd > 2:
+            img.paste(ImageOps.fit(_small_photo(p["path"], size), (Wd, Hd)), (X, Y))
+    return img
+
+
+def _edit_layout(root, items, cells, focus, area, page, theme, title, auto_cells, on_save):
+    """12-17 使用者：要能手動調整照片大小、位置 → 「✏️ 自己排」：
+    拖照片＝換位置；拉四個角＝調大小(碰到版面邊、別張照片的邊會自動對齊)；
+    「調露出的部分」打勾(或按住 Ctrl 拖)＝拖照片內容，決定裁掉哪邊。存成 frac 代號(比例)＋每張露出的位置。
+    12-18 使用者：要「回上一動」→ ↶ 上一步／↷ 重做(Ctrl+Z／Ctrl+Y)；
+    拖到別張照片上 → 那張亮綠框「放開＝對調」，放開就兩張對調位置(看滑鼠指到哪張，不看蓋住幾成：大小不同蓋不滿)"""
+    import marketing_deck as MD
+    from PIL import ImageDraw
+    top = tk.Toplevel(root)
+    top.title(f"✏️ 自己排：{title}")
+    top.configure(bg=ui.BG)
+    top.transient(root)
+    _n, pw, ph = MD.PAGES[page]
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    if pw < ph:                                   # 直式：看高度
+        H = min(sh - 300, 900)            # 上面說明＋下面按鈕約 180，要整個放得進螢幕
+        Wd = int(H * pw / ph)
+    else:
+        Wd = min(sw - 160, 1250)
+        H = int(Wd * ph / pw)
+        if H > sh - 300:
+            H = sh - 300
+            Wd = int(H * pw / ph)
+    bg = _layout_tile([], [], area, page, Wd, theme=theme).resize((Wd, H))
+    x, y, w, h, gap = area
+    ax0 = MD._X(x) / MD.REAL_W * Wd
+    ay0 = MD._Y(y) / MD.REAL_H * H
+    ax1 = MD._X(x + w) / MD.REAL_W * Wd
+    ay1 = MD._Y(y + h) / MD.REAL_H * H
+    AW, AH = ax1 - ax0, ay1 - ay0
+    gp = MD._X(gap) / MD.REAL_W * Wd
+    rects = [[(c[0] - x) / w, (c[1] - y) / h, c[2] / w, c[3] / h] for c in cells]
+    focs = [list(f) if f else [0.5, 0.45] for f in focus]
+    srcs = [_small_photo(p_["path"], 1000) for p_ in items]
+
+    head = tk.Frame(top, bg=ui.BG, padx=16, pady=8)
+    head.pack(fill=tk.X)
+    tk.Label(head, text="拖照片＝換位置　拉四個角＝調大小（會自動對齊邊）　"
+                        "勾右邊「調露出的部分」或按住 Ctrl 拖＝決定照片露出哪一塊",
+             font=(FAM, 13, "bold"), fg=INK, bg=ui.BG, justify="left", wraplength=Wd + 120).pack(side=tk.LEFT)
+    pan_var = tk.BooleanVar(master=top, value=False)
+    pf = tk.Frame(head, bg=ui.BG)
+    pf.pack(side=tk.RIGHT)
+    ui.big_check(pf, pan_var).pack(side=tk.LEFT)
+    pl = tk.Label(pf, text="調露出的部分", font=(FAM, 13, "bold"), fg="#0D47A1", bg=ui.BG, cursor="hand2")
+    pl.pack(side=tk.LEFT, padx=(6, 0))
+    pl.bind("<Button-1>", lambda e: pan_var.set(not pan_var.get()))
+    cv = tk.Canvas(top, width=Wd, height=H, bg="white", highlightthickness=0)
+    cv.pack(padx=16, pady=(0, 8))
+    bg_img = ImageTk.PhotoImage(bg, master=top)
+    cv.create_image(0, 0, image=bg_img, anchor="nw")
+    imgs = [None] * len(items)
+    ids = [None] * len(items)          # (圖, 框, [四角], 編號)
+    HS = 9
+
+    def px(i):
+        r = rects[i]
+        return ax0 + r[0] * AW, ay0 + r[1] * AH, ax0 + (r[0] + r[2]) * AW, ay0 + (r[1] + r[3]) * AH
+
+    def render_img(i):
+        X0, Y0, X1, Y1 = px(i)
+        cw, ch = max(4, int(X1 - X0)), max(4, int(Y1 - Y0))
+        im = ImageOps.fit(srcs[i], (cw, ch), Image.BILINEAR, centering=tuple(focs[i]))
+        imgs[i] = ImageTk.PhotoImage(im, master=top)
+
+    def draw(i, img=True):
+        X0, Y0, X1, Y1 = px(i)
+        if img:
+            render_img(i)
+        if ids[i] is None:
+            im_id = cv.create_image(X0, Y0, image=imgs[i], anchor="nw", tags=(f"p{i}", "photo"))
+            box = cv.create_rectangle(X0, Y0, X1, Y1, outline="#E8590C", width=2, tags=(f"p{i}",))
+            hs = [cv.create_rectangle(0, 0, 0, 0, fill="white", outline="#E8590C", width=2, tags=(f"h{i}", "handle"))
+                  for _ in range(4)]
+            num = cv.create_text(X0 + 14, Y0 + 14, text=str(i + 1), font=(FAM, 13, "bold"), fill="white",
+                                 tags=(f"p{i}",))
+            ids[i] = (im_id, box, hs, num)
+        im_id, box, hs, num = ids[i]
+        cv.coords(im_id, X0, Y0)
+        if img:
+            cv.itemconfigure(im_id, image=imgs[i])
+        cv.coords(box, X0, Y0, X1, Y1)
+        cv.coords(num, X0 + 14, Y0 + 14)
+        for k, (hx, hy) in enumerate(((X0, Y0), (X1, Y0), (X0, Y1), (X1, Y1))):
+            cv.coords(hs[k], hx - HS, hy - HS, hx + HS, hy + HS)
+
+    def raise_(i):
+        im_id, box, hs, num = ids[i]
+        for it in (im_id, box, num, *hs):
+            cv.tag_raise(it)
+
+    for i in range(len(items)):
+        draw(i)
+
+    def edges(skip):
+        """會吸附的線：版面四邊、別張照片的邊(和邊外一個間距)"""
+        xs, ys = [ax0, ax1], [ay0, ay1]
+        for j in range(len(items)):
+            if j == skip:
+                continue
+            X0, Y0, X1, Y1 = px(j)
+            xs += [X0, X1, X0 - gp, X1 + gp]
+            ys += [Y0, Y1, Y0 - gp, Y1 + gp]
+        return xs, ys
+
+    def snap(v, lines, tol=9):
+        best = min(lines, key=lambda L: abs(L - v))
+        return best if abs(best - v) <= tol else v
+
+    st = {"i": None, "kind": None, "x": 0, "y": 0, "r0": None, "f0": None, "corner": None, "job": None,
+          "snap": None, "swap": None}
+    hist, redo = [], []                 # 上一步／重做：每次放開滑鼠記一筆(位置大小＋露出的部分)
+    hl = {"box": None, "txt": None, "bg": None}
+
+    def snapshot():
+        return [list(r) for r in rects], [list(f) for f in focs]
+
+    def restore(sn):
+        rects[:] = [list(r) for r in sn[0]]
+        focs[:] = [list(f) for f in sn[1]]
+        for i in range(len(items)):
+            draw(i)
+        paint_hist()
+
+    def push(sn):
+        hist.append(sn)
+        del hist[:-50]
+        redo.clear()
+        paint_hist()
+
+    def undo(*_):
+        if hist:
+            redo.append(snapshot())
+            restore(hist.pop())
+
+    def redo_(*_):
+        if redo:
+            hist.append(snapshot())
+            restore(redo.pop())
+
+    def swap_hint(j):
+        """拖到第 j 張上 → 那張亮綠框＋「放開＝對調」；j=None 收掉"""
+        if j is None:
+            for k_ in ("box", "txt", "bg"):
+                if hl[k_]:
+                    cv.delete(hl[k_])
+                    hl[k_] = None
+            return
+        X0, Y0, X1, Y1 = px(j)
+        cx, cy = (X0 + X1) / 2, (Y0 + Y1) / 2
+        if hl["box"] is None:
+            hl["box"] = cv.create_rectangle(X0, Y0, X1, Y1, outline="#16A34A", width=6)
+            hl["bg"] = cv.create_rectangle(0, 0, 0, 0, fill="#16A34A", outline="")
+            hl["txt"] = cv.create_text(cx, cy, text=f"放開＝和 {j + 1} 對調", font=(FAM, 18, "bold"), fill="white")
+        cv.coords(hl["box"], X0, Y0, X1, Y1)
+        cv.coords(hl["txt"], cx, cy)
+        cv.itemconfigure(hl["txt"], text=f"放開＝和 {j + 1} 對調")
+        bx = cv.bbox(hl["txt"])
+        if bx:
+            cv.coords(hl["bg"], bx[0] - 12, bx[1] - 6, bx[2] + 12, bx[3] + 6)
+        for it in (hl["box"], hl["bg"], hl["txt"]):
+            cv.tag_raise(it)
+
+    def under(e, skip):
+        """滑鼠指到哪一張(不算正在拖的)"""
+        for j in range(len(items)):
+            if j == skip:
+                continue
+            X0, Y0, X1, Y1 = px(j)
+            if X0 <= e.x <= X1 and Y0 <= e.y <= Y1:
+                return j
+        return None
+
+    def hit(e):
+        cur = cv.find_withtag("current")
+        if not cur:                       # 12-18 沒有「目前指著」的(剛開、鍵盤/程式觸發)→ 用按下的座標找最上面那個
+            ov = [k_ for k_ in cv.find_overlapping(e.x, e.y, e.x, e.y)
+                  if any(t_[:1] in "ph" and t_[1:].isdigit() for t_ in cv.gettags(k_))]
+            cur = ov[-1:]
+        if not cur:
+            return None, None
+        for t in cv.gettags(cur[0]):
+            if t.startswith("h") and t[1:].isdigit():
+                i = int(t[1:])
+                k = ids[i][2].index(cur[0])
+                return i, ("resize", k)
+            if t.startswith("p") and t[1:].isdigit():
+                return int(t[1:]), ("body", None)
+        return None, None
+
+    def press(e):
+        i, (kind, k) = hit(e) if hit(e)[0] is not None else (None, (None, None))
+        if i is None:
+            return
+        raise_(i)
+        pan = pan_var.get() or bool(e.state & 0x0004)
+        st.update(i=i, kind="resize" if kind == "resize" else ("pan" if pan else "move"), x=e.x, y=e.y,
+                  r0=list(rects[i]), f0=list(focs[i]), corner=k, snap=snapshot(), swap=None)
+
+    def motion(e):
+        i = st["i"]
+        if i is None:
+            return
+        dx, dy = e.x - st["x"], e.y - st["y"]
+        r0 = st["r0"]
+        if st["kind"] == "move":
+            X0 = ax0 + r0[0] * AW + dx
+            Y0 = ay0 + r0[1] * AH + dy
+            cw, ch = r0[2] * AW, r0[3] * AH
+            xs, ys = edges(i)
+            sx0, sx1 = snap(X0, xs), snap(X0 + cw, xs)
+            X0 = sx0 if sx0 != X0 else (sx1 - cw)
+            sy0, sy1 = snap(Y0, ys), snap(Y0 + ch, ys)
+            Y0 = sy0 if sy0 != Y0 else (sy1 - ch)
+            X0 = min(max(X0, ax0), ax1 - cw)
+            Y0 = min(max(Y0, ay0), ay1 - ch)
+            rects[i][0], rects[i][1] = (X0 - ax0) / AW, (Y0 - ay0) / AH
+            draw(i, img=False)
+            j = under(e, i)
+            st["swap"] = j
+            swap_hint(j)
+        elif st["kind"] == "resize":
+            X0, Y0 = ax0 + r0[0] * AW, ay0 + r0[1] * AH
+            X1, Y1 = X0 + r0[2] * AW, Y0 + r0[3] * AH
+            k = st["corner"]
+            xs, ys = edges(i)
+            if k in (0, 2):
+                X0 = min(max(snap(X0 + dx, xs), ax0), X1 - 40)
+            else:
+                X1 = max(min(snap(X1 + dx, xs), ax1), X0 + 40)
+            if k in (0, 1):
+                Y0 = min(max(snap(Y0 + dy, ys), ay0), Y1 - 40)
+            else:
+                Y1 = max(min(snap(Y1 + dy, ys), ay1), Y0 + 40)
+            rects[i][:] = [(X0 - ax0) / AW, (Y0 - ay0) / AH, (X1 - X0) / AW, (Y1 - Y0) / AH]
+            draw(i, img=False)
+            if st["job"] is None:                 # 圖跟著變(太頻繁會卡 → 每 60ms 一次)
+                st["job"] = top.after(60, lambda: (st.__setitem__("job", None), st["i"] is not None and draw(st["i"])))
+        else:                                     # 調露出的部分：拖照片內容
+            X0, Y0, X1, Y1 = px(i)
+            cw, ch = X1 - X0, Y1 - Y0
+            iw, ih = srcs[i].size
+            scale = max(cw / iw, ch / ih)
+            ex, ey = iw * scale - cw, ih * scale - ch
+            f0 = st["f0"]
+            focs[i][0] = min(1.0, max(0.0, f0[0] - (dx / ex if ex > 1 else 0)))
+            focs[i][1] = min(1.0, max(0.0, f0[1] - (dy / ey if ey > 1 else 0)))
+            if st["job"] is None:
+                st["job"] = top.after(40, lambda: (st.__setitem__("job", None), st["i"] is not None and draw(st["i"])))
+
+    def release(e):
+        i = st["i"]
+        st["i"] = None
+        if i is None:
+            return
+        j = st.get("swap")
+        st["swap"] = None
+        swap_hint(None)
+        if j is not None:                 # 放在別張上 → 兩張對調位置(大小跟著位置走)
+            rects[i][:] = list(rects[j])
+            rects[j][:] = list(st["r0"])
+            draw(j)
+            raise_(j)
+        draw(i)
+        if st["snap"] and snapshot() != st["snap"]:
+            push(st["snap"])
+        st["snap"] = None
+
+    cv.bind("<ButtonPress-1>", press)
+    cv.bind("<B1-Motion>", motion)
+    cv.bind("<ButtonRelease-1>", release)
+    cv.tag_bind("handle", "<Enter>", lambda e: cv.configure(cursor="sizing"))
+    cv.tag_bind("handle", "<Leave>", lambda e: cv.configure(cursor=""))
+    cv.tag_bind("photo", "<Enter>", lambda e: cv.configure(cursor="fleur"))
+    cv.tag_bind("photo", "<Leave>", lambda e: cv.configure(cursor=""))
+
+    def reset():
+        sn = snapshot()
+        rects[:] = [[(c[0] - x) / w, (c[1] - y) / h, c[2] / w, c[3] / h] for c in auto_cells]
+        for f in focs:
+            f[:] = [0.5, 0.45]
+        for i in range(len(items)):
+            draw(i)
+        if snapshot() != sn:
+            push(sn)
+
+    def save():
+        names = [os.path.basename(p_["path"]).lower() for p_ in items]
+        lid = MD._frac_id(sorted(names), names, [tuple(r) for r in rects], [tuple(f) for f in focs])
+        top.destroy()
+        on_save(lid)
+
+    foot = tk.Frame(top, bg=ui.BG, padx=16, pady=10)
+    foot.pack(fill=tk.X)
+    ui.button(foot, "↺ 回到推薦的排法", reset, "ghost").pack(side=tk.LEFT)
+    b_undo = ui.button(foot, "↶ 上一步", undo, "ghost")
+    b_undo.pack(side=tk.LEFT, padx=(8, 0))
+    b_redo = ui.button(foot, "↷ 重做", redo_, "ghost")
+    b_redo.pack(side=tk.LEFT, padx=(8, 0))
+    tk.Label(foot, text="Ctrl+Z／Ctrl+Y", font=(FAM, 11), fg=INK2, bg=ui.BG).pack(side=tk.LEFT, padx=(6, 0))
+
+    def paint_hist():
+        for b_, on_ in ((b_undo, bool(hist)), (b_redo, bool(redo))):
+            try:
+                b_.set_enabled(on_)
+            except Exception:
+                pass
+    paint_hist()
+    for seq, fn in (("<Control-z>", undo), ("<Control-Z>", undo), ("<Control-y>", redo_), ("<Control-Y>", redo_)):
+        top.bind(seq, fn)
+    top._undo, top._redo, top._hist = undo, redo_, hist          # 測試用
+    ui.button(foot, "✓ 用這個排法", save, "primary").pack(side=tk.RIGHT)
+    ui.button(foot, "取消", top.destroy, "ghost").pack(side=tk.RIGHT, padx=(0, 8))
+    top.bind("<Escape>", lambda e: top.destroy())
+    top.update_idletasks()
+    try:                                          # 放在螢幕正中間(用需要的大小算；剛開時實際大小還是 1)
+        rw, rh = top.winfo_reqwidth(), top.winfo_reqheight()
+        top.geometry(f"+{max(0, (sw - rw) // 2)}+{max(0, (sh - rh) // 2 - 20)}")
+    except tk.TclError:
+        pass
+    top._bg = bg_img
+    top.grab_set()
+    return top
+
+
+def _edit_cover(root, photo, facts, style, acc_hex, on_done):
+    """12-18 使用者：封面要有質感、售/租可調大小換字體、要能擋掉照片的某些地方 →「🎨 售／租章・遮擋區」：
+    左邊大預覽(跟做出來一樣)；在照片上拖一個框＝遮起來(模糊/馬賽克/色塊)，點框＝選取，Delete＝刪掉；
+    右邊選章的樣式、字體、大小(style=None：其他版型，只有遮擋區)。↶ 上一步。按「套用」才算數。
+    12-18 第二次：資訊卡、章可以直接拖(靠近九宮格會吸過去)；卡片大小三種；✨ 自動找照片空的地方放卡片；
+    按住 Shift 拖＝在卡片上也能框遮擋區"""
+    import marketing_deck_cover as MC
+    top = tk.Toplevel(root)
+    top.title("🎨 售／租章・遮擋區" if style else "🎨 遮擋區")      # style="stamp"：其他版型(只有章、遮擋區)
+    top.configure(bg=ui.BG)
+    top.transient(root)
+    src = MC.load_photo(photo, 2000)
+    if src is None:
+        top.destroy()
+        ui.message(root, "封面", "封面照片讀不到")
+        return None
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    Wd = min(sw - 520, 1100)
+    H = int(Wd * 9 / 16)
+    if H > sh - 330:
+        H = sh - 330
+        Wd = int(H * 16 / 9)
+    name = os.path.basename(photo).lower()
+    movable = bool(style) and style not in (MC.COMPANY, "stamp")     # 公司套版／其他版型：卡片、章位置固定，不能拖
+    cur = {"stamp": MC.stamp_cfg(), "masks": [list(m) for m in MC.MASKS.get(name, [])], "sel": None, "mode": "mosaic",
+           "card": MC.card_cfg()}
+    hist = []
+    iw, ih = src.size
+    wx, wy, ww, wh = MC.fit_window(iw, ih, Wd, H)       # 預覽露出照片的哪一塊(換算框的位置用)
+
+    def to_frac(X, Y):
+        return (wx + X / Wd * ww) / iw, (wy + Y / H * wh) / ih
+
+    def to_px(fx, fy):
+        return (fx * iw - wx) / ww * Wd, (fy * ih - wy) / wh * H
+
+    head = tk.Frame(top, bg=ui.BG, padx=16, pady=8)
+    head.pack(fill=tk.X)
+    tk.Label(head, text="在照片上拖一個框＝遮起來（門牌、車牌、路人、別人的招牌）　點框＝選取　Delete＝刪掉"
+                        + ("\n白色虛線框（資訊卡、章）可以直接拖；要在卡片上框遮擋區，按住 Shift 拖" if movable else
+                           "　右邊選售／租章" if style else ""),
+             font=(FAM, 13, "bold"), fg=INK, bg=ui.BG, justify="left", wraplength=Wd + 300).pack(anchor="w")
+    mid = tk.Frame(top, bg=ui.BG)
+    mid.pack(padx=16)
+    cv = tk.Canvas(mid, width=Wd, height=H, bg="#333", highlightthickness=0, cursor="crosshair")
+    cv.pack(side=tk.LEFT, anchor="n")
+    side = tk.Frame(mid, bg=ui.BG, padx=14)
+    side.pack(side=tk.LEFT, anchor="n", fill=tk.Y)
+    img = {"ph": None, "chips": []}
+
+    def render():
+        if style == "stamp":                       # 其他版型：照片＋章(位置照原本左上)
+            pv = ImageOps.fit(MC.apply_masks(src, masks=cur["masks"]), (Wd, H), Image.LANCZOS,
+                              centering=MC.FIT_CENTER).convert("RGBA")
+            sim, where = MC.stamp_image(facts.get("deal"), int(MC.STAMP_SIDE * Wd), cur["stamp"])
+            pv.alpha_composite(sim, (0, 0) if where == "corner" else (int(MC.STAMP_POS[0] * Wd), int(MC.STAMP_POS[1] * H)))
+            pv = pv.convert("RGB")
+        elif style:
+            pv = MC.cover_preview(photo, style, facts, acc_hex, Wd, H, st=cur["stamp"], masks=cur["masks"], src=src, scale=1,
+                                  card=cur["card"])
+        else:
+            pv = ImageOps.fit(MC.apply_masks(src, masks=cur["masks"]), (Wd, H), Image.LANCZOS, centering=MC.FIT_CENTER)
+        img["ph"] = ImageTk.PhotoImage(pv, master=top)
+        cv.delete("all")
+        cv.create_image(0, 0, image=img["ph"], anchor="nw")
+        for k, m in enumerate(cur["masks"]):
+            x0, y0 = to_px(m[0], m[1])
+            x1, y1 = to_px(m[0] + m[2], m[1] + m[3])
+            on = k == cur["sel"]
+            cv.create_rectangle(x0, y0, x1, y1, outline="#16A34A" if on else "#FACC15", width=4 if on else 2,
+                                dash=() if on else (6, 4), tags=(f"m{k}",))
+            cv.create_text(x0 + 6, y0 + 4, text=f"{k + 1} {MC.MASK_MODES.get(m[4] if len(m) > 4 else 'blur', '')}",
+                           anchor="nw", font=(FAM, 12, "bold"), fill="#FACC15" if not on else "#16A34A", tags=(f"m{k}",))
+        if movable:                                  # 卡片、章：白色虛線框(可以拖)
+            for kind, (bx0, by0, bx1, by1) in (("card", card_px()), ("stamp", stamp_px())):
+                if bx1 > bx0:
+                    cv.create_rectangle(bx0, by0, bx1, by1, outline="white", width=2, dash=(5, 4), tags=(f"o_{kind}",))
+        paint_side()
+
+    def card_px():
+        x_, y_, w_, h_ = MC.card_rect(cur["card"])
+        return x_ * Wd, y_ * H, (x_ + w_) * Wd, (y_ + h_) * H
+
+    def stamp_px():
+        """章在預覽上的框；斜角緞帶貼角落不能拖 → 空框"""
+        im_, where = MC.stamp_image(facts.get("deal"), int(MC.STAMP_SIDE * Wd), cur["stamp"])
+        if where == "corner":
+            return 0, 0, 0, 0
+        sp = cur["stamp"]["pos"] or MC.STAMP_POS
+        return sp[0] * Wd, sp[1] * H, sp[0] * Wd + im_.width, sp[1] * H + im_.height
+
+    def snap_():
+        return {**cur["stamp"]}, [list(m) for m in cur["masks"]], {**cur["card"]}
+
+    def push(sn=None):
+        hist.append(sn or snap_())
+        del hist[:-50]
+        paint_undo()
+
+    def undo(*_):
+        if hist:
+            st_, ms, cd = hist.pop()
+            cur["stamp"], cur["masks"], cur["sel"], cur["card"] = st_, ms, None, cd
+            paint_undo()
+            render()
+
+    # ---- 拖框 ----
+    drag = {"x": 0, "y": 0, "id": None, "kind": None, "o": None, "sn": None, "job": None}
+
+    def mask_at(X, Y):
+        for k in range(len(cur["masks"]) - 1, -1, -1):
+            m = cur["masks"][k]
+            x0, y0 = to_px(m[0], m[1])
+            x1, y1 = to_px(m[0] + m[2], m[1] + m[3])
+            if x0 <= X <= x1 and y0 <= Y <= y1:
+                return k
+        return None
+
+    def inside(b, e):
+        return b[2] > b[0] and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
+
+    def press(e):
+        kind = None
+        if movable and not (e.state & 0x0001):        # 按住 Shift＝一律框遮擋區
+            if inside(stamp_px(), e):
+                kind = "stamp"
+            elif inside(card_px(), e):
+                kind = "card"
+        o = None
+        if kind == "card":
+            x_, y_, _w, _h = MC.card_rect(cur["card"])
+            o = (x_, y_)
+        elif kind == "stamp":
+            o = tuple(cur["stamp"]["pos"] or MC.STAMP_POS)
+        drag.update(x=e.x, y=e.y, id=None, kind=kind, o=o, sn=snap_() if kind else None)
+
+    def later_render():
+        if drag["job"] is None:
+            drag["job"] = top.after(70, lambda: (drag.__setitem__("job", None), render()))
+
+    def motion(e):
+        if abs(e.x - drag["x"]) + abs(e.y - drag["y"]) < 6 and drag["id"] is None and drag.get("moved") is None:
+            return
+        if drag["kind"] == "card":                       # 拖卡片：靠近九宮格吸過去
+            drag["moved"] = True
+            _x, _y, w_, h_ = MC.card_rect(cur["card"])
+            nx = min(max(0.0, drag["o"][0] + (e.x - drag["x"]) / Wd), 1 - w_)
+            ny = min(max(0.0, drag["o"][1] + (e.y - drag["y"]) / H), 1 - h_)
+            nx, ny = MC.snap(nx, ny, w_, h_)
+            cur["card"] = dict(cur["card"], x=round(nx, 4), y=round(ny, 4))
+            cv.coords("o_card", *card_px())
+            later_render()
+            return
+        if drag["kind"] == "stamp":
+            drag["moved"] = True
+            b = stamp_px()
+            sw_, sh_ = (b[2] - b[0]) / Wd, (b[3] - b[1]) / H
+            nx = min(max(0.0, drag["o"][0] + (e.x - drag["x"]) / Wd), 1 - sw_)
+            ny = min(max(0.0, drag["o"][1] + (e.y - drag["y"]) / H), 1 - sh_)
+            for cx_, cy_ in ((MC.STAMP_POS[0], MC.STAMP_POS[1]), (1 - MC.STAMP_POS[0] - sw_, MC.STAMP_POS[1]),
+                             (MC.STAMP_POS[0], 1 - MC.STAMP_POS[1] - sh_), (1 - MC.STAMP_POS[0] - sw_, 1 - MC.STAMP_POS[1] - sh_)):
+                if abs(nx - cx_) < 0.03 and abs(ny - cy_) < 0.05:     # 四個角吸過去
+                    nx, ny = cx_, cy_
+            cur["stamp"] = dict(cur["stamp"], pos=[round(nx, 4), round(ny, 4)])
+            cv.coords("o_stamp", *stamp_px())
+            later_render()
+            return
+        if drag["id"] is None:
+            drag["id"] = cv.create_rectangle(drag["x"], drag["y"], e.x, e.y, outline="#FACC15", width=3)
+        cv.coords(drag["id"], drag["x"], drag["y"], e.x, e.y)
+
+    def release(e):
+        if drag["kind"] in ("card", "stamp"):
+            moved = drag.pop("moved", None)
+            if moved and drag["sn"]:
+                push(drag["sn"])
+            drag.update(kind=None, sn=None)
+            render()
+            return
+        drag.pop("moved", None)
+        if drag["id"] is None:                       # 只是點一下 → 選框(再點空白取消)
+            cur["sel"] = mask_at(e.x, e.y)
+            render()
+            return
+        X0, X1 = sorted((max(0, min(Wd, drag["x"])), max(0, min(Wd, e.x))))
+        Y0, Y1 = sorted((max(0, min(H, drag["y"])), max(0, min(H, e.y))))
+        drag["id"] = None
+        if X1 - X0 < 8 or Y1 - Y0 < 8:
+            render()
+            return
+        push()
+        fx0, fy0 = to_frac(X0, Y0)
+        fx1, fy1 = to_frac(X1, Y1)
+        cur["masks"].append([round(fx0, 4), round(fy0, 4), round(fx1 - fx0, 4), round(fy1 - fy0, 4), cur["mode"]])
+        cur["sel"] = len(cur["masks"]) - 1
+        render()
+
+    def delete(*_):
+        if cur["sel"] is not None and cur["sel"] < len(cur["masks"]):
+            push()
+            cur["masks"].pop(cur["sel"])
+            cur["sel"] = None
+            render()
+
+    cv.bind("<ButtonPress-1>", press)
+    cv.bind("<B1-Motion>", motion)
+    cv.bind("<ButtonRelease-1>", release)
+    top.bind("<Delete>", delete)
+    top.bind("<Control-z>", undo)
+    top.bind("<Control-Z>", undo)
+
+    # ---- 右邊：遮擋方式＋章 ----
+    def chip(parent, text, on, cmd, image=None, width=None):
+        b = tk.Label(parent, text=text, image=image, compound="top" if image else None, font=(FAM, 12, "bold"),
+                     fg="white" if on else INK, bg="#1565C0" if on else "white", padx=6, pady=4, cursor="hand2",
+                     highlightthickness=1, highlightbackground="#9AA5B4", width=width or 0)
+        b.bind("<Button-1>", lambda e: cmd())
+        return b
+
+    def set_mode(md):
+        cur["mode"] = md
+        if cur["sel"] is not None and cur["sel"] < len(cur["masks"]):   # 選了框 → 改那個框的方式
+            push()
+            m = cur["masks"][cur["sel"]]
+            m[4:] = [md]
+            render()
+        else:
+            paint_side()
+
+    def set_stamp(k, v):
+        push()
+        cur["stamp"] = dict(cur["stamp"], **{k: v})
+        render()
+
+    def set_card(**kw):
+        push()
+        cur["card"] = dict(cur["card"], **kw)
+        render()
+
+    def auto_card():
+        spot = MC.auto_spot(MC.apply_masks(src, masks=cur["masks"]), cur["card"]["size"])
+        if spot:
+            set_card(x=spot[0], y=spot[1])
+
+    def paint_side():
+        for w_ in side.winfo_children():
+            w_.destroy()
+        img["chips"] = []
+        tk.Label(side, text="遮擋方式", font=(FAM, 15, "bold"), fg=INK, bg=ui.BG).pack(anchor="w")
+        r_ = tk.Frame(side, bg=ui.BG)
+        r_.pack(anchor="w", pady=(4, 2))
+        sel_m = cur["masks"][cur["sel"]] if cur["sel"] is not None and cur["sel"] < len(cur["masks"]) else None
+        now = (sel_m[4] if sel_m and len(sel_m) > 4 else cur["mode"])
+        for md, nm in MC.MASK_MODES.items():
+            chip(r_, nm, md == now, lambda md=md: set_mode(md)).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(side, text=(f"已選第 {cur['sel'] + 1} 個框：點上面換方式" if sel_m else
+                             f"共 {len(cur['masks'])} 個遮擋框" if cur["masks"] else "還沒有遮擋框：在照片上拖一個"),
+                 font=(FAM, 12), fg=INK2, bg=ui.BG).pack(anchor="w")
+        if sel_m:
+            ui.button(side, "✕ 刪掉這個框", delete, "ghost").pack(anchor="w", pady=(4, 0))
+        if not style:
+            return
+        if not movable:                              # 公司套版：只選章的樣式、字體、大小
+            tk.Label(side, text="售／租章", font=(FAM, 15, "bold"), fg=INK, bg=ui.BG).pack(anchor="w", pady=(16, 0))
+        if movable:
+            tk.Label(side, text="資訊卡", font=(FAM, 15, "bold"), fg=INK, bg=ui.BG).pack(anchor="w", pady=(16, 0))
+        if movable:
+            tk.Label(side, text="直接拖卡片換位置（靠近九宮格會吸過去）", font=(FAM, 12), fg=INK2, bg=ui.BG).pack(anchor="w")
+            r_ = tk.Frame(side, bg=ui.BG)
+            r_.pack(anchor="w", pady=(4, 0))
+            tk.Label(r_, text="大小", font=(FAM, 13, "bold"), fg=INK, bg=ui.BG).pack(side=tk.LEFT, padx=(0, 6))
+            for k, (nm, _k) in MC.CARD_SIZES.items():
+                chip(r_, nm, k == cur["card"]["size"], lambda k=k: set_card(size=k), width=3).pack(side=tk.LEFT, padx=(0, 6))
+            r_ = tk.Frame(side, bg=ui.BG)
+            r_.pack(anchor="w", pady=(6, 0))
+            chip(r_, "✨ 自動找空的地方", False, auto_card).pack(side=tk.LEFT, padx=(0, 6))
+            chip(r_, "↺ 放回原位", False, lambda: set_card(x=None, y=None)).pack(side=tk.LEFT)
+            tk.Label(side, text="售／租章（也可以直接拖）", font=(FAM, 15, "bold"), fg=INK, bg=ui.BG).pack(anchor="w",
+                                                                                              pady=(14, 0))
+        deal = facts.get("deal")
+        grid = tk.Frame(side, bg=ui.BG)
+        grid.pack(anchor="w", pady=(4, 0))
+        for i, (k, nm) in enumerate(MC.STAMP_STYLES.items()):
+            im, _w = MC.stamp_image(deal, 46, dict(cur["stamp"], style=k, size="M"))
+            bgc = Image.new("RGBA", (96, 66), (210, 218, 228, 255))
+            bgc.alpha_composite(im.resize((min(90, im.width), int(im.height * min(90, im.width) / im.width)))
+                                if im.width > 90 else im, (max(0, (96 - min(90, im.width)) // 2), 4))
+            ph_ = ImageTk.PhotoImage(bgc, master=top)
+            img["chips"].append(ph_)
+            chip(grid, nm, k == cur["stamp"]["style"], lambda k=k: set_stamp("style", k), ph_).grid(
+                row=i // 3, column=i % 3, padx=3, pady=3, sticky="nsew")
+        tk.Label(side, text="字體", font=(FAM, 13, "bold"), fg=INK, bg=ui.BG).pack(anchor="w", pady=(10, 0))
+        r_ = tk.Frame(side, bg=ui.BG)
+        r_.pack(anchor="w", pady=(4, 0))
+        for k, (nm, _f, _v) in MC.STAMP_FONTS.items():
+            chip(r_, nm, k == cur["stamp"]["font"], lambda k=k: set_stamp("font", k)).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(side, text="大小", font=(FAM, 13, "bold"), fg=INK, bg=ui.BG).pack(anchor="w", pady=(10, 0))
+        r_ = tk.Frame(side, bg=ui.BG)
+        r_.pack(anchor="w", pady=(4, 0))
+        for k, (nm, *_k) in MC.STAMP_SIZES.items():
+            chip(r_, nm, k == cur["stamp"]["size"], lambda k=k: set_stamp("size", k), width=4).pack(side=tk.LEFT, padx=(0, 6))
+        if cur["stamp"].get("pos"):
+            chip(r_, "↺ 章放回原位", False, lambda: set_stamp("pos", None)).pack(side=tk.LEFT, padx=(6, 0))
+        tk.Label(side, text="章做成圖片放進簡報：\niPad、手機沒有這個字體也一樣", font=(FAM, 11), fg=INK2, bg=ui.BG,
+                 justify="left").pack(anchor="w", pady=(10, 0))
+
+    def apply():
+        if style:
+            MC.STAMP.clear()
+            MC.STAMP.update(cur["stamp"])
+            MC.CARD_POS.clear()
+            MC.CARD_POS.update(cur["card"])
+        if cur["masks"]:
+            MC.MASKS[name] = [list(m) for m in cur["masks"]]
+        else:
+            MC.MASKS.pop(name, None)
+        top.destroy()
+        on_done()
+
+    foot = tk.Frame(top, bg=ui.BG, padx=16, pady=10)
+    foot.pack(fill=tk.X)
+    b_undo = ui.button(foot, "↶ 上一步", undo, "ghost")
+    b_undo.pack(side=tk.LEFT)
+    tk.Label(foot, text="遮擋區記在這張照片上：照片頁用到它也會遮", font=(FAM, 12), fg=INK2, bg=ui.BG).pack(side=tk.LEFT,
+                                                                                                    padx=(12, 0))
+    ui.button(foot, "✓ 套用", apply, "primary").pack(side=tk.RIGHT)
+    ui.button(foot, "取消", top.destroy, "ghost").pack(side=tk.RIGHT, padx=(0, 8))
+    top.bind("<Escape>", lambda e: top.destroy())
+
+    def paint_undo():
+        try:
+            b_undo.set_enabled(bool(hist))
+        except Exception:
+            pass
+    paint_undo()
+    render()
+    top.update_idletasks()
+    try:
+        rw, rh = top.winfo_reqwidth(), top.winfo_reqheight()
+        top.geometry(f"+{max(0, (sw - rw) // 2)}+{max(0, (sh - rh) // 2 - 20)}")
+    except tk.TclError:
+        pass
+    top._cur, top._apply, top._undo, top._cv = cur, apply, undo, cv          # 測試用
+    top.grab_set()
+    return top
+
+
+def _plan_panel(body, photos, state, back_cover, W, root=None, rerender=None, sc=1.0):
+    """12-17 使用者：簡報像猜盲盒 → 第④步最上面先列「這份簡報大概會有哪些頁」：
+    固定頁、第②步勾的資料頁、照片頁(每頁幾張、排起來會怎樣，有問題的標橘色)；改照片分類馬上跟著變。
+    12-17 使用者：版面要能選 → 每個照片頁下面列 2~4 種排法的小樣(用真的照片)，點了就用那種(記住)"""
+    import marketing_deck as MD
+    fr = tk.Frame(body, bg="#FFF8E6", padx=14, pady=10, highlightthickness=2, highlightbackground="#E0A030")
+    fr.pack(fill=tk.X, pady=(0, 12))
+    tk.Label(fr, text="📋 這份簡報大概會有這些頁（要看真正的樣子 → 按下面「👀 整份預覽」）", font=(FAM, 16, "bold"),
+             fg="#7A3E00", bg="#FFF8E6").pack(anchor="w")
+    secs = [x.get("title") for x in (state.get("sections") or []) if x.get("on") and x.get("title")]
+    tk.Label(fr, text="・固定頁：封面、物件介紹等" + ("　＋ 封底" if back_cover else ""), font=(FAM, 13, "bold"), fg=INK,
+             bg="#FFF8E6", anchor="w", justify="left").pack(fill=tk.X, pady=(6, 0))
+    if secs:
+        tk.Label(fr, text="・資料頁（第②步勾的）：" + "、".join(secs), font=(FAM, 13, "bold"), fg=INK, bg="#FFF8E6",
+                 anchor="w", justify="left", wraplength=W - 120).pack(fill=tk.X, pady=(2, 0))
+    pages = list(state.get("pages") or [state.get("page") or "a4l"])
+    view = state.get("lay_view") if state.get("lay_view") in pages else pages[0]
+    head = tk.Frame(fr, bg="#FFF8E6")
+    head.pack(fill=tk.X, pady=(4, 0))
+    chosen = [p for p in photos if p["cat"] != "不使用"]
+    try:
+        plan = MD.photo_page_plan(chosen, state.get("template"), view, state.get("theme"))
+        status = MD.plan_photo_pages(chosen, state.get("template"), view, state.get("theme"))
+        opts = [MD.layout_options(items, *area, maxg=maxg) for _t, items, area, maxg in plan]
+        MD.set_page(view)
+        plan = MD.photo_page_plan(chosen, state.get("template"), view, state.get("theme"))   # 座標再設一次(畫小樣要用)
+    except Exception as e:
+        plan, status, opts = [], [], []
+        tk.Label(fr, text=f"（照片頁沒辦法預估：{e}）", font=(FAM, 12), fg=INK2, bg="#FFF8E6").pack(anchor="w")
+    tk.Label(head, text=f"・照片頁 {len(plan)} 頁（每頁可以點選照片怎麼排）", font=(FAM, 13, "bold"), fg=INK,
+             bg="#FFF8E6").pack(side=tk.LEFT)
+    if len(pages) > 1:                     # 做好幾種版面：切換看哪一種的排法(各記各的)
+        tk.Label(head, text="　看：", font=(FAM, 13, "bold"), fg=INK, bg="#FFF8E6").pack(side=tk.LEFT)
+        for pg in pages:
+            on = pg == view
+            b = tk.Label(head, text=f" {MD.PAGES[pg][0]} ", font=(FAM, 12, "bold"), cursor="hand2",
+                         fg="white" if on else "#0D47A1", bg="#1565C0" if on else "#DCE9FA", padx=6, pady=2)
+            b.pack(side=tk.LEFT, padx=(0, 6))
+            b.bind("<Button-1>", lambda e, pg=pg: (state.__setitem__("lay_view", pg), rerender and rerender()))
+    imgs = state.setdefault("_layout_imgs", [])
+    imgs.clear()
+    portrait = view == "a4p"
+    _n, pw_, ph_ = MD.PAGES[view]
+    # 12-17 使用者：小樣太小、空白多 → 依視窗寬度放大到一排剛好排滿；螢幕小放不下就那一排左右拉
+    try:
+        body.update_idletasks()
+        avail = max(body.winfo_width(), W) - int(110 * sc)
+    except tk.TclError:
+        avail = W - int(110 * sc)
+    lo, hi = (int(150 * sc), int(230 * sc)) if portrait else (int(210 * sc), int(330 * sc))
+
+    def open_big(items, cells, area, title):
+        """🔍 放大：用大一點的照片畫一張，開大圖預覽(可縮放)"""
+        import tempfile
+        try:
+            big = _layout_tile(items, cells, area, view, 1000 if portrait else 1500, size=1600,
+                               theme=state.get("theme") or "fzt")
+            fd, path = tempfile.mkstemp(prefix="layout_", suffix=".png")
+            os.close(fd)
+            big.save(path)
+            _preview(root, path, title)
+        except Exception as e:
+            ui.message(root, "放大", f"放大不了：{e}")
+    for k, (title, items, area, maxg) in enumerate(plan):
+        st = status[k] if k < len(status) else (title, len(items), "ok", "")
+        bad = st[2] in ("blur", "gap")
+        stl = tk.Label(fr, text=f"　　{'⚠' if bad else '✓'} {title}　{len(items)} 張　— {st[3]}",
+                       font=(FAM, 13, "bold" if bad else "normal"), fg="#B35400" if bad else INK, bg="#FFF8E6", anchor="w",
+                       justify="left", wraplength=W - 140)
+        stl.pack(fill=tk.X, pady=(6, 0))
+        op = opts[k] if k < len(opts) else []
+        if not op or root is None:              # 1 張照片沒得排；只有推薦一種也能「自己排」
+            continue
+        key = MD.layout_key(items, view)
+        cur = MD.PHOTO_LAYOUTS.get(key, "auto")
+        if cur != "auto" and cur not in [o[0] for o in op]:
+            op = op + [(cur, MD.layout_cells(cur, items, *area) or op[0][1], 0)]
+        tw = max(lo, min(hi, (avail - 16 * len(op)) // len(op)))
+        th = int(tw * ph_ / pw_)
+        if (tw + 16) * len(op) > avail:              # 放不下 → 這一排可以左右拉
+            holder = tk.Frame(fr, bg="#FFF8E6")
+            holder.pack(fill=tk.X, padx=(34, 0), pady=(2, 0))
+            hc = tk.Canvas(holder, bg="#FFF8E6", highlightthickness=0, height=th + int(64 * sc))
+            hs = ttk.Scrollbar(holder, orient="horizontal", command=hc.xview)
+            hc.configure(xscrollcommand=hs.set)
+            hc.pack(fill=tk.X)
+            hs.pack(fill=tk.X)
+            row = tk.Frame(hc, bg="#FFF8E6")
+            hc.create_window((0, 0), window=row, anchor="nw")
+            row.bind("<Configure>", lambda e, hc=hc: hc.configure(scrollregion=hc.bbox("all")))
+            hc.bind("<Shift-MouseWheel>", lambda e, hc=hc: hc.xview_scroll(int(-e.delta / 120), "units"))
+        else:
+            row = tk.Frame(fr, bg="#FFF8E6")
+            row.pack(anchor="w", padx=(34, 0), pady=(2, 0))
+        rs = {"cur": cur, "tiles": []}          # 這一排：目前選哪個、每個小樣的元件(換選擇只改顏色，不整頁重畫)
+
+        def paint_row(rs=rs, stl=stl, title=title, items=items, st=st):
+            for lid_, cell_, bar_, cl_, nm__ in rs["tiles"]:
+                on_ = lid_ == rs["cur"]
+                c1 = "#1565C0" if on_ else "#C9D3E0"
+                try:
+                    cell_.configure(bg=c1, padx=3 if on_ else 1, pady=3 if on_ else 1)
+                    bar_.configure(bg="#1565C0" if on_ else "white")
+                    cl_.configure(text=("✓ " if on_ else "") + nm__, fg="white" if on_ else INK,
+                                  bg="#1565C0" if on_ else "white")
+                except tk.TclError:
+                    pass
+            if rs["cur"] == "auto":
+                txt, bad_ = f"　　{'⚠' if st[2] in ('blur', 'gap') else '✓'} {title}　{len(items)} 張　— {st[3]}", \
+                    st[2] in ("blur", "gap")
+                if st[3] == "用你選的排法":
+                    txt, bad_ = f"　　✓ {title}　{len(items)} 張　— 推薦（自動）", False
+            else:
+                txt, bad_ = f"　　✓ {title}　{len(items)} 張　— 用你選的排法（再點一次可以放大、自己調）", False
+            try:
+                stl.configure(text=txt, fg="#B35400" if bad_ else INK, font=(FAM, 13, "bold" if bad_ else "normal"))
+            except tk.TclError:
+                pass
+
+        # 12-17 使用者：要能手動調整大小、位置 → ✏️ 自己排(從 start 這種排法開始調)
+        def edit_this(e=None, items=items, area=area, title=title, key=key, op=op, rs=rs, start=None):
+            cur_ = start or rs["cur"]
+            cells_now = MD.layout_cells(cur_, items, *area) if cur_ != "auto" else None
+            cells_now = cells_now or op[0][1]
+            foc = MD.layout_focus(cur_, items) if cur_ != "auto" else [None] * len(items)
+
+            def saved(lid, key=key):
+                MD.PHOTO_LAYOUTS[key] = lid
+                if rerender:
+                    rerender()
+            MD.set_page(view)
+            MD.photo_page_plan(chosen, state.get("template"), view, state.get("theme"))     # 座標設回這種版面
+            _edit_layout(root, items, cells_now, foc, area, view, state.get("theme") or "fzt", title, op[0][1], saved)
+
+        for n_, (lid, cells, _fill) in enumerate(op):
+            on = lid == cur
+            cell = tk.Frame(row, bg="#1565C0" if on else "#C9D3E0", padx=3 if on else 1, pady=3 if on else 1,
+                            cursor="hand2")
+            cell.pack(side=tk.LEFT, padx=(0, 10))
+            try:
+                ph = ImageTk.PhotoImage(_layout_tile(items, cells, area, view, tw, theme=state.get("theme") or "fzt"),
+                                        master=root)
+                imgs.append(ph)
+                lb = tk.Label(cell, image=ph, bd=0, bg="white", cursor="hand2")
+            except Exception:
+                lb = tk.Label(cell, text="(小樣)", width=10, height=6, bg="white")
+            lb.pack()
+            nm_ = ("推薦（自動）" if lid == "auto" else MD.LAYOUT_NAMES.get(lid) or
+                   ("自己排的" if lid.startswith("frac:") else f"排法 {n_ + 1}"))
+            bar = tk.Frame(cell, bg="#1565C0" if on else "white")
+            bar.pack(fill=tk.X)
+            cl = tk.Label(bar, text=("✓ " if on else "") + nm_, font=(FAM, 12, "bold"), fg="white" if on else INK,
+                          bg="#1565C0" if on else "white", cursor="hand2")
+            cl.pack(side=tk.LEFT, padx=(6, 0), pady=2)
+            zm = tk.Label(bar, text="🔍 放大", font=(FAM, 11, "bold"), fg="#0D47A1", bg="#DCE9FA", cursor="hand2",
+                          padx=6, pady=1)
+            zm.pack(side=tk.RIGHT, padx=4, pady=3)
+            zm.bind("<Button-1>", lambda e, it=items, c=cells, a=area, t=f"{title}－{nm_}": open_big(it, c, a, t))
+            rs["tiles"].append((lid, cell, bar, cl, nm_))
+
+            def choose(e=None, lid=lid, key=key, rs=rs, paint_row=paint_row, edit_this=edit_this):
+                """12-17 使用者：第一次點＝選這個(只換框色，不閃)；點已經選的＝打開大視窗(可以放大看、自己調)"""
+                if lid == rs["cur"]:
+                    edit_this(start=lid)
+                    return
+                if lid == "auto":
+                    MD.PHOTO_LAYOUTS.pop(key, None)
+                else:
+                    MD.PHOTO_LAYOUTS[key] = lid
+                rs["cur"] = lid
+                paint_row()
+            for w_ in (cell, lb, cl, bar):
+                w_.bind("<Button-1>", choose)
+        ed = tk.Frame(row, bg="#FFF3E0", highlightthickness=2, highlightbackground="#E08A00", cursor="hand2")
+        ed.pack(side=tk.LEFT, padx=(4, 10), anchor="n")
+        el = tk.Label(ed, text="✏️\n自己排\n（拖曳、\n拉大小）", font=(FAM, 13, "bold"), fg="#7A3E00", bg="#FFF3E0",
+                      cursor="hand2", padx=14, pady=int(th * 0.25))
+        el.pack()
+        for w_ in (ed, el):
+            w_.bind("<Button-1>", edit_this)
+
+
+def _step_arrange(root, photos, facts, state, sc, W, can_preview=False):
     from marketing_deck import CATS, CAT_MENU, CAT_SEP, LAYOUT_CAT, PAGES, TEMPLATES, PHOTO_PAGES, STREET_PHOTO_PAGES, caption_of, guess_cat, ordered, split_pages
     from marketing_deck import cat_menu
     CAT_MENU = cat_menu(state.get("template"))
@@ -1512,6 +2832,7 @@ def _step_arrange(root, photos, facts, state, sc, W):
         for w in body.winfo_children():
             w.destroy()
         cols = max(3, (W - 70) // (TW + 30))
+        _plan_panel(body, photos, state, bc_var.get(), W, root, render, sc)       # 12-17 這份簡報大概會有哪些頁、照片頁選排法
         # ===== 已選用 =====
         sel = tk.Frame(body, bg=SEL_BG, padx=12, pady=10, highlightthickness=1, highlightbackground="#B9D4F5")
         sel.pack(fill=tk.X, pady=(0, 12))
@@ -1577,6 +2898,19 @@ def _step_arrange(root, photos, facts, state, sc, W):
         canvas.update_idletasks()
         canvas.configure(scrollregion=canvas.bbox("all"))
     render()
+    # 12-17 視窗放大/縮小 → 排法小樣跟著重排大小(寬度差很多才重畫，拖曳時等停下來)
+    resize = {"w": 0, "job": None}
+
+    def on_resize(e):
+        old = resize["w"]
+        if old and abs(e.width - old) > 80:
+            if resize["job"]:
+                root.after_cancel(resize["job"])
+            resize["job"] = root.after(350, lambda: (resize.__setitem__("job", None), render()))
+            resize["w"] = e.width
+        elif not old:
+            resize["w"] = e.width
+    canvas.bind("<Configure>", on_resize, add="+")
 
     root.protocol("WM_DELETE_WINDOW", lambda: done.set("close"))
     btns = tk.Frame(foot, bg=foot.cget("bg"))
@@ -1585,12 +2919,14 @@ def _step_arrange(root, photos, facts, state, sc, W):
     ui.button(btns, "‹ 上一步", lambda: done.set("back"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
     ui.button(btns, "＋ 新增照片…", add_photos, "ghost").pack(side=tk.LEFT, padx=(0, 8))
     ui.button(btns, "取消", lambda: done.set("close"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
+    if can_preview:                  # 12-17 使用者：像猜盲盒 → 先看整份做出來的樣子
+        ui.button(btns, "👀 整份預覽", lambda: done.set("preview"), "accent").pack(side=tk.LEFT, padx=(0, 8))
     ui.button(btns, "🎞 產生簡報", lambda: done.set("go"), "primary").pack(side=tk.LEFT)
     root.wait_variable(done)
     alive["on"] = False
     state["show_agents"] = ag_var.get()
     state["back_cover"] = bc_var.get()
-    if card_var is not None and done.get() == "go":
+    if card_var is not None and done.get() in ("go", "preview"):
         my_card.set_enabled(card_var.get())
     r = done.get()
     try:
@@ -1598,3 +2934,786 @@ def _step_arrange(root, photos, facts, state, sc, W):
     except tk.TclError:
         pass
     return r
+
+
+# ---------------------------------------------------------------- ⑤ 整份預覽(12-17)
+def _sig(photos, state):
+    """這次的選擇(照片、分類、順序、說明、版型、版面、頁面內容…)；跟預覽時一樣＝預覽那份可以直接用"""
+    try:
+        import my_card
+        card = my_card.enabled()
+    except Exception:
+        card = None
+    used = [(p["path"], p["cat"], p.get("order"), p.get("cap")) for p in photos if p["cat"] != "不使用"]
+    secs = [(x.get("key"), x.get("on"), tuple(x.get("pick") or ())) for x in (state.get("sections") or [])]
+    try:
+        import marketing_deck as MD
+        lays = sorted(MD.PHOTO_LAYOUTS.items()) + sorted(MD.DATA_LAYOUTS.items())   # 12-17 照片頁排法、資料頁版面也算
+        import marketing_deck_cover as MC                                            # 12-18 售/租章、遮擋區也算
+        lays += [repr(sorted(MC.STAMP.items())), repr(sorted(MC.CARD_POS.items()))] + \
+            sorted((k, repr(v)) for k, v in MC.MASKS.items())
+    except Exception:
+        lays = []
+    return repr((used, state["pages"], state["template"], state["show_agents"], state["back_cover"], state["theme"],
+                 secs, state["cover"], state["cover_p"], card, lays))
+
+
+def _page_kind(state, title, idx, total):
+    """預覽的這頁是什麼 → (種類, 對應的頁面內容單元)。種類：cover / back / photo / section / fixed"""
+    import re
+    from marketing_deck import photo_pages_for
+    t = (title or "").replace("（續）", "")
+    if not t:
+        return ("cover", None) if idx == 0 else (("back", None) if idx == total - 1 and state.get("back_cover") else ("fixed", None))
+    parts = {x for pt, _c, _n in photo_pages_for(state.get("template")) for x in re.split("[／｜]", pt) if x}
+    if any(x in t for x in parts) or any(x in parts for x in re.split("[／｜]", t)):
+        return "photo", None
+    alias = {"overview": ("物件資料", "物件亮點", "物件介紹")}        # 直式頁名跟第②步的單元名不一樣的
+    for sec in state.get("sections") or []:
+        st = sec.get("title") or ""
+        if sec.get("on") and st and (st in t or t in st or st.replace("土地", "") in t
+                                     or t in alias.get(sec.get("key"), ())):
+            return "section", sec
+    return "fixed", None
+
+
+def _cover_spec(state, pg):
+    """這種版面的封面樣式是哪一組：(state 鍵, 模組名, 直式?)；工業版橫式沒有樣式可選 → None"""
+    tp = state.get("template")
+    if pg == "a4p":
+        return "cover_p", "marketing_deck_portrait", True
+    if tp in ("land", "farm"):
+        return "cover", "marketing_deck_land", False
+    if tp in ("villa", "shop"):
+        return "cover", "marketing_deck_street", False
+    if tp in ("building", "office"):
+        return "cover", "marketing_deck_cover", False
+    return None
+
+
+def _cover_tile_img(modname, k, ph, facts, acc, portrait, tp, w, h):
+    """封面樣式小樣(各模組 cover_preview 參數不一樣：土地版多一個 kind)"""
+    import importlib
+    ml = importlib.import_module(modname)
+    if modname == "marketing_deck_land":
+        kind = "農地" if facts.get("farm") or tp == "farm" else ("建地" if facts.get("zone") else "土地")
+        return ml.cover_preview(ph, k, facts, kind, acc, w, h)
+    return ml.cover_preview(ph, k, facts, acc, w, h)
+
+
+def _set_cover_photo(photos, p):
+    """指定封面照(跟第④步「★封面」一樣)：封面只有一張，原本的封面回到它之前的分類"""
+    from marketing_deck import guess_cat
+    if p.get("cat") == "封面":
+        return
+    for o in photos:
+        if o is not p and o.get("cat") == "封面":
+            o["cat"] = o.pop("prev", None) or guess_cat(o["name"])
+            if o["cat"] == "封面":
+                o["cat"] = "不使用"
+    p["prev"] = p["cat"] if p.get("cat") not in (None, "不使用") else "陽台景觀"
+    p["cat"] = "封面"
+
+
+def _pick_cover_photo(root, photos, current=None):
+    """★ 換封面照：列出照片(有用的排前面)，點一張就是它。回傳那張(取消回 None)"""
+    top = tk.Toplevel(root)
+    top.title("★ 換封面照")
+    top.configure(bg=ui.BG)
+    top.transient(root)
+    res = {"p": None}
+    tk.Label(top, text="點一張當封面（目前的封面框起來）", font=(FAM, 15, "bold"), fg=INK, bg=ui.BG).pack(
+        anchor="w", padx=16, pady=(12, 6))
+    body, canvas = ui.scroll_body(top)
+    keep = []
+    items = [p for p in photos if p.get("path") and p.get("cat") != "不使用"] + \
+        [p for p in photos if p.get("path") and p.get("cat") == "不使用"]
+    cols = 5
+    for i, p in enumerate(items[:120]):
+        on = p is current
+        cell = tk.Frame(body, bg="#1565C0" if on else "white", padx=3, pady=3, cursor="hand2",
+                        highlightthickness=1, highlightbackground="#9AA5B4")
+        cell.grid(row=i // cols, column=i % cols, padx=5, pady=5)
+        im = ImageOps.fit(_small_photo(p["path"], 360), (200, 140), Image.LANCZOS)
+        ph = ImageTk.PhotoImage(im, master=top)
+        keep.append(ph)
+        lb = tk.Label(cell, image=ph, bd=0)
+        lb.pack()
+        cap = tk.Label(cell, text=("✓ 目前封面　" if on else "") + (p.get("cat") or ""), font=(FAM, 11, "bold"),
+                       fg="white" if on else INK, bg="#1565C0" if on else "white")
+        cap.pack(fill=tk.X)
+        for w_ in (cell, lb, cap):
+            w_.bind("<Button-1>", lambda e, p=p: (res.__setitem__("p", p), top.destroy()))
+    foot = tk.Frame(top, bg=ui.BG, padx=16, pady=10)
+    foot.pack(fill=tk.X)
+    ui.button(foot, "取消", top.destroy, "ghost").pack(side=tk.RIGHT)
+    top.geometry(f"{min(root.winfo_screenwidth() - 80, 1160)}x{min(root.winfo_screenheight() - 120, 760)}")
+    top._keep = keep
+    top.grab_set()
+    top.wait_window()
+    return res["p"]
+
+
+def _timing_path():
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "地籍資料查詢系統", "deck_preview_time.json")
+
+
+def _load_timing():
+    """上次每種版面的預覽做了幾秒(顯示「上次大約幾秒」)"""
+    try:
+        import json
+        with open(_timing_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: float(v) for k, v in d.items()}
+    except Exception:
+        return {}
+
+
+def _save_timing(pg, sec):
+    if not sec or sec < 3:                       # 12-18 拿上次做好的(0 秒)不算，不然顯示「上次大約 0 秒」
+        return
+    try:
+        import json
+        d = _load_timing()
+        d[pg] = round(sec, 1)
+        os.makedirs(os.path.dirname(_timing_path()), exist_ok=True)
+        with open(_timing_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except Exception:
+        pass
+
+
+def _drop_pages(MD, state, o, what, key):
+    """預覽做好的那份(o)裡拿掉某個單元的頁(what="sec"，key＝單元)或封底(what="back")：
+    刪 pptx 的頁(頁碼重編)、縮圖、頁名；PDF 作廢(就用這份時再轉)"""
+    titles = list(o.get("titles") or [])
+    pngs = list(o.get("pngs") or [])
+    n = max(len(titles), len(pngs))
+    if what == "back":
+        st_ = dict(state, back_cover=True)
+        idxs = [i for i in range(n) if _page_kind(st_, titles[i] if i < len(titles) else "", i, n)[0] == "back"]
+    else:
+        secs = [dict(x, on=True) if x.get("key") == key else x for x in (state.get("sections") or [])]
+        st_ = dict(state, sections=secs)
+        idxs = []
+        for i in range(n):
+            kind, sec = _page_kind(st_, titles[i] if i < len(titles) else "", i, n)
+            if kind == "section" and sec and sec.get("key") == key:
+                idxs.append(i)
+    if not idxs:
+        return 0
+    MD.drop_slides(o["pptx"], idxs)
+    o["titles"] = [t for i, t in enumerate(titles) if i not in idxs]
+    o["pngs"] = [p for i, p in enumerate(pngs) if i not in idxs]
+    o["pdf"] = None
+    return len(idxs)
+
+
+def _step_preview(root, photos, facts, state, sc, W, make_preview, snapshot):
+    """先真的做一份(跟正式的一樣)，每頁縮圖排開；點縮圖放大。
+    每頁下面：照片頁「換照片」(回第④步)、資料頁「換資料」(回第②步)／「拿掉這頁」、封底「拿掉這頁」。
+    12-18 勾了好幾種版面：上面一排切換鈕(A4 橫式｜16:9｜A4 直式)，一次看一種；
+    先做上次看的那種、做好就先顯示，其他在背景接著做；點還沒做好的鈕 → 它插隊下一個做。
+    12-18 使用者：拿掉一頁又要等好久 →「拿掉這頁／拿掉封底」直接從做好的那份刪(不重做，頁碼重編)；
+    等的時候顯示已經幾秒、上次大約幾秒。
+    回 back(第④步)/sections(第②步)/again(重新預覽)/go(就用這份)/close"""
+    import marketing_deck as MD
+    import time as _time
+    stage = tk.Frame(root, bg=ui.BG)
+    stage.pack(fill=tk.BOTH, expand=True)
+    done = tk.StringVar(master=root)
+    ui.header(stage, "👀 整份預覽", f"{facts.get('short') or facts.get('title', '')}　這就是做出來的樣子；"
+                                     "點縮圖放大看，不滿意按每頁下面的按鈕回去改")
+    foot = ui.footer(stage)
+    _steps_bar(stage, 5)
+    snap0 = snapshot()
+    order = MD.pages_to_make(snap0[2], snap0[3])
+    sg = {"sig": _sig(photos, state), "snap": snap0}     # 拿掉頁之後兩個都會變(之後做的版面照新的做)
+    sig = sg["sig"]
+    pv = state.get("preview") or {}
+    have = {}                                   # 版面 → 做好的那份
+    removed = []                                # 這次拿掉的(還在做的版面做好後也要拿掉)：("sec", 單元key) / ("back", None)
+    timing = _load_timing()
+    t_start = {"t": None}
+    bg = state.get("_bg")
+    use_bg = {"on": bool(bg and bg.sig == sig and (bg.active() or bg.done_pages))}    # 背景已經照現在的選擇在做/做好了
+    if use_bg["on"]:
+        bg.poll()
+        for pg_, o_ in bg.done_pages.items():
+            if pg_ in order:
+                have[pg_] = o_
+                bg.adopted = True
+        if have:
+            state["preview"] = {"sig": sig, "outs": [have[p] for p in order if p in have]}
+        if bg.active():
+            t_start["t"] = bg.page_t0
+    elif bg and bg.active():
+        bg.stop()                                 # 背景做的是舊的選擇 → 不要了
+    if pv.get("sig") == sig:                    # 沒改過 → 上次做好的直接用，只補還沒做的
+        have = {o["page"]: o for o in pv.get("outs") or [] if o.get("page") in order}
+    fails = {}
+    cur = {"pg": state.get("preview_tab") if state.get("preview_tab") in order else order[0]}
+    ctl = {"want": None, "busy": None, "leave": None}     # want＝插隊；busy＝正在做哪種；leave＝等做完要去哪
+    imgs = []
+
+    tabs_fr = tk.Frame(stage, bg=ui.BG)
+    if len(order) > 1:
+        tabs_fr.pack(fill=tk.X, padx=24, pady=(6, 0))
+    tab_btns = {}
+    # 12-18 使用者：封面要改的都放這步(看得到真的樣子)：樣式小圖、🎨 售／租章・遮擋區、★ 換封面照；改了就照新的重做
+    cov_fr = tk.Frame(stage, bg="#FFF8E6", padx=12, pady=8, highlightthickness=1, highlightbackground="#E0A030")
+    cov_fr.pack(fill=tk.X, padx=24, pady=(8, 0))
+    cov_imgs = {}
+    body, canvas = ui.scroll_body(stage)
+
+    def tab_text(pg):
+        name = MD.PAGES[pg][0]
+        if pg in have:
+            return f"  {name}  "
+        if pg in fails:
+            return f"  {name}（沒做成）  "
+        return f"  {name}（{'製作中…' if ctl['busy'] == pg else '排隊中'}）  "
+
+    def paint_tabs():
+        for pg, b in tab_btns.items():
+            on = pg == cur["pg"]
+            b.configure(text=tab_text(pg), bg="#1E317E" if on else ("#DCE9FA" if pg in have else "#EEF1F5"),
+                        fg="white" if on else ("#111827" if pg in have else "#6B7280"),
+                        activebackground="#1E317E" if on else "#C9DCF6")
+
+    def pick_tab(pg):
+        cur["pg"] = pg
+        state["preview_tab"] = pg
+        if pg not in have and pg not in fails and ctl["busy"] != pg:
+            ctl["want"] = pg                    # 插隊：下一個就做它
+        paint_tabs()
+        show()
+
+    for pg in order:
+        b = tk.Button(tabs_fr, text=tab_text(pg), font=(FAM, 15, "bold"), relief="flat", bd=0, padx=10, pady=6,
+                      cursor="hand2", highlightthickness=1, highlightbackground="#9AA5B4",
+                      command=lambda p=pg: pick_tab(p))
+        b.pack(side=tk.LEFT, padx=(0, 8))
+        tab_btns[pg] = b
+    paint_tabs()
+
+    log_var = tk.StringVar(master=root, value="")
+    el_var = tk.StringVar(master=root, value="")         # 已經幾秒／上次大約幾秒
+
+    def show_wait(pg):
+        wait = tk.Frame(body, bg="white", padx=30, pady=26, highlightthickness=1, highlightbackground="#B9D4F5")
+        wait.pack(fill=tk.X, pady=20)
+        if ctl["busy"] == pg:
+            t = f"正在做「{MD.PAGES[pg][0]}」的預覽（跟正式的一模一樣；大約 1～2 分鐘，要用 PowerPoint 轉成圖）…"
+        else:
+            t = (f"「{MD.PAGES[pg][0]}」排在下一個做，等「{MD.PAGES[ctl['busy']][0]}」做完就開始。"
+                 if ctl["busy"] else f"「{MD.PAGES[pg][0]}」準備開始做…")
+        tk.Label(wait, text=t, font=(FAM, 17, "bold"), fg=BLUE, bg="white", justify="left",
+                 wraplength=W - 140).pack(anchor="w")
+        if ctl["busy"] == pg:
+            tk.Label(wait, textvariable=log_var, font=(FAM, 14), fg=INK, bg="white", justify="left",
+                     wraplength=W - 140).pack(anchor="w", pady=(10, 0))
+            tk.Label(wait, textvariable=el_var, font=(FAM, 14, "bold"), fg="#B45309", bg="white", justify="left",
+                     wraplength=W - 140).pack(anchor="w", pady=(6, 0))
+        if len(order) > 1:
+            ready = [MD.PAGES[p][0] for p in order if p in have]
+            if ready:
+                tk.Label(wait, text=f"已經做好可以先看：{'、'.join(ready)}（點上面的鈕切換）", font=(FAM, 14, "bold"),
+                         fg="#1B7F3B", bg="white", justify="left").pack(anchor="w", pady=(10, 0))
+
+    def redo_cover():
+        """封面改了 → 重做預覽(有快取，大約半分鐘)"""
+        leave("again")
+
+    # ---- 12-18 使用者：換封面樣式不要整份重做 → 預覽做好後，背景「只做封面那一頁」把各種樣式先做好(一張約 4 秒)；
+    #      點做好的(⚡)馬上換第一頁；還沒做好的先做它(約 5 秒)再換。真的簡報檔在「就用這份」時才換(swap_cover)
+    covers = state.setdefault("_covers", {})              # (cbase, 版面, 樣式) → {pptx, png}
+    cov_ctl = {"bg": state.get("_cbg"), "want": None, "msg": "", "kind": "", "t0": None, "tip": None, "flash": 0.0}
+
+    def style_name(skey, k):
+        import importlib
+        spec = next((_cover_spec(state, p) for p in order if (_cover_spec(state, p) or (None,))[0] == skey), None)
+        return importlib.import_module(spec[1]).COVER_STYLES.get(k, (k,))[0] if spec else k
+    launcher = getattr(state.get("_bg"), "launcher", None)
+
+    def cbase():
+        """除了封面樣式以外的選擇(章、遮擋區、照片…都算)；一樣＝做好的封面可以用"""
+        return _sig(photos, dict(state, cover="*", cover_p="*"))
+
+    def cover_pages(skey):
+        return [p for p in order if p in have and (_cover_spec(state, p) or (None,))[0] == skey]
+
+    def cover_ready(skey, k):
+        pgs, base = cover_pages(skey), cbase()
+        return bool(pgs) and all((base, p, k) in covers for p in pgs)
+
+    def start_covers(first=None):
+        """背景只做封面：first＝(skey, 樣式) 先做它；其他樣式接著做(目前用的那種最後，換回來也不用等)"""
+        if not launcher or ctl["busy"]:
+            return
+        import importlib
+        base, need = cbase(), []
+        if first:
+            need += [(p, first[1]) for p in cover_pages(first[0]) if (base, p, first[1]) not in covers]
+        for p in order:
+            spec = _cover_spec(state, p)
+            if p not in have or not spec:
+                continue
+            styles = list(importlib.import_module(spec[1]).COVER_STYLES)
+            cur_k = state.get(spec[0])
+            for k in [x for x in styles if x != cur_k] + [cur_k]:
+                if (base, p, k) not in covers and (p, k) not in need:
+                    need.append((p, k))
+        if not need:
+            return
+        cb = cov_ctl["bg"]
+        if cb and cb.active() and cb.sig == base and not first:
+            return                                         # 已經在做了
+        cb = cb or _BgPreview(launcher)
+        cb.start(base, snapshot(), [], need)
+        cov_ctl["bg"] = state["_cbg"] = cb
+
+    def apply_cover(skey, k):
+        """把做好的封面換上去(預覽圖馬上換；簡報檔記下來，就用這份時再換)"""
+        base = cbase()
+        for p in cover_pages(skey):
+            c = covers[(base, p, k)]
+            o = have[p]
+            o["pngs"] = [c["png"]] + list(o.get("pngs") or [])[1:]
+            o["cover_pptx"] = c["pptx"]
+            o["pdf"] = None
+        state[skey] = k
+        # 12-18 使用者：換封面要有提示，不然不知道在等什麼、好了沒 → 綠字「✓ 已換成…」＋第 1 頁亮框＋捲回最上面
+        cov_ctl.update(want=None, msg=f"✓ 封面已換成「{style_name(skey, k)}」（第 1 頁）", kind="done", t0=None,
+                       flash=_time.time())
+        sg["sig"] = _sig(photos, state)
+        sg["snap"] = snapshot()
+        state["preview"] = {"sig": sg["sig"], "outs": [have[p] for p in order if p in have]}
+        show()
+        try:
+            canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+    def choose_cover(skey, k, force=False):
+        if state.get(skey) == k and not force:
+            return
+        if ctl["busy"]:
+            # 12-18 使用者：預覽還在做時點封面「都不會變」→ 先記下來，預覽做好就自動換(不用再點一次)
+            import importlib
+            spec = next((_cover_spec(state, p) for p in order if (_cover_spec(state, p) or (None,))[0] == skey), None)
+            nm = importlib.import_module(spec[1]).COVER_STYLES.get(k, ("",))[0] if spec else k
+            cov_ctl.update(want=(skey, k), msg=f"已記下：預覽做好就換成「{nm}」封面（不用整份重做）", kind="wait",
+                           t0=None)
+            paint_cover()
+            return
+        if cover_ready(skey, k):
+            apply_cover(skey, k)
+        elif launcher and cover_pages(skey):
+            cov_ctl.update(want=(skey, k), msg=f"⏳ 正在做「{style_name(skey, k)}」封面…", kind="wait", t0=_time.time())
+            start_covers(first=(skey, k))
+            paint_cover()
+        else:
+            state[skey] = k
+            redo_cover()
+
+    root._deck_choose_cover = choose_cover          # 測試用
+
+    def poll_covers():
+        cb = cov_ctl["bg"]
+        if not cb:
+            return
+        got = False
+        for ev in cb.poll():
+            if ev[0] == "cover":
+                o = ev[2]
+                if o.get("png") and os.path.exists(o.get("pptx") or ""):
+                    covers[(cb.sig, ev[1][0], ev[1][1])] = o
+                    cb.adopted = True                      # 檔案留著(換上去的封面要用)
+                    got = True
+        if got:
+            w = cov_ctl["want"]
+            if w and cover_ready(*w):
+                apply_cover(*w)
+            else:
+                paint_cover()
+
+    def paint_cover():
+        for w in cov_fr.winfo_children():
+            w.destroy()
+        pg = cur["pg"]
+        spec = _cover_spec(state, pg)
+        chosen = [p for p in photos if p.get("cat") != "不使用"]
+        cp = MD.cover_of(chosen, state.get("template"), pg)
+        ph = cp["path"] if cp else None
+        row = tk.Frame(cov_fr, bg="#FFF8E6")
+        row.pack(fill=tk.X)
+        tk.Label(row, text=f"封面（{MD.PAGES[pg][0]}）", font=(FAM, 15, "bold"), fg="#7A3E00", bg="#FFF8E6").pack(
+            side=tk.LEFT, anchor="n", padx=(0, 10))
+        tiles = tk.Frame(row, bg="#FFF8E6")
+        tiles.pack(side=tk.LEFT, anchor="n")
+        acc = MD.THEMES.get(state.get("theme"), MD.THEMES["fzt"])["sky_dk"]
+        style = None
+        if spec:
+            skey, modname, portrait = spec
+            import importlib
+            styles = importlib.import_module(modname).COVER_STYLES
+            if state.get(skey) not in styles:
+                state[skey] = "A"
+            style = state[skey]
+            w_, h_ = (int(64 * sc), int(90 * sc)) if portrait else (int(128 * sc), int(72 * sc))
+            for k, (nm, _d) in styles.items():
+                on = k == state[skey]
+                key = (modname, k, ph, state.get("template"), pg)
+                if key not in cov_imgs:
+                    try:
+                        cov_imgs[key] = ImageTk.PhotoImage(
+                            _cover_tile_img(modname, k, ph, facts, acc, portrait, state.get("template"), w_, h_), master=root)
+                    except Exception:
+                        cov_imgs[key] = None
+                wanted = cov_ctl["want"] == (skey, k)      # 點了、正在做的那張：橘框「製作中」
+                cell = tk.Frame(tiles, bg="#1565C0" if on else ("#E08A00" if wanted else "#C9D3E0"),
+                                padx=3 if on or wanted else 1, pady=3 if on or wanted else 1,
+                                cursor="hand2")
+                cell.pack(side=tk.LEFT, padx=(0, 6), anchor="n")
+                lb = tk.Label(cell, image=cov_imgs[key], bd=0, bg="white") if cov_imgs[key] else \
+                    tk.Label(cell, text=nm, width=10, height=3, bg="white")
+                lb.pack()
+                ready = not on and not wanted and cover_ready(skey, k)
+                cap = tk.Label(cell, text=("✓ " if on else "⏳ " if wanted else "") + nm + (" ⚡" if ready else "") +
+                               ("　製作中" if wanted else ""), font=(FAM, 11, "bold"),
+                               fg="white" if on else ("#B45309" if wanted else "#1B7F3B" if ready else INK),
+                               bg="#1565C0" if on else "white")
+                cap.pack(fill=tk.X)
+                for w2 in (cell, lb, cap):
+                    w2.bind("<Button-1>", lambda e, k=k, skey=skey: choose_cover(skey, k))
+        btns_ = tk.Frame(row, bg="#FFF8E6")
+        btns_.pack(side=tk.RIGHT, anchor="n")
+        import marketing_deck_cover as MC
+        ed_style = style if spec and spec[1] == "marketing_deck_cover" else "stamp"
+        if ph:
+            masks0 = repr(sorted(MC.MASKS.items()))
+
+            def after_edit(spec=spec):
+                # 只改了章、資訊卡 → 只影響封面：重做封面那頁就好；改了遮擋區(照片頁也可能用到那張) → 整份重做
+                if repr(sorted(MC.MASKS.items())) != masks0 or not spec or not launcher:
+                    redo_cover()
+                else:
+                    choose_cover(spec[0], state[spec[0]], force=True)
+            ui.button(btns_, "🎨 售／租章・遮擋區", lambda: _edit_cover(root, ph, facts, ed_style, acc, after_edit),
+                      "accent").pack(anchor="e")
+        ui.button(btns_, "★ 換封面照", change_photo, "ghost").pack(anchor="e", pady=(6, 0))
+        tip_ = cov_ctl["msg"] or ("點樣式就換；有 ⚡ 的已經做好，馬上換" if launcher else
+                                  "點樣式就換；改了封面會照新的重做預覽（大約半分鐘）")
+        col = {"done": "#1B7F3B", "wait": "#B45309"}.get(cov_ctl["kind"], INK2) if cov_ctl["msg"] else INK2
+        cov_ctl["tip"] = tk.Label(cov_fr, text=tip_, font=(FAM, 13 if cov_ctl["msg"] else 12, "bold" if cov_ctl["msg"] else "normal"),
+                                  fg=col, bg="#FFF8E6")
+        cov_ctl["tip"].pack(anchor="w", pady=(4, 0))
+
+    def change_photo():
+        chosen = [p for p in photos if p.get("cat") != "不使用"]
+        cur_p = MD.cover_of(chosen, state.get("template"), cur["pg"])
+        p = _pick_cover_photo(root, photos, cur_p)
+        if p is not None and p is not cur_p:
+            _set_cover_photo(photos, p)
+            redo_cover()
+
+    def show():
+        for w in body.winfo_children():
+            w.destroy()
+        imgs.clear()
+        pg = cur["pg"]
+        try:
+            paint_cover()
+        except Exception as e:
+            print(f"（封面區沒畫成：{e}）", flush=True)
+        if ctl["leave"] and ctl["busy"]:
+            leave_msg()
+        if pg in fails:
+            tk.Label(body, text=f"「{MD.PAGES[pg][0]}」預覽沒做成：{fails[pg]}\n"
+                                "可以按「‹ 回去改照片」再試，或直接按「🎞 就用這份」產生，做好再用 PowerPoint 打開看。",
+                     font=(FAM, 16, "bold"), fg="#B42318", bg=ui.BG, justify="left",
+                     wraplength=W - 80).pack(anchor="w", pady=20)
+        elif pg not in have:
+            show_wait(pg)
+        else:
+            render(have[pg])
+        canvas.update_idletasks()
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.yview_moveto(0)
+
+    def render(o):
+        pngs, titles = o.get("pngs") or [], o.get("titles") or []
+        if not pngs:
+            tk.Label(body, text="預覽圖做不出來（這台電腦可能沒有 PowerPoint，或轉檔失敗）。\n"
+                                "可以直接按「🎞 就用這份」產生，做好再用 PowerPoint 打開看。",
+                     font=(FAM, 16, "bold"), fg="#B42318", bg=ui.BG, justify="left").pack(anchor="w", pady=20)
+            return
+        portrait = o["page"] == "a4p"
+        tw = int((190 if portrait else 290) * sc)
+        th = int(tw * (11.69 / 8.27 if portrait else (7.5 / 13.33 if o["page"] == "169" else 8.27 / 11.69)))
+        sec_fr = tk.Frame(body, bg=ui.BG)
+        sec_fr.pack(fill=tk.X, pady=(4, 14))
+        tk.Label(sec_fr, text=f"{MD.PAGES[o['page']][0]}　共 {len(pngs)} 頁", font=(FAM, 18, "bold"), fg=INK,
+                 bg=ui.BG).pack(anchor="w", pady=(0, 6))
+        grid = tk.Frame(sec_fr, bg=ui.BG)
+        grid.pack(fill=tk.X)
+        cols = max(2, (W - 60) // (tw + 26))
+        for i, png in enumerate(pngs):
+            title = titles[i] if i < len(titles) else ""
+            kind, sec = _page_kind(state, title, i, len(pngs))
+            name = title or {"cover": "封面", "back": "封底"}.get(kind, "")
+            fl = i == 0 and _time.time() - cov_ctl["flash"] < 4      # 剛換封面：第 1 頁亮綠框
+            cell = tk.Frame(grid, bg="white", padx=6, pady=6, highlightthickness=4 if fl else 1,
+                            highlightbackground="#16A34A" if fl else "#9AA5B4")
+            if fl:
+                root.after(4000, lambda c=cell: c.winfo_exists() and c.configure(highlightthickness=1,
+                                                                                    highlightbackground="#9AA5B4"))
+            cell.grid(row=i // cols, column=i % cols, padx=6, pady=6, sticky="n")
+            try:
+                im = Image.open(png).convert("RGB")
+                im.thumbnail((tw, th))
+                ph = ImageTk.PhotoImage(im, master=root)
+                imgs.append(ph)
+                lb = tk.Label(cell, image=ph, bg="white", cursor="hand2", bd=0)
+            except Exception:
+                lb = tk.Label(cell, text="（這頁圖讀不到）", width=20, height=8, bg="#E2E8F0")
+            lb.pack()
+            lb.bind("<Button-1>", lambda e, p=png, t=name: _preview(root, p, f"第 {t}"))
+            tk.Label(cell, text=f"第 {i + 1} 頁　{name}"[:22], font=(FAM, 12, "bold"), fg=INK, bg="white",
+                     anchor="w").pack(fill=tk.X, pady=(4, 2))
+            row = tk.Frame(cell, bg="white")
+            row.pack(fill=tk.X)
+            if kind == "photo":
+                _mini(row, "🖼 換照片", lambda: leave("back"))
+            elif kind == "section":
+                _mini(row, "📄 換資料", lambda: leave("sections"))
+                _mini(row, "✕ 拿掉這頁", lambda s_=sec: quick_remove("sec", s_), danger=True)
+            elif kind == "back":
+                _mini(row, "✕ 拿掉封底", lambda: quick_remove("back", None), danger=True)
+            elif kind == "cover":
+                _mini(row, "★ 換封面照", change_photo)
+
+    def quick_remove(what, sec):
+        """直接從做好的那幾份刪掉這頁(不重做)；還沒做的版面照新的選擇做"""
+        key = sec.get("key") if sec else None
+        try:
+            root.configure(cursor="watch")
+            root.update_idletasks()
+            for pg_, o in have.items():
+                _drop_pages(MD, state, o, what, key)
+        except Exception as e:
+            root.configure(cursor="")
+            ui.message(root, "拿掉這頁", f"沒辦法直接拿掉（{e}），改成重新預覽一次。")
+            if sec:
+                sec["on"] = False
+            else:
+                state["back_cover"] = False
+            leave("again")
+            return
+        root.configure(cursor="")
+        if sec:
+            sec["on"] = False
+        else:
+            state["back_cover"] = False
+        removed.append((what, key))
+        sg["sig"] = _sig(photos, state)            # 預覽那份跟現在的選擇一樣了 →「就用這份」照樣直接用
+        sg["snap"] = snapshot()
+        state["preview"] = {"sig": sg["sig"], "outs": [have[p] for p in order if p in have]}
+        show()
+
+    def leave_msg():
+        tk.Label(body, text=f"等「{MD.PAGES[ctl['busy']][0]}」這一種做完就{'產生' if ctl['leave'] == 'go' else '離開'}"
+                            "（做到一半停不下來，大約 1 分鐘）…",
+                 font=(FAM, 15, "bold"), fg="#B45309", bg="#FFF4E0", padx=12, pady=8, justify="left",
+                 wraplength=W - 80).pack(fill=tk.X, pady=(6, 4))
+
+    def leave(r):
+        """做預覽時不能兩份同時做(會打架)：正在做 → 等這一種做完、不再做下一種，再離開。
+        背景程式在做的不會打架 → 直接走(就用這份/取消的話，pick 關掉時會停掉它)"""
+        if ctl["busy"] and ctl.get("bg_busy"):
+            done.set(r)
+            return
+        if ctl["busy"]:
+            ctl["leave"] = r
+            show()
+        else:
+            done.set(r)
+
+    root.protocol("WM_DELETE_WINDOW", lambda: leave("close"))
+    btns = tk.Frame(foot, bg=foot.cget("bg"))
+    btns.pack(side=tk.RIGHT)
+    tip = tk.Label(foot, text="看起來沒問題就按「就用這份」，不用再等一次", font=(FAM, 13), fg=INK2, bg=foot.cget("bg"))
+    tip.pack(side=tk.LEFT)
+    ui.button(btns, "‹ 回去改照片", lambda: leave("back"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
+    ui.button(btns, "取消", lambda: leave("close"), "ghost").pack(side=tk.LEFT, padx=(0, 8))
+    ui.button(btns, "🎞 就用這份", lambda: leave("go"), "primary").pack(side=tk.LEFT)
+
+    def todo():
+        return [p for p in order if p not in have and p not in fails]
+
+    def next_pg():
+        rest = todo()
+        if not rest:
+            return None
+        w_ = ctl["want"]
+        ctl["want"] = None
+        if w_ in rest:
+            return w_
+        return cur["pg"] if cur["pg"] in rest else rest[0]
+
+    q = queue.Queue()
+    import tempfile
+    od = tempfile.mkdtemp(prefix="deck_preview_")
+
+    stuck = {"t": _time.time(), "dumped": None}
+
+    def hook(m):
+        stuck["t"] = _time.time()               # 最後一次有進度的時間(卡住偵測用)
+        q.put(("log", m))
+
+    def work(pg):
+        MD.LOG_HOOKS.append(hook)
+        try:
+            outs = make_preview(sg["snap"], od, [pg])
+            q.put(("done", pg, (outs or [None])[0]))
+        except Exception as e:
+            q.put(("fail", pg, str(e)))
+        finally:
+            try:
+                MD.LOG_HOOKS.remove(hook)
+            except ValueError:
+                pass
+
+    def start_next():
+        if ctl["leave"]:
+            done.set(ctl["leave"])
+            return
+        if use_bg["on"] and bg.active() and bg.current():     # 背景程式還在做 → 等它(不另外做)
+            ctl["busy"], ctl["bg_busy"] = bg.current(), True
+            if not t_start["t"]:
+                t_start["t"] = bg.page_t0
+            tip.configure(text="背景已經在做了；做好的版面可以先看")
+            paint_tabs()
+            if cur["pg"] not in have:
+                show()
+            return
+        ctl["bg_busy"] = False
+        pg = next_pg()
+        ctl["busy"] = pg
+        if pg:
+            log_var.set("")
+            t_start["t"] = _time.time()
+            threading.Thread(target=work, args=(pg,), daemon=True).start()
+            tip.configure(text="做好的版面可以先看；其他版面在背景接著做")
+        else:
+            tip.configure(text="看起來沒問題就按「就用這份」，不用再等一次")
+            try:
+                w = cov_ctl["want"]
+                if w:                             # 做的時候點過封面 → 現在換(做好了直接換，沒做好先做它)
+                    cov_ctl["want"] = None
+                    choose_cover(w[0], w[1], force=True)
+                else:
+                    start_covers()                # 全部版面都好了 → 背景先把各種封面做好(換樣式不用整份重做)
+            except Exception as e:
+                print(f"（封面預做沒開成：{e}）", flush=True)
+        paint_tabs()
+        if cur["pg"] not in have:
+            show()
+
+    def pump():
+        if done.get():
+            return
+        try:
+            poll_covers()
+            if cov_ctl["want"] and cov_ctl["t0"] and cov_ctl["tip"] is not None and cov_ctl["tip"].winfo_exists():
+                n_ = int(_time.time() - cov_ctl["t0"])
+                cov_ctl["tip"].configure(text=f"{cov_ctl['msg']}　已經 {n_} 秒（大約 5 秒）")
+        except Exception as e:
+            print(f"（封面預做：{e}）", flush=True)
+        if use_bg["on"] and ctl.get("bg_busy"):          # 背景程式的消息
+            for ev in bg.poll():
+                if ev[0] == "log":
+                    log_var.set(str(ev[1]).strip()[:120])
+                elif ev[0] == "page" and ev[1] in order and ev[1] not in have:
+                    o_ = ev[2]
+                    _save_timing(ev[1], ev[3])
+                    for what, key in removed:
+                        _drop_pages(MD, state, o_, what, key)
+                    have[ev[1]] = o_
+                    bg.adopted = True
+                    state["preview"] = {"sig": sg["sig"], "outs": [have[p] for p in order if p in have]}
+                    ctl["busy"] = None
+                    t_start["t"] = _time.time()
+                    if ev[1] == cur["pg"]:
+                        show()
+                    start_next()
+                elif ev[0] == "end":
+                    ctl["busy"] = None
+                    use_bg["on"] = False                 # 背景做完(或停了)：還缺的照原本的方式做
+                    start_next()
+        if ctl["busy"] and t_start["t"]:
+            sec_ = int(_time.time() - t_start["t"])
+            prev = timing.get(ctl["busy"])
+            el_var.set(f"已經 {sec_} 秒" + (f"（上次這種版面大約 {int(prev)} 秒）" if prev and prev >= 3 else ""))
+            # 12-18 使用者：預覽停在同一行好幾分鐘 → 75 秒沒進度就把每條執行緒卡在哪記到檔案(下次直接查原因)
+            if not ctl.get("bg_busy") and _time.time() - max(stuck["t"], t_start["t"]) > 75 and not stuck["dumped"]:
+                try:
+                    import faulthandler
+                    import tempfile
+                    pth = os.path.join(tempfile.gettempdir(), f"deck_stuck_{_time.strftime('%m%d_%H%M%S')}.txt")
+                    with open(pth, "w", encoding="utf-8") as fh:
+                        fh.write("最後一行：" + log_var.get() + chr(10))
+                        faulthandler.dump_traceback(file=fh, all_threads=True)
+                    stuck["dumped"] = pth
+                    print(f"（預覽 75 秒沒有進度，卡住的位置記在 {pth}）", flush=True)
+                except Exception:
+                    stuck["dumped"] = "x"
+            if stuck["dumped"] and stuck["dumped"] != "x":
+                el_var.set(el_var.get() + "　⚠ 好像卡住了（75 秒沒有進度，已記下卡在哪，請跟我說）")
+        try:
+            while True:
+                k, *v = q.get_nowait()
+                if k == "log":
+                    log_var.set(str(v[0]).strip()[:120])
+                    continue
+                pg, val = v
+                if k == "done" and val:
+                    if t_start["t"]:                 # 記下這種版面做了幾秒(下次顯示「上次大約幾秒」)
+                        _save_timing(pg, _time.time() - t_start["t"])
+                    for what, key in removed:        # 做的時候拿掉了頁 → 這份也拿掉
+                        _drop_pages(MD, state, val, what, key)
+                    have[pg] = val
+                else:
+                    fails[pg] = val if k == "fail" else "沒有產生檔案"
+                # 做好一種就記下(回去沒改再進來不用重做；就用這份也拿得到)
+                state["preview"] = {"sig": sg["sig"], "outs": [have[p] for p in order if p in have]}
+                ctl["busy"] = None
+                if ctl["leave"]:                # 等這一種做完要離開 → 現在走
+                    done.set(ctl["leave"])
+                    return
+                if pg == cur["pg"]:
+                    show()
+                start_next()
+        except queue.Empty:
+            pass
+        root.after(150, pump)
+
+    show()
+    start_next()
+    root.after(150, pump)
+    root.wait_variable(done)
+    r = done.get()
+    try:
+        stage.destroy()
+    except tk.TclError:
+        pass
+    return r
+
+
+def _mini(parent, text, cmd, danger=False):
+    b = tk.Button(parent, text=text, command=cmd, font=(FAM, 12, "bold"), fg="#B42318" if danger else "#0D47A1",
+                  bg="#FDE2E1" if danger else "#DCE9FA", activebackground="#CBD5E1", relief="flat", bd=0, padx=8, pady=3,
+                  cursor="hand2")
+    b.pack(side=tk.LEFT, padx=(0, 6))
+    return b

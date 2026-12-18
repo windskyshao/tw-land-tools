@@ -5,6 +5,7 @@
 把承辦人(data_final.json 的承辦人列表)的姓名、電話換掉：第一位換成同事，其他位拿掉。
 
 用法：python deck_share.py <案件資料夾> --name 王小明 --phone 0912345678 --base-dir <主程式資料夾>
+      一份放好幾位(12-17)：--name 王小明 --phone 09… --name 李大華 --phone 09…(照順序)
 輸出：一般訊息直接印；給主程式的 DIR:<資料夾> OK:/WARN:/FAIL: 開頭
 """
 import glob
@@ -113,16 +114,26 @@ def _tidy(t):
     return "\n".join(lines)
 
 
+def _team(new):
+    """new 可以是一位 (姓名, 電話) 或好幾位 [(姓名, 電話)…](12-17 一份簡報放好幾位同事)"""
+    if new and isinstance(new[0], str):
+        return [tuple(new)]
+    return [tuple(x) for x in (new or [])]
+
+
 def replace_text(t, olds, new, extra=()):
     """olds＝[(姓名, 電話)…](簡報裡原本的承辦人)；new＝(同事姓名, 電話)。第一位換成同事，其他位拿掉。
+    12-17：new 也可以是好幾位 → 第 i 位換成第 i 位同事(同事比原本的人多，多的另外由 _add_more_people 加)。
     extra＝[(舊字, 新字)…]：另外要換的(12-14：店電話換成同事那一店的、舊公司名換新的)。
     回傳 (新文字, 換了幾處姓名電話)；extra 換到的不算在裡面(只看「有沒有你的姓名電話」)，但文字照樣換好"""
+    news = _team(new)
     pairs = [(o, r, False) for o, r in extra if o and o != r]
     for i, (nm, ph) in enumerate(olds):
+        rn, rp = news[i] if i < len(news) else ("", "")
         if ph:
-            pairs.append((ph, new[1] if i == 0 else "", True))
+            pairs.append((ph, rp, True))
         if nm:
-            pairs.append((nm, new[0] if i == 0 else "", True))
+            pairs.append((nm, rn, True))
     # 長的先換(電話 → 姓名)，避免短字串吃掉長字串的一部分；用佔位字，換成的同事名字不會再被換
     pairs.sort(key=lambda x: -len(x[0]))
     n = hit = 0
@@ -246,6 +257,107 @@ def _scrub_core_props(prs, olds):
             setattr(cp, attr, "")
 
 
+_HOLD = "\ue000"            # 加進去的同事先放佔位字(不會被當成原承辦人再換一次)，最後才換成姓名電話
+
+
+def _set_para_text(p_el, text):
+    """a:p 元素：第一個 a:t 放整段字(保留字型顏色)，其他 a:t 清空"""
+    ts = list(p_el.iter(_A_NS + "t"))
+    if ts:
+        ts[0].text = text
+        for t in ts[1:]:
+            t.text = ""
+
+
+def _person_sep(text, nm, ph):
+    """原本姓名和電話之間用的空白(半形/全形)，加進去的同事照一樣的寫法"""
+    m = re.search(re.escape(nm) + r"([ 　\t]*)" + re.escape(ph), text) if ph else None
+    return (m.group(1) if m else "") or ("　" if "　" in text else " ")
+
+
+def _add_more_people(slide, olds, more, holds):
+    """12-17 使用者：一份簡報放好幾位同事，同事比簡報裡原本的承辦人多 → 多的人加在最後一位原承辦人後面：
+    ・同一行好幾位(專案人員：A 電話　B 電話) → 接在這行後面
+    ・一行一位、字框還有空間(封面) → 下面多一行
+    ・一位一列(聯絡資訊、專案團隊：姓名框＋電話框＋底框) → 整列複製往下排(間距照原本兩列的距離)
+    加進去的先放佔位字，回傳時記在 holds(佔位字 → 真的字)"""
+    from copy import deepcopy
+    nm_l, ph_l = olds[-1]
+    prev = olds[-2][0] if len(olds) > 1 else ""
+    H = slide.part.package.presentation_part.presentation.slide_height
+    others = [o for o, _ in olds[:-1] if o]
+
+    def hold(txt):
+        k = f"{_HOLD}{len(holds)}{_HOLD}"
+        holds[k] = txt
+        return k
+
+    done_rows = set()
+    for sh in list(slide.shapes):
+        if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or nm_l not in sh.text_frame.text:
+            continue
+        for para in list(sh.text_frame.paragraphs):
+            t = "".join(r.text for r in para.runs)
+            if nm_l not in t:
+                continue
+            sep = _person_sep(t, nm_l, ph_l)
+            line = lambda p: f"{p[0]}{sep}{p[1]}".strip(_SEP)
+            before = t[:t.index(nm_l)]
+            if re.search("[：:]", before) or any(o in t for o in others):          # 同一行好幾位
+                para.runs[-1].text += "　" + hold("　".join(line(p) for p in more))
+                continue
+            if t.strip(_SEP) not in (nm_l, line((nm_l, ph_l)), f"{nm_l}{sep}{ph_l}".strip(_SEP)):
+                continue                                                         # 這行還有別的字，不動
+            size = next((r.font.size for r in para.runs if r.font.size), None) or 16 * 12700
+            n_lines = len([p for p in sh.text_frame.paragraphs if "".join(r.text for r in p.runs).strip()])
+            room = sh.height - int(0.1 * 914400)
+            pitch = 0
+            if prev:                                                             # 原本兩列的距離
+                up = [o for o in slide.shapes if getattr(o, "has_text_frame", False) and o.has_text_frame
+                      and o.text_frame.text.strip(_SEP).startswith(prev) and o.top < sh.top]
+                if up:
+                    pitch = sh.top - max(o.top for o in up)
+            pitch = pitch or int(sh.height * 1.2)
+            # 整列複製只用在「這個字框只放這一位」(一位一列)；已經好幾行的(封面兩位一框)一律往下加行
+            row_mode = (n_lines == 1 and (n_lines + len(more)) * size * 1.25 > room
+                        and sh.top + sh.height + pitch * len(more) <= H)
+            if not row_mode or id(sh) in done_rows:                              # 字框內多幾行
+                anchor = para._p
+                for p in more:
+                    np_ = deepcopy(para._p)
+                    _set_para_text(np_, hold(line(p)))
+                    anchor.addnext(np_)
+                    anchor = np_
+                continue
+            # 整列複製：同一高度、差不多高的圖形(底框、電話框)一起
+            row = [o for o in slide.shapes
+                   if abs(o.top - sh.top) <= sh.height * 0.15 and abs(o.height - sh.height) <= sh.height * 0.35
+                   and (not (getattr(o, "has_text_frame", False) and o.has_text_frame)
+                        or not o.text_frame.text.strip() or nm_l in o.text_frame.text
+                        or (ph_l and o.text_frame.text.strip() == ph_l))]
+            done_rows.update(id(o) for o in row)
+            last = max((o._element for o in row), key=lambda e: list(e.getparent()).index(e))
+            for k, p in enumerate(more, 1):
+                for o in row:
+                    el = deepcopy(o._element)
+                    off = next(el.iter(_A_NS + "off"), None)
+                    if off is not None:
+                        off.set("y", str(int(off.get("y")) + pitch * k))
+                    for cn in el.iter("{http://schemas.openxmlformats.org/presentationml/2006/main}cNvPr"):
+                        cn.set("name", f"share_more_{k}_" + (cn.get("name") or ""))
+                        break
+                    for pe in el.iter(_A_NS + "p"):
+                        tt = "".join(x.text or "" for x in pe.iter(_A_NS + "t"))
+                        if nm_l in tt:
+                            _set_para_text(pe, hold(tt.replace(nm_l, p[0]).replace(ph_l, p[1]) if ph_l else
+                                                    tt.replace(nm_l, p[0])))
+                        elif ph_l and tt.strip() == ph_l:
+                            _set_para_text(pe, hold(p[1]))
+                    last.addnext(el)
+                    last = el
+            break
+
+
 def replace_in_pptx(src, dst, olds, new, extra=()):
     """src 個人版 → dst：每段文字換掉承辦人姓名電話(保留第一個 run 的字型顏色)。回傳換了幾處
     另外：備忘稿、註解整份拿掉；連到原承辦人的電話/信箱超連結拆掉；檔案摘要裡的名字清掉。
@@ -253,10 +365,16 @@ def replace_in_pptx(src, dst, olds, new, extra=()):
     from pptx import Presentation
     prs = Presentation(src)
     total = 0
+    news = _team(new)
+    olds = [o for o in olds if o[0]]
+    more = news[len(olds):] if olds else []
+    holds = {}
     for slide in prs.slides:                 # 📇 12-03：個人版的電子名片 QR 是你的，給同事的要拿掉(不然客戶掃到的是你)
         _remove_card_qr(slide)
         _drop_private_parts(slide)
         _drop_private_links(slide, olds)
+        if more:                             # 12-17：同事比原本的承辦人多 → 先把多的人加進去(佔位字)
+            _add_more_people(slide, olds, more, holds)
     _scrub_core_props(prs, olds)
     for slide in prs.slides:
         for tf in _text_frames(slide.shapes):
@@ -272,6 +390,18 @@ def replace_in_pptx(src, dst, olds, new, extra=()):
                 runs[0].text = t
                 for r in runs[1:]:
                     r.text = ""
+    if holds:                                # 佔位字換成真的姓名電話；圖形編號重排(複製的列不重號)
+        for slide in prs.slides:
+            for tf in _text_frames(slide.shapes):
+                for para in tf.paragraphs:
+                    for r in para.runs:
+                        if _HOLD in r.text:
+                            r.text = re.sub(f"{_HOLD}\\d+{_HOLD}", lambda m: holds.get(m.group(0), ""), r.text)
+        try:
+            import marketing_deck as MD
+            MD.unique_shape_ids(prs)
+        except Exception:
+            pass
     prs.save(dst)
     return total
 
@@ -284,8 +414,9 @@ def main(argv):
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("folder")
-    ap.add_argument("--name", required=True)
-    ap.add_argument("--phone", default="")
+    # 12-17：--name/--phone 可以給好幾次＝一份簡報放好幾位同事(照給的順序)
+    ap.add_argument("--name", required=True, action="append")
+    ap.add_argument("--phone", action="append", default=[])
     ap.add_argument("--base-dir", default="")
     ap.add_argument("--no-pdf", action="store_true", help="不轉 PDF/PNG(測試用)")
     ap.add_argument("--layouts", default="", help="只做這幾種版面(檔名字樣，逗號分隔：A4橫式,16：9,A4直式)；空＝全部")
@@ -321,7 +452,12 @@ def main(argv):
     except Exception:
         phones = {}
     olds = [(nm, phones.get(nm, "")) for nm in names]
-    new = (a.name.strip(), fmt_phone(a.phone))
+    news = [(nm.strip(), fmt_phone(a.phone[i] if i < len(a.phone) else "")) for i, nm in enumerate(a.name) if nm.strip()]
+    if not news:
+        say("FAIL:沒有同事姓名")
+        return 1
+    new = news[0]
+    who = "、".join(n for n, _ in news)
     extra = []
     try:                                                 # 12-14 使用者：店電話換成同事那一店的；公司名統一富住通商用不動產
         import marketing_deck as MD
@@ -333,7 +469,7 @@ def main(argv):
             say(f"公司電話換成 {new[0]} 那一店的：{theirs}")
     except Exception as e:
         say(f"WARN:店電話沒換成（{e}），簡報裡可以自己改")
-    out_dir = out_dir_for(a.folder, new[0])
+    out_dir = out_dir_for(a.folder, who)
     os.makedirs(out_dir, exist_ok=True)
     made = 0
     for src in srcs:                                     # 每種版面各做一份
@@ -342,9 +478,12 @@ def main(argv):
         stem = re.sub(r"_\d{4}_\d{4}$", "", stem)        # 舊檔被開著時加過的時間
         # 12-09 使用者：檔名不要「給」字(…_A4直式-給邵順進 → …_A4直式-邵順進)。放在 分享給同事\姓名\ 裡，
         # 找個人版的地方都不會往下找到這層；以前做的「-給某某」舊檔各處照樣排除
-        dst = os.path.join(out_dir, f"{stem}-{safe_name(new[0])}.pptx")
+        dst = os.path.join(out_dir, f"{stem}-{safe_name(who)}.pptx")
         try:
-            n = replace_in_pptx(src, dst, olds, new, extra)
+            if len(news) == 1:
+                n = replace_in_pptx(src, dst, olds, new, extra)
+            else:                                        # 12-17 一份放好幾位
+                n = replace_in_pptx(src, dst, olds, news, extra)
         except PermissionError:
             say(f"FAIL:{os.path.basename(dst)} 正被 PowerPoint 打開，請先關掉再按一次")
             return 1
@@ -356,7 +495,7 @@ def main(argv):
             say(f"（{os.path.basename(src)} 裡找不到你的姓名電話，這份跳過）")
             continue
         made += 1
-        say(f"已把 {'、'.join(names)} 換成 {new[0]} {new[1]}（{n} 處）：{os.path.basename(dst)}")
+        say(f"已把 {'、'.join(names)} 換成 {'、'.join(f'{x} {y}'.strip() for x, y in news)}（{n} 處）：{os.path.basename(dst)}")
         if not a.no_pdf:
             try:
                 import marketing_deck as MD
@@ -376,10 +515,11 @@ def main(argv):
         say("FAIL:個人版簡報裡找不到你的姓名電話（做簡報時可能沒勾「放業務人員」），沒辦法換成同事的。\n"
             "請重做行銷簡報、勾「放業務人員」，再按分享給同事。")
         return 1
-    if not new[1]:
-        say("WARN:通訊錄沒有這位同事的電話，簡報裡只放了姓名")
+    nophone = [x for x, y in news if not y]
+    if nophone:
+        say(f"WARN:{'、'.join(nophone)} 沒有電話，簡報裡只放了姓名")
     say(f"DIR:{os.path.normpath(out_dir)}")
-    say(f"OK:給 {new[0]} 的行銷簡報做好了" + (f"（{made} 種版面）" if made > 1 else ""))
+    say(f"OK:給 {who} 的行銷簡報做好了" + (f"（{made} 種版面）" if made > 1 else ""))
     return 0
 
 

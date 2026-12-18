@@ -150,6 +150,26 @@ def compare(work, exp, cache_sec=0):
     return push, pull
 
 
+def detail(src, dst, rels):
+    """12-18 使用者：更新匯出／拿回來之前，先列出哪些檔案、為什麼要複製，讓人判斷。
+    回 [{rel, kind(新檔/比較新), src_t, dst_t, size}]：src＝從哪邊來、dst＝要放到哪邊"""
+    out = []
+    for r in rels:
+        sp, dp = os.path.join(src, r), os.path.join(dst, r)
+        try:
+            st = os.stat(sp)
+        except OSError:
+            continue
+        dt = None
+        try:
+            dt = os.path.getmtime(dp)
+        except OSError:
+            pass
+        out.append({"rel": r, "kind": "新檔" if dt is None else "比較新", "src_t": st.st_mtime, "dst_t": dt,
+                    "size": st.st_size})
+    return out
+
+
 def copy_files(src, dst, rels, on_file=None):
     """把 rels(相對路徑)從 src 複製到 dst(保留修改時間)；回 (成功數, 錯誤清單)。
     on_file(第幾個, 共幾個, 相對路徑)：每個檔案複製前通知(進度視窗用)"""

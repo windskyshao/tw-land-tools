@@ -73,6 +73,7 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
     kind = _kind(f, farm)
     phones = M.lookup_phones(f["agents"], base_dir)
     M.log(f"製作：封面（{kind}）"); cover_slide(M, deck, C, f, cover, ll, phones, show_agents, kind)
+    M.cover_done()                        # 12-18 只做封面
     M.log("製作：基本資訊"); basics(M, deck, C, f, d, side, ll, kind)
     for cad_src in cad_srcs:                     # 12-11 使用者：地籍圖一格(可多選，每份一頁)＋「加航照」另外勾
         png = M.pdf_png(cad_src) if (cad_aerial or not cad_src.lower().endswith(".pdf")) else None
@@ -142,6 +143,7 @@ def _chrome(M, deck, C, f):
     def new(title=None):
         s = deck.prs.slides.add_slide(deck.blank)
         deck.n += 1
+        deck.titles.append(title or "")      # 12-17 整份預覽：每頁叫什麼(拿來配「換照片／換資料／拿掉這頁」)
         bg = s.background.fill
         bg.solid()
         bg.fore_color.rgb = M.BG
@@ -166,7 +168,8 @@ def _price_text(M, f, d):
 COVER_STYLES = {"A": ("底部漸層", "照片幾乎全露，最下面漸暗放字"),
                 "B": ("左側直欄", "左邊色塊寫資料，字最清楚"),
                 "C": ("上照片下白卡", "照片不遮，資料放下方白底"),
-                "D": ("左下小卡", "照片完整，資料放左下白卡")}
+                "D": ("左下小卡", "照片完整，資料放左下白卡"),
+                "E": ("公司套版", "照公司橫套版：左上照片、深藍標題條、右邊資料、右下大紅章、下方藍色公司帶")}
 PHOTO_H = 0.68                 # C 樣式照片佔上面 68%
 
 
@@ -230,13 +233,18 @@ def _texts(L, key):
 def cover_preview(photo_path, style, f, kind, accent_hex, w=320, h=180):
     """步驟①封面樣式的縮圖(PIL)：用這個案件的封面照片，字的位置跟正式簡報一樣"""
     from PIL import Image, ImageDraw, ImageFont, ImageOps
+    if style == "E":
+        import marketing_deck_cover as MC
+        return MC.company_preview_land(photo_path, dict(f, tpl=f.get("tpl") or "land"), w, h)
     acc = tuple(int(accent_hex[i:i + 2], 16) for i in (0, 2, 4))
     im = None
     if photo_path:
         try:
             src = Image.open(photo_path)
             src.draft("RGB", (w * 2, h * 2))                    # JPEG 先縮小解碼，縮圖秒出
-            im = ImageOps.fit(ImageOps.exif_transpose(src).convert("RGB"), (w * 2, h * 2), Image.LANCZOS)
+            import marketing_deck_cover as MC                   # 12-18 遮擋區也畫進小樣
+            im = ImageOps.fit(MC.apply_masks(ImageOps.exif_transpose(src).convert("RGB"), photo_path), (w * 2, h * 2),
+                              Image.LANCZOS)
         except Exception:
             im = None
     W2, H2 = w * 2, h * 2
@@ -269,6 +277,9 @@ def cover_slide(M, deck, C, f, cover, ll, phones, show_agents, kind):
     style = getattr(M, "COVER_STYLE", "A")
     style = style if style in COVER_STYLES else "A"
     s = deck.new()
+    if style == "E":                                  # 12-18 公司套版(照公司橫套版)
+        import marketing_deck_cover as MC
+        return MC.company_cover_land(M, s, f, cover, phones, show_agents, deck.tmp)
     wp, hp = 2400, int(2400 * M.SH / M.SW)
     acc = C["dark_rgb"]
     im = mf._base_image(M, cover, ll, wp, hp)
@@ -276,10 +287,8 @@ def cover_slide(M, deck, C, f, cover, ll, phones, show_agents, kind):
     p = os.path.join(deck.tmp, "land_cover.jpg")
     im.save(p, quality=90)
     s.shapes.add_picture(p, 0, 0, M.REAL_W, M.REAL_H)
-    st = M.box(s, Inches(0.45), Inches(0.4), Inches(1.05), Inches(1.05), C["red"])
-    st.adjustments[0] = 0.12
-    M.text(s, Inches(0.45), Inches(0.4), Inches(1.05), Inches(1.05), f["deal"], 54, True, C["white"], PP_ALIGN.CENTER,
-           MSO_ANCHOR.MIDDLE)
+    import marketing_deck_cover as MC          # 12-18 售/租章樣式、字體、大小、位置(畫成圖片)
+    MC.put_stamp(M, s, Inches(0.45), Inches(0.4), Inches(1.05), f["deal"], deck.tmp)
     L = cover_lines(f, kind, phones, show_agents)
     col = {"w": C["white"], "ink": C["ink"], "ink2": C["ink2"], "accent": C["dark"]}
     for key, x, y, bw, bh, sz, ck, al in _LAYOUT[style]:

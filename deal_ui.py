@@ -18,6 +18,10 @@ BAD = "#C62828"
 WARN_BG = "#FFF4E5"
 WARN_FG = "#8A3B00"
 
+# 次要按鈕(上一步、取消、填寫…)：(底色, 滑過去的底色, 字色, 外框, 粗體)
+# 12-17 使用者：原本淺灰底＋一般字(#E3E8EF)跟視窗底色太像，看起來像不能按 → 改成看得出是按鈕的樣式
+GHOST = ("#DCE9FA", "#C9DCF6", "#111827", "#6B7280", True)
+
 FAMILY = "Microsoft JhengHei"
 F = (FAMILY, 14)
 FB = (FAMILY, 14, "bold")
@@ -290,10 +294,12 @@ class RoundButton(tk.Canvas):
         elif kind == "accent":
             fill, hover, fg = ACCENT, "#D9731A", "white"
         elif kind == "ghost":
-            fill, hover, fg = "#E3E8EF", "#D3DAE4", TEXT
+            fill, hover, fg = GHOST[0], GHOST[1], GHOST[2]
         else:   # chip：同色系淡底＋主色字
             fill, hover, fg = _mix(main, "#FFFFFF", 0.86), _mix(main, "#FFFFFF", 0.74), main
-        self.font = font or (FB if kind in ("primary", "accent") else F)
+        self.font = font or (FB if kind in ("primary", "accent") or (kind == "ghost" and GHOST[4]) else F)
+        if kind == "ghost" and GHOST[4] and font and "bold" not in font:
+            self.font = tuple(font) + ("bold",)
         f = tkfont.Font(font=self.font)
         px = padx if padx is not None else (24 if kind in ("primary", "accent", "ghost") else 14)
         py = pady if pady is not None else (10 if kind in ("primary", "accent", "ghost") else 5)
@@ -303,7 +309,9 @@ class RoundButton(tk.Canvas):
         h = max(f.metrics("linespace"), image.height() if image is not None else 0) + py * 2
         super().__init__(parent, width=w, height=h, bg=pbg, highlightthickness=0, cursor="hand2")
         r = radius if radius is not None else h / 2
-        self._shape = _round_rect(self, 1, 1, w - 1, h - 1, r, fill=fill, outline="")
+        self.outline = GHOST[3] if kind == "ghost" else ""
+        self._shape = _round_rect(self, 2, 2, w - 2, h - 2, r, fill=fill, outline=self.outline,
+                                  width=2 if self.outline else 1)
         if image is not None:
             self._img = image
             ix = (w - px - image.width() / 2) if image_right else (px + image.width() / 2)
@@ -326,7 +334,7 @@ class RoundButton(tk.Canvas):
             self._cmd, self._colors = self.command, (self.fill, self.hover, self.itemcget(self._text, "fill"))
         self.command = self._cmd if on else (lambda: None)
         self.fill, self.hover, fg = self._colors if on else ("#D5DAE1", "#D5DAE1", "#6B7280")
-        self.itemconfigure(self._shape, fill=self.fill)
+        self.itemconfigure(self._shape, fill=self.fill, outline=(self.outline if on else "") if self.outline else "")
         self.itemconfigure(self._text, fill=fg)
         self.configure(cursor="hand2" if on else "arrow")
 

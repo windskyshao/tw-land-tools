@@ -149,8 +149,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.6"
-BUILD_DATE = "2026-12-14"
+VERSION = "1.2.7"
+BUILD_DATE = "2026-12-18"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -12139,7 +12139,10 @@ def _cf_export_sync(way):
     ico, verb = ("📤", "送到匯出的資料夾") if way == "push" else ("📥", "從匯出的資料夾拿回來")
 
     # 12-14 使用者：按了沒有進度畫面，以為沒按到 → 背景複製＋進度視窗，主畫面不卡
-    def work(say):
+    # 12-18 使用者：複製之前先列出哪些檔案要更新，讓人判斷 → ① 背景比對 ② 列出來勾選(export_pick) ③ 只複製勾的
+    src, dst = (case["folder"], ex["path"]) if way == "push" else (ex["path"], case["folder"])
+
+    def compare_work(say):
         if way == "push":
             try:
                 import deck_refresh
@@ -12150,7 +12153,27 @@ def _cf_export_sync(way):
                 root.after(0, lambda: update_message(f"簡報 PDF 沒更新成功：{_e}"))
         say("比對兩邊的檔案，看哪些是新的…")
         push, pull = case_export.compare(case["folder"], ex["path"])
-        src, dst, rels = (case["folder"], ex["path"], push) if way == "push" else (ex["path"], case["folder"], pull)
+        return case_export.detail(src, dst, push if way == "push" else pull)
+
+    def compared(items, err):
+        if err is not None:
+            update_message(f"❌ {verb}失敗：{err}")
+            show_large_message("匯出", f"{verb}失敗：\n{err}")
+            return
+        if not items:
+            update_message(f"{ico} 兩邊已經一樣，沒有要{'送過去' if way == 'push' else '拿回來'}的新檔案")
+            _cf_refresh(force=True)
+            return
+        import export_pick
+        rels = export_pick.confirm(root, way, items, exname)
+        if not rels:
+            update_message(f"{ico} 沒有{'送過去' if way == 'push' else '拿回來'}（取消或一個都沒勾）")
+            return
+        if not deal_ui.run_bg(root, f"{ico} 正在{verb}", f"匯出的資料夾：{exname}", lambda say: work(say, rels), done,
+                              key="export_sync"):
+            update_message("📤 上一次的複製還在做，請等它做完")
+
+    def work(say, rels):
         return case_export.copy_files(src, dst, rels, on_file=lambda i, tot, r: say(f"複製 {r}", tot))
 
     def done(res, err):
@@ -12174,8 +12197,9 @@ def _cf_export_sync(way):
         _cf_refresh(force=True)
 
     import deal_ui
-    update_message(f"{ico} 正在{verb}…")
-    if not deal_ui.run_bg(root, f"{ico} 正在{verb}", f"匯出的資料夾：{exname}", work, done, key="export_sync"):
+    update_message(f"{ico} 比對兩邊的檔案…")
+    if not deal_ui.run_bg(root, f"{ico} 比對兩邊的檔案", f"匯出的資料夾：{exname}", compare_work, compared,
+                          key="export_sync"):
         update_message("📤 上一次的複製還在做，請等它做完")
 
 
@@ -13037,7 +13061,10 @@ def _deck_layouts_made(folder):
 
 
 def _ask_colleague(layouts=()):
-    """👥 分享給同事：大字選同事(店別 → 姓名，跟物件編輯器「承辦人」同一份通訊錄)。回 (姓名, 電話, [版面])；取消回 None
+    """👥 分享給同事：大字選同事(店別 → 勾同事，跟物件編輯器「承辦人」同一份通訊錄)。
+    12-17 使用者：同一份要給好幾位 → 可以勾好幾位(換店別勾過的留著)，下面「已選」可改電話、可拿掉。
+    12-17：勾兩位以上可選「做成一份，放這幾位」(mode＝"team")或每位各一份("each")。
+    回 ([(姓名, 電話), …], [版面], mode)；取消回 None。
     layouts＝這個案件做過的版面(12-09 使用者：上面加一排選哪種版面)；空的就不顯示、全部都做"""
     import tkinter as tk
     from tkinter import ttk
@@ -13060,20 +13087,19 @@ def _ask_colleague(layouts=()):
     dd.configure(bg="#F1F4F8")
     try:                         # 12-09 使用者：彈窗別白白一片 → 色帶標題
         import deal_ui as _dui
-        _dui.header(dd, "👥 分享給同事", "簡報裡你的姓名電話會換成同事的")
+        _dui.header(dd, "👥 分享給同事", "簡報裡你的姓名電話會換成同事的；可以勾好幾位，一次做好")
     except Exception:
-        pass
-    d = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#D5DCE6")
+        _dui = None
+    d = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#9AA5B4")
     d.pack(fill="both", expand=True, padx=18, pady=16)
     F = ("Microsoft JhengHei", 16)
-    tk.Label(d, text="要分享給哪位同事？", font=F, bg="white",
-             justify="left").grid(row=0, column=0, columnspan=2, padx=24, pady=(16, 8), sticky="w")
+    FS = ("Microsoft JhengHei", 13)
     lay_vars = []
     if layouts:
-        lc = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#D5DCE6")   # 放在選同事上面
+        lc = tk.Frame(dd, bg="white", highlightthickness=1, highlightbackground="#9AA5B4")   # 放在選同事上面
         lc.pack(fill="x", padx=18, pady=(16, 0), before=d)
         d.pack_configure(pady=(10, 16))
-        tk.Label(lc, text="要分享哪種版面？", font=F, bg="white").pack(anchor="w", padx=24, pady=(14, 4))
+        tk.Label(lc, text="要分享哪種版面？", font=F + ("bold",), bg="white", fg="#111827").pack(anchor="w", padx=24, pady=(14, 4))
         lf = tk.Frame(lc, bg="white")
         lf.pack(anchor="w", padx=24)
         last_lay = [t for t in (cfg.get("deck_share_layouts") or []) if t in layouts] or list(layouts)
@@ -13083,10 +13109,9 @@ def _ask_colleague(layouts=()):
             if have:
                 lay_vars.append((t, v))
             try:                 # 大勾選框(系統的太小，不好點)
-                import deal_ui as _dui
                 _dui.big_check(lf, v, enabled=have).pack(side="left", padx=(0, 6))
                 lb = tk.Label(lf, text=nm if have else f"{nm}（還沒做）", font=F, bg="white",
-                              fg="#1F2937" if have else "#9CA3AF", cursor="hand2" if have else "arrow")
+                              fg="#111827" if have else "#6B7280", cursor="hand2" if have else "arrow")
                 lb.pack(side="left", padx=(0, 22))
                 if have:
                     lb.bind("<Button-1>", lambda e, v=v: v.set(not v.get()))
@@ -13096,57 +13121,201 @@ def _ask_colleague(layouts=()):
         tk.Label(lc, text="（灰色＝這件還沒做那種版面，要的話先到行銷簡報做）", font=("Microsoft JhengHei", 12),
                  fg="#374151", bg="white").pack(anchor="w", padx=24, pady=(2, 12))
     d.option_add("*TCombobox*Listbox.font", F)
-    tk.Label(d, text="店別", font=F, bg="white").grid(row=1, column=0, padx=(24, 8), pady=6, sticky="e")
+    tk.Label(d, text="要分享給哪幾位同事？（可以勾好幾位，換店別勾過的會留著）", font=F + ("bold",), bg="white",
+             fg="#111827", justify="left", wraplength=760).pack(anchor="w", padx=24, pady=(16, 8))
+    top = tk.Frame(d, bg="white")
+    top.pack(anchor="w", padx=24)
+    tk.Label(top, text="店別", font=F, bg="white", fg="#111827").pack(side="left", padx=(0, 8))
     sv = tk.StringVar(value=last if last in stores else stores[0])
-    sc = ttk.Combobox(d, textvariable=sv, values=stores, state="readonly", font=F, width=16)
-    sc.grid(row=1, column=1, padx=(0, 24), pady=6, sticky="w")
-    tk.Label(d, text="姓名", font=F, bg="white").grid(row=2, column=0, padx=(24, 8), pady=6, sticky="e")
-    nv = tk.StringVar()
-    nc = ttk.Combobox(d, textvariable=nv, state="readonly", font=F, width=16)
-    nc.grid(row=2, column=1, padx=(0, 24), pady=6, sticky="w")
-    tk.Label(d, text="電話", font=F, bg="white").grid(row=3, column=0, padx=(24, 8), pady=6, sticky="e")
-    pv = tk.StringVar()
-    tk.Entry(d, textvariable=pv, font=F, width=17).grid(row=3, column=1, padx=(0, 24), pady=6, sticky="w")
+    sc = ttk.Combobox(top, textvariable=sv, values=stores, state="readonly", font=F, width=16)
+    sc.pack(side="left")
+
+    # 這家店的同事：三欄勾選，人多可以捲(一家店最多四十幾位)
+    # 12-17 使用者：視窗拉寬，名單要跟著多排幾欄(以「方框＋人名」為一格重排)；拉高也多看幾列
+    box = tk.Frame(d, bg="white", highlightthickness=1, highlightbackground="#9AA5B4")
+    box.pack(fill="both", expand=True, padx=24, pady=(8, 4))
+    cv = tk.Canvas(box, bg="white", highlightthickness=0, height=200, width=640)
+    sb = tk.Scrollbar(box, orient="vertical", command=cv.yview)
+    cv.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    cv.pack(side="left", fill="both", expand=True)
+    inner = tk.Frame(cv, bg="white")
+    cv.create_window((0, 0), window=inner, anchor="nw")
+    inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+    name_cells = []
+
+    def _reflow(cells, avail, padx):
+        """cells 照可用寬度排成幾欄(一格＝方框＋人名，格寬取最寬那格)"""
+        cells = [c for c in cells if c.winfo_exists()]
+        if not cells:
+            return
+        cw = max(c.winfo_reqwidth() for c in cells) + padx
+        cols = max(1, int(avail) // max(cw, 1))
+        for k, c in enumerate(cells):
+            r, col = divmod(k, cols)
+            c.grid(row=r, column=col, sticky="w", padx=(10, padx - 10), pady=3)
+    cv.bind("<Configure>", lambda e: _reflow(name_cells, e.width - 4, 24), add="+")
+
+    def _wheel(e):
+        try:
+            cv.yview_scroll(int(-e.delta / 120), "units")
+        except tk.TclError:
+            pass
+    cv.bind("<Enter>", lambda e: cv.bind_all("<MouseWheel>", _wheel))
+    cv.bind("<Leave>", lambda e: cv.unbind_all("<MouseWheel>"))
+
+    picked = {}                  # (店別, 姓名) → 電話 StringVar；照勾的順序
+    row_vars = {}                # 目前畫面上這家店每位的勾選 BooleanVar
+
+    sel_lbl = tk.Label(d, text="", font=FS + ("bold",), bg="white", fg="#111827", anchor="w", justify="left")
+    sel_lbl.pack(fill="x", padx=24, pady=(6, 0))
+    sel_box = tk.Frame(d, bg="white")
+    sel_box.pack(fill="x", padx=24, pady=(2, 12))
+    # 12-17 使用者：勾兩位以上時選「每位各一份」或「做成一份，放這幾位」(一個案子好幾位同事一起負責)
+    mode = tk.StringVar(value="team" if cfg.get("deck_share_mode") == "team" else "each")
+    MB = "#EAF2FC"               # 淡藍底、深字(12-17 使用者：別淡淡白白看不清)
+    mode_box = tk.Frame(d, bg=MB, highlightthickness=2, highlightbackground="#6F96CC")
+    tk.Label(mode_box, text="勾了好幾位，要怎麼做？", font=F + ("bold",), bg=MB, fg="#0D47A1").pack(
+        anchor="w", padx=14, pady=(10, 4))
+    mode_rows = []
+    for val, txt in (("each", "每位各一份（每份只放他一個人的姓名電話）"),
+                     ("team", "做成一份，放這幾位（照勾的順序，最多 3 位）")):
+        # 12-17 使用者：選中的那個要明顯 → 一個選項一整條，選中的換深一點的底色＋粗框
+        rw = tk.Frame(mode_box, bg="white", highlightthickness=2, highlightbackground="#C9D3E0", cursor="hand2")
+        rw.pack(fill="x", padx=14, pady=(0, 12 if val == "team" else 6))
+        try:                     # 大圓圈(系統的圓點太小看不到)
+            rb = _dui.big_radio(rw, mode, val)
+        except Exception:
+            rb = tk.Radiobutton(rw, value=val, variable=mode, bg="white", activebackground="white")
+        rb.pack(side="left", padx=(10, 8), pady=8)
+        lb = tk.Label(rw, text=txt, font=FS + ("bold",), bg="white", fg="#111827", cursor="hand2")
+        lb.pack(side="left", pady=8)
+        for w_ in (rw, lb):
+            w_.bind("<Button-1>", lambda e, v=val: mode.set(v))
+        mode_rows.append((val, rw, rb, lb))
+
+    def paint_mode(*_a):
+        for val, rw, rb, lb in mode_rows:
+            on = mode.get() == val
+            bg = "#FFE9B3" if on else "white"          # 選中＝暖黃底＋橘粗框
+            rw.configure(bg=bg, highlightbackground="#E08A00" if on else "#C9D3E0",
+                         highlightthickness=3 if on else 2)
+            lb.configure(bg=bg, fg="#7A3E00" if on else "#374151")
+            try:
+                rb.configure(bg=bg)
+                rb._draw()
+            except Exception:
+                pass
+    mode.trace_add("write", paint_mode)
+    paint_mode()
+
+    def draw_selected():
+        for w in sel_box.winfo_children():
+            w.destroy()
+        if len(picked) >= 2:
+            mode_box.pack(fill="x", padx=24, pady=(0, 12), after=sel_box)
+        else:
+            mode_box.pack_forget()
+        if not picked:
+            sel_lbl.config(text="還沒勾任何人")
+            return
+        sel_lbl.config(text=f"已選 {len(picked)} 位（電話可以改；按 ✕ 拿掉）：")
+        cells = []
+        for i, ((st, nm), pv) in enumerate(picked.items()):
+            cell = tk.Frame(sel_box, bg="white")
+            cells.append(cell)
+            tk.Label(cell, text=nm, font=FS, bg="white", fg="#111827", width=6, anchor="w").pack(side="left")
+            tk.Entry(cell, textvariable=pv, font=FS, width=12, relief="solid", bd=1, fg="#111827").pack(
+                side="left", padx=(4, 4), ipady=2)
+            if not pv.get().strip():
+                tk.Label(cell, text="沒電話", font=("Microsoft JhengHei", 11), fg="#C62828", bg="white").pack(side="left")
+            x = tk.Label(cell, text="✕", font=FS, fg="#C62828", bg="white", cursor="hand2")
+            x.pack(side="left", padx=(2, 0))
+            x.bind("<Button-1>", lambda e, k=(st, nm): unpick(k))
+        sel_box.update_idletasks()
+        _reflow(cells, max(sel_box.winfo_width(), 400), 28)
+    sel_box.bind("<Configure>", lambda e: _reflow(list(sel_box.winfo_children()), e.width, 28), add="+")
+
+    def unpick(k):
+        picked.pop(k, None)
+        if k[0] == sv.get() and k[1] in row_vars:
+            row_vars[k[1]].set(False)
+        draw_selected()
+
+    def toggle(st, c, v):
+        k = (st, c["name"])
+        if v.get():
+            picked.setdefault(k, tk.StringVar(value=c.get("phone", "") or ""))
+        else:
+            picked.pop(k, None)
+        draw_selected()
 
     def fill_names(_=None):
-        names = [c["name"] for c in by.get(sv.get(), [])]
-        nc["values"] = names
-        nv.set(names[0] if names else "")
-        fill_phone()
-
-    def fill_phone(_=None):
-        c = next((c for c in by.get(sv.get(), []) if c["name"] == nv.get()), None)
-        pv.set((c or {}).get("phone", ""))
+        for w in inner.winfo_children():
+            w.destroy()
+        row_vars.clear()
+        name_cells.clear()
+        st = sv.get()
+        for i, c in enumerate(by.get(st, [])):
+            v = tk.BooleanVar(value=(st, c["name"]) in picked)
+            row_vars[c["name"]] = v
+            cell = tk.Frame(inner, bg="white")
+            name_cells.append(cell)
+            cmd = (lambda st=st, c=c, v=v: toggle(st, c, v))
+            try:
+                _dui.big_check(cell, v).pack(side="left", padx=(0, 6))
+                v.trace_add("write", lambda *_a, cmd=cmd: cmd())
+            except Exception:
+                tk.Checkbutton(cell, variable=v, bg="white", activebackground="white", command=cmd).pack(side="left")
+            lb = tk.Label(cell, text=c["name"], font=F, bg="white", fg="#111827", cursor="hand2", width=6, anchor="w")
+            lb.pack(side="left")
+            lb.bind("<Button-1>", lambda e, v=v: v.set(not v.get()))
+        inner.update_idletasks()
+        _reflow(name_cells, max(cv.winfo_width(), 640) - 4, 24)
+        cv.yview_moveto(0)
     sc.bind("<<ComboboxSelected>>", fill_names)
-    nc.bind("<<ComboboxSelected>>", fill_phone)
     fill_names()
+    draw_selected()
 
     def ok(_=None):
-        if not nv.get().strip():
+        if not picked:
+            show_large_message("分享給同事", "請至少勾一位同事。")
             return
         lays = [t for t, v in lay_vars if v.get()]
         if lay_vars and not lays:
             show_large_message("分享給同事", "請至少勾一種版面。")
             return
-        res[0] = (nv.get().strip(), pv.get().strip(), lays)
+        md = mode.get() if len(picked) >= 2 else "each"
+        if md == "team" and len(picked) > 3:
+            show_large_message("分享給同事", f"一份簡報最多放 3 位（版面只排得下 3 位），現在勾了 {len(picked)} 位。\n"
+                                         "請拿掉幾位，或改選「每位各一份」。")
+            return
+        res[0] = ([(nm, pv.get().strip()) for (st, nm), pv in picked.items()], lays, md)
         try:
             c2 = load_config() or {}
             c2["deck_share_last_store"] = sv.get()
+            if len(picked) >= 2:
+                c2["deck_share_mode"] = md
             if lay_vars:
                 c2["deck_share_layouts"] = lays
             save_config(c2, show_message=False)
         except Exception:
             pass
+        cv.unbind_all("<MouseWheel>")
+        dd.destroy()
+
+    def cancel(_=None):
+        cv.unbind_all("<MouseWheel>")
         dd.destroy()
     bf = tk.Frame(dd, bg="#F1F4F8")
     bf.pack(pady=(0, 16))
-    tk.Button(bf, text="做給他", font=F, bg="#4CAF50", fg="white", width=8, relief="flat", cursor="hand2",
+    tk.Button(bf, text="做給他們", font=F, bg="#4CAF50", fg="white", width=8, relief="flat", cursor="hand2",
               command=ok).pack(side="left", padx=10)
     tk.Button(bf, text="取消", font=F, bg="#9E9E9E", fg="white", width=8, relief="flat", cursor="hand2",
-              command=dd.destroy).pack(side="left", padx=10)
-    tk.Frame(d, bg="white", height=14).grid(row=7, column=0)
+              command=cancel).pack(side="left", padx=10)
     dd.bind("<Return>", ok)
-    dd.bind("<Escape>", lambda _=None: dd.destroy())
+    dd.bind("<Escape>", cancel)
+    dd.protocol("WM_DELETE_WINDOW", cancel)
     dd.update_idletasks()
     _place_left_of_main(dd)
     dd.grab_set()
@@ -13157,9 +13326,33 @@ def _ask_colleague(layouts=()):
 _deck_share_busy = [False]
 
 
+def _share_summary(results):
+    """做好好幾位的總結文字 → (訊息, 做成的 [(姓名, 資料夾)])；results＝[{name, dir, warns, fail}]"""
+    ok = [(r["name"], r["dir"]) for r in results if r.get("dir")]
+    bad = [r for r in results if not r.get("dir") and not r.get("skipped")]
+    lines = []
+    if ok:
+        cnt = f"（{len(ok)} 位）" if len(ok) > 1 else ""      # 12-17 一份放好幾位＝只有一份，不寫「1 位」
+        lines.append(f"給 {'、'.join(n for n, _ in ok)} 的行銷簡報做好了{cnt}，每位一個資料夾：")
+        lines.append("PPT、PDF、每頁圖片都在裡面，用 LINE 傳 PDF（或圖片）給他們就可以了。")
+    for r in results:
+        for w in r.get("warns") or []:
+            lines.append(f"⚠ {r['name']}：{w}")
+    if bad:
+        lines.append("")
+        lines.append(f"沒做成 {len(bad)} 位：")
+        for r in bad:
+            lines.append(f"❌ {r['name']}：{(r.get('fail') or '沒做成').splitlines()[0]}")
+    skipped = [r["name"] for r in results if r.get("skipped")]
+    if skipped:
+        lines.append(f"（第一位就沒做成，通常是簡報本身的問題，{'、'.join(skipped)} 先不做；處理好再按一次）")
+    return "\n".join(lines), ok
+
+
 def _cf_deck_share():
     """👥 行銷簡報分享給同事(2026-12-02)：選同事 → deck_share.py 複製個人版、把姓名電話換成同事的，
-    存 7.行銷簡報\\分享給同事\\<姓名>\\(PPT、PDF、每頁圖)，做好打開那個資料夾"""
+    存 7.行銷簡報\\分享給同事\\<姓名>\\(PPT、PDF、每頁圖)，做好打開那個資料夾。
+    12-17：可以勾好幾位 → 一位一位接著做(PowerPoint 同時轉好幾份容易卡)，最後一個總結視窗"""
     import subprocess
     import threading
     case = _cf_case()
@@ -13169,24 +13362,26 @@ def _cf_deck_share():
     if _deck_share_busy[0]:
         update_message("👥 上一份還在做，請稍等…")
         return
-    who = _ask_colleague(_deck_layouts_made(case["folder"]))
-    if not who:
+    ans = _ask_colleague(_deck_layouts_made(case["folder"]))
+    if not ans:
         return
+    people, lays, mode = ans
+    if mode == "team" and len(people) > 1:      # 12-17：一份簡報放這幾位 → 只跑一次，把幾位一起給 deck_share
+        people = [("、".join(p[0] for p in people), people)]
     import case_attach as CA
     from base_dir_helper import get_base_dir
     exe_dir, internal, py, env = CA._paths()
-    args = [py, "-u", os.path.join(internal, "deck_share.py"), case["folder"], "--name", who[0], "--phone", who[1],
-            "--base-dir", get_base_dir()]
-    if len(who) > 2 and who[2]:
-        args += ["--layouts", ",".join(who[2])]      # 12-09：只做勾選的版面
-    update_message(f"👥 做一份給 {who[0]} 的行銷簡報（換姓名電話、轉 PDF 和每頁圖，約半分鐘）…")
+    n = len(people)
+    names = "、".join(p[0] for p in people)
+    update_message(f"👥 做給 {names} 的行銷簡報（換姓名電話、轉 PDF 和每頁圖，每位約半分鐘）…")
     _deck_share_busy[0] = True
     prog = {"w": None}               # 12-09 使用者：製作中要有好看一點的進度彈窗
     try:
         import deal_ui as _dui
-        prog["w"] = _dui.Progress(root, "👥 分享給同事製作中", f"做一份給 {who[0]} 的行銷簡報（約半分鐘）",
+        prog["w"] = _dui.Progress(root, "👥 分享給同事製作中",
+                                  f"做給 {names} 的行銷簡報（{n} 位，約 {max(1, n // 2)} 分鐘）" if n > 1
+                                  else f"做一份給 {names} 的行銷簡報（約半分鐘）",
                                   foot="做好會打開資料夾，這個視窗也會自己關掉")
-        prog["w"].step(f"把簡報裡的姓名電話換成 {who[0]}")
     except Exception:
         prog["w"] = None
 
@@ -13199,55 +13394,98 @@ def _cf_deck_share():
             prog["w"].close()
             prog["w"] = None
 
-    def done(out_dir, warns):
+    def done(results):
         p_close()
-        try:
-            os.startfile(out_dir)
-        except Exception:
-            pass
-        warn = "\n".join("⚠ " + m for m in warns)
-        # 12-09 使用者：加一顆「打開資料夾」(資料夾視窗被蓋住、或關掉了還要再找)
-        while _big_dialog("分享給同事",
-                          f"給 {who[0]} 的行銷簡報做好了，資料夾已經打開：\n\n"
-                          "PPT、PDF、每頁圖片都在裡面，\n用 LINE 傳 PDF（或圖片）給他就可以了。"
-                          + (f"\n\n{warn}" if warn else ""),
-                          [(f"📂 打開 {who[0]} 的資料夾", "#1565C0", "open"), ("確定", "#4CAF50", None)],
-                          enter=None, escape=None) == "open":
+        msg, ok = _share_summary(results)
+        if not ok:
+            # 只有一位(或第一位就失敗)：整段原因照原樣給(第二行常是「請先按…」)
+            first = results[0] if results else {}
+            sk = [r["name"] for r in results if r.get("skipped")]
+            show_large_message("分享給同事", (first.get("fail") or msg)
+                               + (f"\n\n（{'、'.join(sk)} 先不做，處理好再按一次）" if sk else ""))
+            return
+        if len(ok) == 1:
+            nm, out_dir = ok[0]
             try:
                 os.startfile(out_dir)
+            except Exception:
+                pass
+            msg = msg.replace("每位一個資料夾：", "資料夾已經打開：")
+            if "、" not in nm:                  # 一份放好幾位(12-17)名字有「、」，還是「給他們」
+                msg = msg.replace("給他們", "給他")
+            btns = [(f"📂 打開 {nm} 的資料夾", "#1565C0", "open")]
+            dirs = {"open": out_dir}
+        else:
+            parent = os.path.dirname(ok[0][1])
+            try:
+                os.startfile(parent)
+            except Exception:
+                pass
+            msg = msg.replace("每位一個資料夾：", "每位一個資料夾，上一層已經打開：")
+            btns = [(f"📂 {nm}", "#1565C0", f"o{i}") for i, (nm, _) in enumerate(ok)]
+            btns.append(("📂 全部（分享給同事）", "#0D47A1", "all"))
+            dirs = {f"o{i}": dd for i, (_, dd) in enumerate(ok)}
+            dirs["all"] = parent
+        # 12-09 使用者：加一顆「打開資料夾」(資料夾視窗被蓋住、或關掉了還要再找)
+        while True:
+            pick = _big_dialog("分享給同事", msg, btns + [("確定", "#4CAF50", None)], enter=None, escape=None)
+            if not pick:
+                break
+            try:
+                os.startfile(dirs[pick])
             except Exception as e:
                 update_message(f"❌ 打不開資料夾：{e}")
 
-    def work():
-        out_dir = None
-        warns = []
+    def run_one(i, who):
+        name, phone = who
+        team = phone if isinstance(phone, list) else [(name, phone)]     # 一份放好幾位：phone 位置放的是名單
+        args = [py, "-u", os.path.join(internal, "deck_share.py"), case["folder"]]
+        for nm_, ph_ in team:
+            args += ["--name", nm_, "--phone", ph_]
+        args += ["--base-dir", get_base_dir()]
+        if lays:
+            args += ["--layouts", ",".join(lays)]      # 12-09：只做勾選的版面
+        tag = f"第 {i + 1}/{n} 位：{name}" if n > 1 else name
+        root.after(0, lambda: p_step(f"{tag}：把簡報裡的姓名電話換成 {name}"))
+        r = {"name": name, "dir": None, "warns": [], "fail": ""}
         try:
             p = subprocess.Popen(args, cwd=internal, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             for b in iter(p.stdout.readline, b""):
                 t = b.decode("utf-8", "replace").strip().replace(" ⏎ ", "\n")   # fb_post/deck_share 多行訊息
                 if t.startswith("DIR:"):
-                    out_dir = t[4:]
+                    r["dir"] = t[4:]
                 elif t.startswith("WARN:"):
-                    warns.append(t[5:])
-                    root.after(0, lambda m=t[5:]: update_message("⚠ " + m))
+                    r["warns"].append(t[5:])
+                    root.after(0, lambda m=t[5:]: update_message(f"⚠ {name}：" + m))
                 elif t.startswith("FAIL:"):
-                    root.after(0, lambda m=t[5:]: (p_close(), update_message("❌ " + m.splitlines()[0]),
-                                                   show_large_message("分享給同事", m)))
+                    r["fail"] = (r["fail"] + "\n" if r["fail"] else "") + t[5:]
+                    root.after(0, lambda m=t[5:]: update_message(f"❌ {name}：" + m.splitlines()[0]))
                 elif t.startswith("OK:"):
                     root.after(0, lambda m=t[3:]: update_message("✅ " + m))
                 elif t:
                     root.after(0, lambda m=t: update_message("👥 " + m))
                     if t.startswith("已把 "):
-                        root.after(0, lambda: p_step("轉成 PDF 和每頁圖片（要等一下）"))
+                        root.after(0, lambda: p_step(f"{tag}：轉成 PDF 和每頁圖片（要等一下）"))
             p.wait(timeout=600)
         except Exception as e:
-            root.after(0, lambda: update_message(f"❌ 分享給同事失敗：{e}"))
+            r["fail"] = r["fail"] or f"分享給同事失敗：{e}"
+            root.after(0, lambda: update_message(f"❌ {name}：分享給同事失敗：{e}"))
+        return r
+
+    def work():
+        results = []
+        try:
+            for i, who in enumerate(people):
+                r = run_one(i, who)
+                results.append(r)
+                if i == 0 and not r["dir"] and n > 1:     # 第一位就失敗＝簡報本身的問題(沒個人版、沒承辦人…)，後面不用試
+                    results += [{"name": w[0], "dir": None, "warns": [], "fail": "先不做", "skipped": True}
+                                for w in people[1:]]
+                    break
         finally:
             _deck_share_busy[0] = False
-            root.after(0, lambda: out_dir or p_close())     # 沒做成(失敗、找不到檔)也要關掉進度視窗
-        if out_dir:
-            root.after(0, lambda: (done(out_dir, warns), _cf_refresh()))
+            root.after(0, lambda: (done(results), _cf_refresh()))
     threading.Thread(target=work, daemon=True).start()
 
 
