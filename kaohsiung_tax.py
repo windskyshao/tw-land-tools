@@ -92,6 +92,142 @@ from selenium.webdriver.chrome.options import Options
 from webdriver_helper import create_chrome_driver, verify_and_fix_chrome_window
 from base_dir_helper import get_data_json_path, BASE_DIR, get_work_folder
 
+
+# ===== 12-18 地段罕見字比對＋背景不問人＋連續空白自動停 =====
+# hinet.py、qpt_hinet.py、kaohsiung_tax.py、urbangis.py、nlma.py 五支放同一段，改一支要五支一起改
+# （tests/test_rare_section_1218.py 會檢查五支一模一樣）。照阿生地圖 12-18 epaper 的改法(landmap 8ae6976/66a4fde)。
+# 起因：廍後段某筆，政府選單把「廍」吞掉顯示成「後段」→比對不到→停下來問地段，背景執行一直讀到空白→無限重複，紀錄檔寫到 36GB。
+#   ① 全台 212 段含 57 種 Big5 沒有的字，政府選單可能顯示成 造字(PUA)/問號/方框/整個吃掉/換成標準字(脚→腳)→都要認；
+#      唯一命中才選，撞名寧可不選。
+#   ② 背景執行(LAND_HEADLESS=1：網頁版案件附件、桌面版連續模式不顯示瀏覽器)沒人能選 → 印「FAIL:」直接停，不問。
+#      桌面版平常是用管線把使用者打的字送進來(沒有終端機)，所以「有沒有終端機」不能拿來判斷背景。
+#   ③ 總保險：沒有終端機時，連續 20 次「一下就回來的空白/沒有輸入」= 沒人在回答、卡在詢問迴圈 → 自動停。
+#      網頁版/連續模式要停 12 秒以上才送答案、人打字也不會一秒內連按 20 次，回答順序不受影響。
+_RARE_SEC_CHARS = set("廍磘舘槺売裡壠脚塩犂厦磱拕坔礱")
+_SEC_VARIANT = {"脚": "腳", "犂": "犁", "舘": "館", "塩": "鹽", "坂": "阪", "菓": "果", "双": "雙", "猪": "豬", "笋": "筍",
+                "壠": "壟", "厦": "廈", "厨": "廚", "躭": "耽", "坟": "墳", "売": "賣", "脇": "脅", "尫": "尪", "葱": "蔥",
+                "鷄": "雞", "叁": "參", "蔴": "麻", "垻": "壩", "宝": "寶", "峯": "峰", "鐤": "鼎", "羗": "羌", "响": "響",
+                "堺": "界", "胆": "膽"}
+_SEC_WILD_CLS = "[-?？□◇◆�〓\ue000-\uf8ff\U000f0000-\U0010fffd]"   # 選單那邊的佔位字：問號/方框/造字(PUA)
+
+
+def _sec_wild(c):
+    o = ord(c)
+    return 0xE000 <= o <= 0xF8FF or 0xF0000 <= o <= 0x10FFFD or c in "□◇◆�?？〓"
+
+
+def _sec_nonbig5(c):
+    if c in _RARE_SEC_CHARS:
+        return True
+    try:
+        c.encode("cp950")
+        return False
+    except Exception:
+        return True
+
+
+def _sec_canon(s):
+    return "".join(_SEC_VARIANT.get(c, c) for c in (s or "").strip())
+
+
+def _sec_rare_match(target, texts):
+    """地段名罕見字比對。target=要找的段名(data.json 的正確字)，texts=政府選單上的字。
+    Big5 沒有的字可對到 造字/問號/方框 或「被吃掉」；其他字也允許選單那邊是造字/問號；脚↔腳 這類異體先統一。
+    只有唯一命中才回 index，否則 None(寧可不選)。"""
+    import re as _re
+    t = _sec_canon(target)
+    if not t:
+        return None
+    pat = ""
+    for c in (target or "").strip():   # 依原字判斷：原字不在 Big5(即使有標準寫法)就可能被吃掉
+        if _sec_wild(c):               # 要找的段名本身就是造字/問號 → 任何一個字都可以
+            pat += "."
+            continue
+        alt = _re.escape(_SEC_VARIANT.get(c, c))
+        pat += ("(?:%s|%s)?" if _sec_nonbig5(c) else "(?:%s|%s)") % (alt, _SEC_WILD_CLS)
+    rx = _re.compile(pat)
+    canon = [_sec_canon(o) for o in texts]
+    hits = [i for i, o in enumerate(canon) if o and rx.fullmatch(o)]
+    exact = [i for i in hits if canon[i] == t]
+    if len(exact) == 1:
+        return exact[0]
+    if len(hits) == 1:
+        return hits[0]
+    same_len = [i for i in hits if len(canon[i]) == len(t)]   # 造字/問號佔位(長度不變)優先於「字被吃掉」(茄苳脚段 vs 茄苳段)
+    return same_len[0] if len(same_len) == 1 else None
+
+
+def _sec_headless():
+    import os as _os
+    return _os.environ.get("LAND_HEADLESS") == "1"
+
+
+def _sec_no_pick(section):
+    """地段比對不到、要請人手選之前先問這個：背景執行(沒人能選)→印 FAIL: 後回 True(呼叫端直接放棄這筆，不准問)。"""
+    if not _sec_headless():
+        return False
+    print("FAIL: 地段『%s』在政府選單裡找不到（可能是罕見字），背景執行沒人能手選，這筆已停止" % section, flush=True)
+    return True
+
+
+def _ask_section_index(section):
+    """請人輸入地段編號(回傳打的數字)。背景執行或沒有輸入(EOF)→報錯結束，絕不無限迴圈。"""
+    if _sec_no_pick(section):
+        raise RuntimeError("背景執行無法手選地段『%s』" % section)
+    try:
+        return int(input())
+    except EOFError:
+        raise RuntimeError("地段『%s』需要手選，但沒有人輸入，已停止" % section)
+
+
+def _sec_input_guard(blank, t0):
+    """總保險計數：『一下就回來(1 秒內)的空白或沒有輸入』連續 20 次 → 停。有人回答(非空白或等很久)就歸零。"""
+    import time as _t
+    if blank and _t.monotonic() - t0 < 1.0:
+        _sec_input_guard.n += 1
+    else:
+        _sec_input_guard.n = 0
+    if _sec_input_guard.n >= 20:
+        print("FAIL: 程式一直在等人輸入但沒有人回答（連續 20 次空白），已自動停止", flush=True)
+        if _sec_input_guard.tripped:   # 第一次的 SystemExit 被某個 except 吃掉又回來問 → 直接結束程式
+            import os as _os
+            _os._exit(3)
+        _sec_input_guard.tripped = True
+        raise SystemExit(3)
+
+
+_sec_input_guard.n = 0
+_sec_input_guard.tripped = False
+
+
+def _sec_guarded_input(read):
+    """包住原本的 input：有終端機(手動在命令列跑)照舊；沒有時(管線/背景)讀完交給總保險計數。
+    EOFError 照原樣丟出(有些地方靠它走預設值)，只是也要算一次。"""
+    import sys as _sys
+    import time as _t
+    try:
+        tty = bool(_sys.stdin) and _sys.stdin.isatty()
+    except Exception:
+        tty = False
+    if tty:
+        return read()
+    t0 = _t.monotonic()
+    try:
+        v = read()
+    except EOFError:
+        _sec_input_guard(True, t0)
+        raise
+    _sec_input_guard(not str(v).strip(), t0)
+    return v
+# ===== 12-18 地段罕見字比對 結束 =====
+
+
+import builtins as _builtins
+_orig_input = _builtins.input
+def _guarded_input(prompt=''):   # ★12-18 總保險：沒終端機時連續空白自動停(見上面說明)
+    return _sec_guarded_input(lambda: _orig_input(prompt))
+_builtins.input = _guarded_input
+
 # 🔥 自動偵測 DPI 縮放比例
 def get_dpi_scale():
     """偵測系統 DPI 縮放比例"""
@@ -628,32 +764,9 @@ def _disp_rare(x):
 
 
 def _match_section_with_rare_char(target, options, quiet=False):
-    """把任一邊的造字/問號/方框當成『任意一個字』，其餘字元必須完全相同且總長度相同。
-    只有『唯一命中』才自動選（多筆命中寧可讓使用者選，避免「磚子磘段」誤選成「一小段」）。
-    回傳命中的 index，沒有或多筆則回傳 None。"""
-    target = (target or '').strip()
-    if not target:
-        return None
-    hits = []
-    for idx, opt in enumerate(options):
-        o = (opt or '').strip()
-        if not o or len(o) != len(target):
-            continue
-        ok = True
-        for a, b in zip(target, o):
-            if a == b:
-                continue
-            if _is_rare_placeholder_char(a) or _is_rare_placeholder_char(b):
-                continue
-            ok = False
-            break
-        if ok:
-            hits.append(idx)
-    if len(hits) == 1:
-        return hits[0]
-    if len(hits) > 1 and not quiet:
-        print(f"[造字比對] 有 {len(hits)} 個選項都符合，為避免選錯段，改由您手動選擇")
-    return None
+    """地政造字/罕見字段名比對(名字和參數不變)。12-18 起改用 _sec_rare_match：
+    除了造字/問號/方框當萬用字元，也認「字被選單吃掉」(廍後段→後段)和 脚→腳 這類標準字；唯一命中才選。"""
+    return _sec_rare_match(target, options)
 
 
 # ========= DOM：選行政區 + 段小段（修正版） =========
@@ -843,6 +956,8 @@ def select_district_and_section_with_memory(driver, district_text: str, section_
                 break
     
     # 5) 如果自動匹配失敗，讓使用者手動選擇
+    if not chosen and _sec_no_pick(section_hint):   # ★12-18 背景(連續模式)沒人能手選→這筆跳過，不進詢問迴圈
+        return False
     if not chosen:
         print("\n" + "=" * 50)
         print("警告: 自動匹配失敗 - 請手動選擇")
