@@ -149,8 +149,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.8"
-BUILD_DATE = "2026-12-19"
+VERSION = "1.2.9"
+BUILD_DATE = "2026-12-21"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -8827,6 +8827,27 @@ def _intake_remember(case_dir, answer):
         update_message(f"[提醒] 記住謄本回答失敗：{e}")
 
 
+def _own_trans_skip(case_dir):
+    """12-21 使用者：選自有謄本(手上的謄本 PDF)→ 第 2 步「調閱謄本」(電子／電傳)就略過，不要再帶去調。
+    記在 case_stage.json：skip 加 trans、intake=import(第 2 步按鈕不再問「手上有了嗎」)。清單裡點那一步還是可以去調"""
+    try:
+        p = os.path.join(case_dir, "4.其他相關", "case_stage.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        sk = list(d.get("skip") or [])
+        if "trans" not in sk:
+            sk.append("trans")
+        d["skip"], d["intake"] = sk, "import"
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception as e:
+        update_message(f"[提醒] 記住「用自己的謄本」失敗：{e}")
+
+
 def _intake_answer(case_dir):
     try:
         with open(os.path.join(case_dir, "4.其他相關", "case_stage.json"), encoding="utf-8") as f:
@@ -8960,6 +8981,7 @@ def _intake_import(dl, case_dir, name, targets):
                 [("📥 去調缺的", "#55B092"), ("先不用，用現有的轉資料", "#1976D2")]) == 0:
             _intake_fetch("缺：" + "、".join(t["label"] for t in missing))
             return
+    _own_trans_skip(case_dir)                   # 12-21 用手上的謄本，不去調 → 第 2 步略過
     tools = [info_of[p].get("tool") for p in keep if info_of.get(p, {}).get("tool")]
     kind = max(set(tools), key=tools.count) if tools else None
     _struct_with_tax = True
@@ -11354,6 +11376,13 @@ def _solo_make_current(data_json, trans):
     global selected_json_path, json_dir
     if not _load_case_data_json(data_json, show_dialog=False):
         return False
+    # 12-21 使用者：用謄本剛建好的案件，正在勾所有權人，卻跳「歡迎回來！上次做到第 2 步」。
+    #   這件是現在正在做的(建案時結構化、土增稅已經打勾，「只有第 1 步打勾才算新案件」擋不到)，
+    #   每 2.5 秒的 _cf_tick 看到換了案件就當成「回來」→ 先記成已經說過，不跳歡迎回來
+    try:
+        _cfw["remind_said"] = _current_case_folder()[0]
+    except Exception:
+        pass
     selected_json_path, json_dir = trans, os.path.dirname(trans)
     try:
         cfg = load_config() or {}
@@ -11509,6 +11538,8 @@ def _solo_struct_build(st):
         show_large_message("建資料夾失敗", f"轉好了，但建案件資料夾失敗：\n{e}\n\n轉好的資料在：\n{js}")
         return
     shutil.rmtree(staging, ignore_errors=True)
+    if not st.get("origin"):                    # 自己手上的謄本(不是程式調到「下載的謄本」的)→ 第 2 步調謄本略過
+        _own_trans_skip(case_dir)
     update_message(f"✅ 謄本結構化完成：{name}（謄本 → 0.謄本，資料 → 4.其他相關）")
     if st.get("origin"):
         n_moved = _solo_origin_cleanup(st, tdir)
@@ -11568,6 +11599,11 @@ def _solo_struct_build(st):
         if tax:
             root.after(300, lambda: solo_tax(tax))
             return
+        if not bld_only and _cfw.get("on"):
+            # 12-21 使用者：結構化結束 → 自動判斷下一步，不再跳「謄本結構化完成」選單：
+            #   土增稅結構化時已經順便算了 → 附件；還沒算 → 附件清單最上面「財政部土增稅」勾著，跟附件一起算
+            _solo_go_next(tax_pdf)
+            return
         while True:
             if bld_only:
                 first = (bld_label, "#E6C547")
@@ -11607,12 +11643,22 @@ def _solo_struct_build(st):
         if "資料夾" in label:
             os.startfile(case_dir)
             continue
-        if _solo_make_current(dj, trans) and label == second:
-            if bld_only:
-                _bld_next()
-            else:
-                root.after(300, lambda: solo_tax(tax or "fin"))
+        if _solo_make_current(dj, trans):
+            if label == second:
+                if bld_only:
+                    _bld_next()
+                else:
+                    root.after(300, lambda: solo_tax(tax or "fin"))
+            elif not bld_only and _cfw.get("on"):    # 「切到這件」：一樣自動帶到下一步
+                _solo_go_next(tax_pdf)
         return
+
+
+def _solo_go_next(tax_pdf):
+    """自有謄本結構化完、切成目前案件 → 下一步：附件(土增稅算過就說一聲；沒算附件清單會一起算)"""
+    update_message("💰 土增稅：結構化時已經算好了（1.基本資料）" if tax_pdf else
+                   "💰 土增稅還沒算：附件清單最上面「財政部土增稅」勾著，會跟附件一起算")
+    root.after(1000, _cf_next_after_struct)
 
 
 def solo_tax(kind="fin"):
@@ -12271,6 +12317,12 @@ def _cf_next_after_struct():
             "請先看一下清單：用不到的就把勾拿掉（例如沒有建物、門牌，就不用查使用執照）。")
     if skip:
         text += "\nⓘ 程式判斷可以不用：" + "；".join(skip)
+    # 12-21 使用者：結構化完要判斷土增稅算了沒 → 提醒裡說清楚(算過＝不用再勾；沒算＝最上面財政部土增稅會一起算)
+    import glob as _g
+    if _g.glob(os.path.join(case["folder"], "1.基本資料", "01_土地增值稅_*")):
+        text += "\n✓ 土增稅已經算好了（1.基本資料），不用再算。"
+    else:
+        text += "\n💰 土增稅還沒算：清單最上面的「財政部土增稅」勾著，會跟附件一起算。"
     update_message(f"👉 下一步：附件查詢（還沒查 {len(miss)} 項）。已打開附件清單，看好要查哪些再按「開始」。")
     _cf_open_attach(lambda w: getattr(w, "_intro", None) and w._intro(text))
 
@@ -13856,6 +13908,13 @@ def _start_tool(key):
     11-17：開始面板一關，功能提示(最上層)同時跳出來蓋住「要轉哪一種謄本？」→ 工具的對話框問完前先擋住提示"""
     _cfw["tips_hold"] = True
     _cfw["from_start"] = True           # 12-08 工具裡按取消 → 回開始面板(不然面板不見了、主程式沒反應)
+    # 12-21 使用者：選「我手上已經有謄本」→ 結構化程式還在開，就跳上一件的「歡迎回來！第 2 步 ▶ 電子謄本」。
+    #   面板關掉後 _cf_start_done 會把上一件當成要接著做的 → 選工具不是回到上一件：記成已經說過、開始面板這輪算選好了
+    _cfw["started"] = True
+    try:
+        _cfw["remind_said"] = _current_case_folder()[0]
+    except Exception:
+        pass
     try:
         _cf_blank_off()
         _cf_refresh(force=True)

@@ -1298,11 +1298,22 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     total_lbl.pack(side=tk.RIGHT)
 
     run_box = [None]
+    merge_box = [None]
 
     def refresh_run():
         """「開始」：執行中或沒勾任何項目時變灰"""
         if run_box[0] is not None:
             run_box[0].set_enabled(not runner_box[0] and any(r["var"].get() for r in rows.values()))
+        # 12-21 使用者：附件開始查了，「合併列印」還在(按了只會說還在抓)→ 查的時候藏起來，查完(或停止)才出現
+        mb = merge_box[0]
+        if mb is not None:
+            try:
+                if runner_box[0]:
+                    mb.pack_forget()
+                elif not mb.winfo_manager():
+                    mb.pack(side=tk.LEFT)
+            except tk.TclError:
+                pass
 
     def upd_total():
         ks = [k for k, r in rows.items() if r["var"].get() and applicable(r["item"], case["city"])]
@@ -1499,7 +1510,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         if mini[0] or sec < 45 or show_var.get():      # 很快就好、已縮小、要看瀏覽器的 → 不問
             return
         if auto_var.get():
-            win.after(600, lambda: minimize(auto=True))
+            win.after(600, lambda: (minimize(auto=True), auto_note()))
             return
         box = tk.Frame(ask_box, bg="#FFF4C2", highlightthickness=1, highlightbackground="#E0B300", padx=12, pady=8)
         box.pack(fill=tk.X, pady=(8, 0))
@@ -1517,9 +1528,32 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
 
         def always():
             auto_var.set(True)
-            say("[連續模式] 好，以後按「開始」就直接縮小（要改回來：把附件清單上面「按「開始」後自動縮小」的勾拿掉）")
+            say("[連續模式] 好，以後按「開始」就直接縮小（要改回來：叫回附件清單，下面黃色那格按「不要自動縮小」）")
             minimize()
+            auto_note()
         ui.button(row, "以後都直接縮小", always, "ghost").pack(side=tk.LEFT, padx=(10, 0))
+
+    def auto_note():
+        """12-21 使用者：按了「以後都直接縮小」，之後要去哪裡改回來？
+        → 設成自動縮小時，清單下面黃色那格留一行說明＋「不要自動縮小」按鈕(叫回清單就看得到，不用捲到最上面找勾)"""
+        if not auto_var.get():
+            return
+        try:
+            for c in ask_box.winfo_children():
+                c.destroy()
+            box = tk.Frame(ask_box, bg="#FFF4C2", highlightthickness=1, highlightbackground="#E0B300", padx=12, pady=6)
+            box.pack(fill=tk.X, pady=(8, 0))
+            tk.Label(box, text="已設定：按「開始」後自動縮小（在背景查，查好會通知你）", font=(FAM, 13), fg=INK,
+                     bg="#FFF4C2", anchor="w").pack(side=tk.LEFT)
+
+            def undo():
+                auto_var.set(False)
+                for c in ask_box.winfo_children():
+                    c.destroy()
+                say("[連續模式] 好，以後按「開始」不自動縮小，會先問你")
+            ui.button(box, "不要自動縮小", undo, "ghost").pack(side=tk.LEFT, padx=(10, 0))
+        except tk.TclError:
+            pass
 
     def minimize(auto=False):
         """縮小：視窗藏起來，背景照跑；主程式大卡片「附件查詢」那一步顯示進度，按「📋 清單」叫回來"""
@@ -1697,6 +1731,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                             r_["plain"]()
                             r_["status"].configure(text="⏹ 已停止", fg=INK2)
                     refresh_run()
+                    auto_note()                           # 自動縮小的說明＋「不要自動縮小」查完也留著
                     bar_item.stop()
                     ok = sum(1 for _, s, _m in state["results"] if s == "done")
                     bad = [(n_, m_) for n_, s, m_ in state["results"] if s not in ("done", "nodata", "pending", "skipped")]
@@ -1879,7 +1914,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     BF = (FAM, 14, "bold")
     tint_btn(ui.button(foot, "📂 開啟案件資料夾", do_open_folder, "ghost", font=BF), "#9A6B3F").pack(   # 棕(資料夾)
         side=tk.LEFT, padx=(0, 8))
-    merge_btn = tint_btn(ui.button(foot, "📑 合併列印", do_merge, "ghost", font=BF), "#0F8F84")         # 藍綠
+    merge_btn = merge_box[0] = tint_btn(ui.button(foot, "📑 合併列印", do_merge, "ghost", font=BF), "#0F8F84")   # 藍綠
     merge_btn.pack(side=tk.LEFT)
     tint_btn(ui.button(btns, "－ 縮小", lambda: minimize(), "ghost"), "#0D47A1").pack(side=tk.LEFT, padx=(0, 8))
     tint_btn(ui.button(btns, "關閉", on_close, "ghost"), "#64748B").pack(side=tk.LEFT, padx=(0, 8))      # 灰藍(比原本淡灰深一點)
