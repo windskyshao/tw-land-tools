@@ -496,10 +496,9 @@ def show(root, base_dir, current=None, progress_fn=None, on_continue=None, on_sw
                     return "點一下切到這個案件"
             Tip(row, tip)
     if on_browse:
-        lk = tk.Label(body, text="📂 其他案件（從資料夾挑）", font=(FAM, 14, "underline"), bg=bg, fg="#1F5FAF",
-                      cursor="hand2", anchor="w")
-        lk.pack(fill=tk.X, pady=(M.px(2), 0))
-        lk.bind("<Button-1>", lambda e: close(on_browse))
+        # 12-23 使用者：整欄要有底色、字要明顯(原本白底藍色底線字看不清楚) → 跟上面一樣做成按鈕
+        BigButton(body, "📂 其他案件（從資料夾挑）", lambda: close(on_browse), height=M.px(42), size=15,
+                  width=M.px(60), color="#B9D7F5", fg=INK).pack(fill=tk.X, pady=(M.px(2), 0))
 
     # 頁尾：不要再問
     foot = tk.Frame(frame, bg="#F4F6F9", highlightbackground=LINE, highlightthickness=1)

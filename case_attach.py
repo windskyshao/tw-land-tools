@@ -345,6 +345,31 @@ def found_files(item, case):
     return out
 
 
+def file_ok(p):
+    """產出的檔真的有內容（12-22 Dot 回報）：0 位元組不算；PDF 要 %PDF- 開頭、結尾有 %%EOF（寫到一半中斷的不算）"""
+    try:
+        n = os.path.getsize(p)
+        if n == 0:
+            return False
+        if not p.lower().endswith(".pdf"):
+            return True
+        with open(p, "rb") as f:
+            head = f.read(5)
+            f.seek(max(0, n - 2048))
+            return head == b"%PDF-" and b"%%EOF" in f.read()
+    except OSError:
+        return False
+
+
+def tax_files(folder, *pats):
+    """1.基本資料 裡真的有內容的土增稅檔；空檔、壞掉的 PDF 不算「已經算好了」"""
+    out = []
+    for pat in pats:
+        out += [p for p in glob.glob(os.path.join(folder, "1.基本資料", pat))
+                if not os.path.basename(p).startswith("~$") and file_ok(p)]
+    return out
+
+
 def nodata_at(item, case):
     """上次連續模式查過、官方查無資料的時間；沒查過/查到了回 None(看每項留下的紀錄檔，舊案件也適用)"""
     p = os.path.join(case["folder"], "4.其他相關", "連續模式紀錄", item["key"] + ".txt")
@@ -406,7 +431,7 @@ def not_needed(item, case, json_path=None):
         if c == "高雄市" and found_files(ITEMS[[i["key"] for i in ITEMS].index("urbangis")], case):
             return "已有高雄都市計畫，可以不用"
     elif k == "ftax":                   # 土增稅已用程式試算過；要跟官方網站核對再跑
-        if glob.glob(os.path.join(case["folder"], "1.基本資料", "01_土地增值稅_程式試算*")):
+        if tax_files(case["folder"], "01_土地增值稅_程式試算*"):
             return "已有程式試算，要跟財政部網站核對再勾"
     elif k == "ktax":                   # 高雄市稅捐處要完整統一編號(第一類謄本，或公司等不遮的)
         if json_path and _ids_all_masked(json_path):

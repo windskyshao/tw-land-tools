@@ -138,6 +138,12 @@ def num(s):
     return s if re.fullmatch(r"\d+(\.\d+)?", s or "") else ""
 
 
+def first_num(s):
+    """「3.6米」「約 3.5」→ '3.6' / '3.5'；沒有數字回 ''"""
+    m = re.search(r"\d+(?:\.\d+)?", to_half(str(s or "")))
+    return m.group(0) if m else ""
+
+
 def fit_len(val, maxlen):
     """數字太長塞不進欄位(maxlength)：四捨五入少一位小數，例 1743.69 放 6 字 → 1743.7"""
     if not maxlen or maxlen <= 0 or len(val) <= maxlen:
@@ -226,7 +232,9 @@ def desc_info_lines(d):
         out.append(f"建坪：{g('總建坪')}坪" + (f"（{per}）" if per else ""))
     if num(g("總地坪")):
         out.append(f"地坪：{g('總地坪')}坪")
-    wid = [x for x in (f"面寬約{g('面寬')}米" if num(g("面寬")) else "", f"深約{g('深度')}米" if num(g("深度")) else "",
+    odd = d.get("_面寬存疑")                    # 12-22 面寬×深度比土地大 → 不寫進描述
+    wid = [x for x in (f"面寬約{g('面寬')}米" if num(g("面寬")) and not odd else "",
+                       f"深約{g('深度')}米" if num(g("深度")) and not odd else "",
                        f"臨路約{g('面臨道路')}米" if num(g("面臨道路")) else "") if x]
     if wid:
         out.append("，".join(wid))
@@ -379,6 +387,29 @@ def landmap_community(folder, city):
     return (com, "查到") if com else ("", "查無")
 
 
+def transcript_value(folder, key):
+    """物件編輯器空白時，從結構化謄本(4.其他相關/trans_*.json)拿第一個有值的欄位(建物門牌、層數…)；沒有回空字串"""
+    for p in sorted(glob.glob(os.path.join(folder, "4.其他相關", "trans_*.json")), reverse=True):
+        try:
+            with open(p, encoding="utf-8") as f:
+                m = re.search(r'"%s"\s*:\s*"([^"]+)"' % re.escape(key), f.read())
+        except OSError:
+            continue
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return ""
+
+
+def door_from_transcript(folder):
+    return transcript_value(folder, "建物門牌")
+
+
+def floors_from_transcript(folder):
+    """謄本「層數」"002層" → "2"；沒有回空字串"""
+    m = re.match(r"0*(\d+)", to_half(transcript_value(folder, "層數")))
+    return m.group(1) if m and int(m.group(1)) > 0 else ""
+
+
 def load_case(folder):
     with open(os.path.join(folder, "4.其他相關", "data_final.json"), encoding="utf-8") as f:
         d = json.load(f)
@@ -520,7 +551,7 @@ HELPERS = r"""
 window.__it=(lab)=>[...document.querySelectorAll('.ant-form-item')].filter(e=>e.offsetParent).find(f=>{const l=f.querySelector('.ant-form-item-label');return l&&l.innerText.trim().split('\n')[0].replace(/^\*\s*/,'')==lab});
 window.__inp=(lab,k)=>{const f=__it(lab);return f&&[...f.querySelectorAll('input[type=text],input:not([type]),input.ant-input-number-input')].filter(e=>e.offsetParent&&e.type!='search')[k||0]};
 window.__sel=(lab,k)=>{const f=__it(lab);return f&&[...f.querySelectorAll('.ant-select')][k||0]};
-window.__lab=(lab,txt)=>{const f=__it(lab);if(!f)return null;const ls=[...f.querySelectorAll('label')];return ls.find(l=>l.innerText.trim()==txt)||ls.find(l=>l.innerText.trim().startsWith(txt+' ')||l.innerText.trim().startsWith(txt+'('))};
+window.__lab=(lab,txt)=>{const f=__it(lab);if(!f)return null;const ls=[...f.querySelectorAll('label')];return ls.find(l=>l.innerText.trim()==txt)||ls.find(l=>l.innerText.trim().startsWith(txt+' ')||l.innerText.trim().startsWith(txt+'(')||l.innerText.trim().startsWith(txt+'\n'))};
 window.__xy=(e)=>{if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]};
 window.__leaf=(root,txt)=>[...root.querySelectorAll('*')].filter(x=>x.offsetParent&&x.children.length==0&&x.textContent.trim()==txt&&x.tagName!='INPUT');
 true"""
@@ -575,6 +606,7 @@ class Form:
         self.c = c
         self.miss = []          # 沒填成功的欄位(最後告訴使用者)
         self.notes = []         # 填了但要提醒的
+        self.todo = []          # 物件編輯器「591 刊登專用」沒選、留給使用者在 591 勾的
 
     def helpers(self):
         self.c.js(HELPERS)
@@ -616,6 +648,41 @@ class Form:
             return True
         self.miss.append(f"{lab}（{txt}）")
         return False
+
+    def has(self, lab):
+        """591 表單有沒有這一欄(12-23：住家出租改版，欄名換了 → 新舊都要認得)"""
+        return bool(self.c.js(f"!!__it({json.dumps(lab)})"))
+
+    def radio_any(self, lab, txts):
+        """選項文字有新舊兩種寫法(例：「2個月」改成「兩個月」)：畫面上有哪個就點哪個"""
+        txts = [t for i, t in enumerate(txts) if t and t not in txts[:i]]
+        for t in txts:
+            if self.c.js(f"!!__lab({json.dumps(lab)},{json.dumps(t)})"):
+                return self.radio(lab, t)
+        self.miss.append(f"{lab}（{txts[0] if txts else ''}）")
+        return False
+
+    def check(self, lab, txt, on=True):
+        """勾選框設成要的樣子：on 就勾、off 就取消(591 預設勾好的，例：身份要求全勾)"""
+        if on:
+            return self.radio(lab, txt)
+        chk = f"(()=>{{const l=__lab({json.dumps(lab)},{json.dumps(txt)});return !!(l&&(l.className.includes('checked')||(l.querySelector('input')||{{}}).checked))}})()"
+        for _ in range(2):
+            if not self.c.js(chk):
+                return True
+            p = self.xy(f"__lab({json.dumps(lab)},{json.dumps(txt)})")
+            if p:
+                self.c.click(*p)
+                time.sleep(.4)
+        if self.c.js(chk):
+            self.miss.append(f"{lab}（取消「{txt}」）")
+            return False
+        return True
+
+    def checks(self, lab, want, opts):
+        """複選：要的勾、不要的取消"""
+        for o in opts:
+            self.check(lab, o, o in want)
 
     def pick(self, lab, k, val):
         """antd 下拉：點開 → 在清單裡找文字一樣的選項點下去(清單會捲動)"""
@@ -736,7 +803,7 @@ class Form:
             return
         files = prep_photos(files)
         n_in = self.c.js(f"(__it({json.dumps(lab)})||document.createElement('i')).querySelectorAll('input[type=file]').length") or 0
-        cnt = f"(__it({json.dumps(lab)})||document.createElement('i')).querySelectorAll('img').length"
+        cnt = f"(__it({json.dumps(lab)})||document.createElement('i')).querySelectorAll('img:not([src*=icon-])').length"
         base = self.c.js(cnt) or 0
         # ★12-01 雷：只等 8 秒，591 慢的時候以為沒傳上去，又把同一批丟給第二個上傳欄 → 照片重複(54 張)。
         # 每個欄位等久一點，而且換下一個欄位前再看一次有沒有開始出現縮圖
@@ -878,7 +945,7 @@ def fill_address(c, f, d, city, area, shape, lab, floor_lab):
     f.typ(lab, 1, door["alley"])
     f.typ(lab, 2, door["no"])
     f.typ(lab, 3, door["no2"])
-    f.radio(lab, "隱藏門號")              # ★一律隱藏門號
+    f.radio_any(lab, HIDE_DOOR)           # ★一律隱藏門號(12-23 住家出租新版叫「隱藏門牌號」)
     # 樓層
     if shape in WHOLE_BUILDING:
         c.js("window.__it2=()=>{const a=[...document.querySelectorAll('.ant-form-item')].filter(e=>e.offsetParent);return a[a.indexOf(__it(%s))+1]};true" % json.dumps(lab))
@@ -930,13 +997,7 @@ def fill(c, d, photos, city, area, floorplan, kind):
         f.typ("格局", i, num(lay.get(k)))
     if "開放式" in (d.get("格局選項") or []):   # 12-09 使用者：物件編輯器勾了開放式，591 的「開放式格局」要跟著勾
         f.radio("格局", "開放式格局")
-    dt = roc_date(g("竣工日期"))
-    if dt:
-        f.radio("建築完工時間", "成屋")
-        for i, v in enumerate(dt):
-            f.typ("建築完工時間", i, v)
-    else:
-        f.miss.append("建築完工時間")
+    fill_built(f, roc_date(g("竣工日期")))
     fc = facing(g("座向"))
     if fc:
         f.pick("朝向", 0, fc)
@@ -947,6 +1008,8 @@ def fill(c, d, photos, city, area, floorplan, kind):
     f.typ("附屬建物", 0, num(g("附屬建物坪數")) or "0")
     f.typ("共有部分", 0, num(g("公共設施坪數")) or "0")
     f.typ("土地坪數", 0, num(g("總地坪")))
+    if num(g("增建面積")) and float(num(g("增建面積"))) > 0:
+        f.typ("增建坪數", 0, num(g("增建面積")))
     # 價格
     f.typ("售價", 0, num(g("總價")))
     has_car = str((d.get("車位") or {}).get("有無") or "").startswith("有")
@@ -958,8 +1021,7 @@ def fill(c, d, photos, city, area, floorplan, kind):
     else:
         f.radio("管理費", "無")
     f.radio("帶租約", "是" if "出租" in g("現況") or "租約" in g("現況") else "否")
-    if g("鄰近學校"):
-        f.radio("生活機能", "近學校")
+    apply_p591(f, d, "住宅出售")                 # 裝潢程度、生活機能、特色標籤
     f.typ("廣告標題", 0, g("案名"))
     # 描述
     exclusive = bool(kind and kind[1])
@@ -980,7 +1042,7 @@ def fill(c, d, photos, city, area, floorplan, kind):
     last, same = -1, 0
     for _ in range(60):                         # 等照片縮圖數量穩定(上傳要一點時間)
         time.sleep(1)
-        n = c.js("(__it('房屋照片')||document).querySelectorAll('img').length") - n0
+        n = c.js("(__it('房屋照片')||document).querySelectorAll('img:not([src*=icon-])').length") - n0
         banner(c, WORKING + f"（上傳照片 {n}/{len(photos)}）")
         same = same + 1 if n == last else 0
         last = n
@@ -991,7 +1053,8 @@ def fill(c, d, photos, city, area, floorplan, kind):
 
 def _photo_count(c, lab, f):
     """上傳前表單裡已經有幾張照片。12-01 實測有一次跑出 54 張(27 張重複)：591 可能留著上次沒送出的照片 → 有就提醒"""
-    n0 = c.js(f"(__it({json.dumps(lab)})||document).querySelectorAll('img').length") or 0
+    # 12-23 住家出租新版照片區放了一張「icon-picture」小圖示 → 算照片時排除 icon-，不然每次都誤報有舊照片
+    n0 = c.js(f"(__it({json.dumps(lab)})||document).querySelectorAll('img:not([src*=icon-])').length") or 0
     if n0:
         f.notes.append(f"上傳前 591 表單裡已經有 {n0} 張照片（可能是上次沒送出留下的），請檢查照片有沒有重複")
     return n0
@@ -1003,8 +1066,8 @@ def verify(c):
 const ck=(l,t)=>{const x=__lab(l,t);return !!(x&&(x.className.includes('checked')||(x.querySelector('input')||{}).checked))};   /* 委託書和服務費共用 name，底層勾選會互相取消，看畫面上的 checked 樣式 */
 const S=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('/'):''};
 return {地址:S('出售地址')+' '+V('出售地址'),隱藏門號:ck('出售地址','隱藏門號'),售價:V('售價'),單價:V('單價'),
-專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('房屋照片')||document).querySelectorAll('img').length,
-格局圖:(__it('格局圖')||document).querySelectorAll('img').length,描述字數:(document.getElementById('are-wrapper')||{innerText:''}).innerText.length}})()""")
+專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('房屋照片')||document).querySelectorAll('img:not([src*=icon-])').length,
+格局圖:(__it('格局圖')||document).querySelectorAll('img:not([src*=icon-])').length,描述字數:(document.getElementById('are-wrapper')||{innerText:''}).innerText.length}})()""")
 
 
 
@@ -1073,6 +1136,20 @@ def rent_info_lines(d):
         out.append(f"管理費：每月 {g('管理費')} 元")
     if g("租約公證"):
         out.append("租約公證：" + g("租約公證"))
+    ind = industries(d)
+    if ind:
+        out.append("適合行業：" + "、".join(ind))
+    return out
+
+
+def industries(d):
+    """物件編輯器勾的「適合行業別」(租件)：["餐飲業", …]＋其他自填"""
+    x = d.get("適合行業別") or {}
+    if not isinstance(x, dict):
+        return [str(x)] if str(x).strip() else []
+    out = [k for k, v in x.items() if v is True and k != "其他_checked"]
+    if x.get("其他_checked") and str(x.get("其他_text") or "").strip():
+        out.append(str(x["其他_text"]).strip())
     return out
 
 
@@ -1093,6 +1170,24 @@ def build_rent_desc_html(d, exclusive):
     return "".join(parts)
 
 
+def _use_ping(d):
+    """可使用坪數＝主建物＋陽台等附屬(不含公設)；沒資料回 0"""
+    use = 0.0
+    for k in ("主建物坪數", "附屬建物坪數"):
+        try:
+            use += float(num(str(d.get(k) or "")) or 0)
+        except ValueError:
+            pass
+    return use
+
+
+def _rent_community(f, d):
+    com = d.get("_社區") or "無"
+    how = f.community(com)
+    if com != "無":
+        say(f"社區名稱：{com}（{'591 已有這個社區，選既有的' if how == '選既有' else '591 名單沒有，新建社區'}）")
+
+
 def fill_rent(c, d, photos, city, area, kind):
     f = Form(c)
     f.helpers()
@@ -1102,66 +1197,114 @@ def fill_rent(c, d, photos, city, area, kind):
     fill_address(c, f, d, city, area, shape, "出租地址", "出租樓層")
     f.typ("出租總樓層", 0, num(g("地上層數")))
     f.radio("電梯", "有" if g("電梯").startswith("有") or shape == "電梯大樓" else "無")
-    com = d.get("_社區") or "無"
-    how = f.community(com)
-    if com != "無":
-        say(f"社區名稱：{com}（{'591 已有這個社區，選既有的' if how == '選既有' else '591 名單沒有，新建社區'}）")
+    _rent_community(f, d)
     lay = d.get("格局") or {}
     for i, k in enumerate(("房", "廳", "衛")):
         f.typ("格局", i, num(lay.get(k)))
     if "開放式" in (d.get("格局選項") or []):
         f.radio("格局", "開放式格局")
-    use = 0.0
-    for k in ("主建物坪數", "附屬建物坪數"):         # 可使用坪數＝主建物＋陽台等附屬(不含公設)
-        try:
-            use += float(num(g(k)) or 0)
-        except ValueError:
-            pass
+    use = _use_ping(d)
     if use:
         f.typ("可使用坪數", 0, f"{use:.2f}".rstrip("0").rstrip("."))
     f.typ("權狀坪數", 0, num(g("產權建坪")) or num(g("總建坪")))
+    p = p591(d, "住家出租")
     car = d.get("車位") or {}
     has_car = str(car.get("有無") or "").startswith("有")
-    f.radio("車位", "有" if has_car else "無")
-    if has_car:                                 # 勾「有」會多一欄「車位租金」(含租金內/費用另計)，物件編輯器沒這項
-        f.miss.append("車位租金（含租金內或費用另計）")
-    dt = roc_date(g("竣工日期"))
-    if dt:
-        f.radio("建築完工時間", "成屋")
-        for i, v in enumerate(dt):
-            f.typ("建築完工時間", i, v)
-    else:
-        f.miss.append("建築完工時間")
+    f.radio("汽車位" if f.has("汽車位") else "車位", "有" if has_car else "無")     # 12-23 新版叫「汽車位」
+    if has_car:
+        if f.has("汽車位類型"):                 # 新版勾「有」後必填
+            t = car_kind(car.get("型式"))
+            if t:
+                f.radio("汽車位類型", t)
+            else:
+                f.miss.append("汽車位類型（平面式、機械式…）")
+        if p["車位租金"]:
+            f.radio("車位租金", p["車位租金"])
+        else:
+            f.miss.append("車位租金（含租金內或費用另計；物件編輯器「591 刊登專用」可以先選好）")
+    fill_built(f, roc_date(g("竣工日期")))
     fc = facing(g("座向"))
     if fc:
         f.pick("朝向", 0, fc)
+    apply_p591(f, d, "住家出租", skip=("車位租金", "水費", "電費"))
+    if f.has("費用不含"):                       # 12-23 新版：管理費、水費、電費搬到「費用不含」
+        fee = num(g("管理費"))
+        if "管理費" not in p["租金包含"]:
+            if fee and float(fee) > 0:
+                f.radio("費用不含", "需支付")
+                f.typ("費用不含", 0, fee)
+            else:
+                f.radio("費用不含", "不另收")
+        k = 0
+        for key in ("水費", "電費"):           # 租金包含的那項 591 會拿掉，下拉順序跟著往前
+            if key in p["租金包含"]:
+                continue
+            if p[key]:
+                f.pick("費用不含", k, p[key])
+            else:
+                f.todo.append(P591_LABEL.get(key, key))
+            k += 1
+    return _rent_terms(c, f, d, photos, kind)
+
+
+def car_kind(s):
+    """物件編輯器車位型式「平面、機械」→ 591 汽車位類型"""
+    s = str(s or "")
+    if "平" in s and "機" in s:
+        return "平面+機械"
+    if "平" in s:
+        return "平面式"
+    if "機" in s:
+        return "機械式"
+    return ""
+
+
+def fill_built(f, dt):
+    """建築完工時間：成屋＋民國年/月/日。售屋表單月日是打字；住家出租新版(12-23)月日改成下拉"""
+    if not dt:
+        f.miss.append("建築完工時間")
+        return
+    f.radio_any("建築完工時間", ("成屋",))
+    f.typ("建築完工時間", 0, dt[0])
+    for i, v in ((1, dt[1]), (2, dt[2])):
+        if f.c.js(f"!!__inp('建築完工時間',{i})"):
+            f.typ("建築完工時間", i, v)
+        else:
+            f.pick("建築完工時間", i - 1, v)
+
+
+def _rent_terms(c, f, d, photos, kind):
+    """住家、店面出租共用：租期、遷入、租金、押金、管理費、標題、描述、委託書、照片"""
+    g = lambda k: str(d.get(k) or "").strip()
     lo = lease_option(g("租期"))
     if lo:
-        f.radio("最短租期", lo)
+        f.radio_any("最短租期", (lo, NEW_WORDING.get(lo)))     # 12-23 住家出租新版：1年→一年、其它→其他
         if lo == "其它":
             f.notes.append(f"最短租期選了「其它」（物件編輯器寫 {g('租期')} 年），請確認")
+    else:                                       # 12-22：沒填租期時 591 預設勾「1年」，要提醒
+        f.notes.append("物件編輯器沒填租期，最短租期是 591 預設的「1年」，請確認")
+    move = "可入住日" if f.has("可入住日") else "可遷入日"    # 12-23 新版改叫「可入住日／隨時可入住」
     if "空" in g("現況"):
-        f.radio("可遷入日", "隨時可遷入")
+        f.radio(move, "隨時可入住" if move == "可入住日" else "隨時可遷入")
     else:
-        f.miss.append("可遷入日")
+        f.miss.append(move)
     yuan = rent_yuan(d)
     f.typ("租金", 0, yuan)
     if yuan and not d.get("租金_含稅", True):
         f.notes.append("物件編輯器的租金是「未稅」，591 填的是未稅金額，請確認要不要改含稅")
     dep, n = deposit_option(g("押金"))
     if dep:
-        f.radio("押金", dep)
+        f.radio_any("押金", (dep, NEW_WORDING.get(dep)))       # 12-23 新版：2個月→兩個月
         if dep == "其他":
             f.notes.append(f"押金選了「其他」（物件編輯器寫「{g('押金')}」），請在 591 補上幾個月")
     else:
         f.miss.append("押金")
-    fee = num(g("管理費"))
-    if fee and float(fee) > 0:
-        f.typ("管理費", 0, fee)
-    else:
-        f.radio("管理費", "無")
-    if g("鄰近學校"):
-        f.radio("生活機能", "近學校")
+    if f.has("管理費"):                         # 店面、舊版住家；新版住家在 fill_rent 的「費用不含」
+        fee = num(g("管理費"))
+        if fee and float(fee) > 0:
+            f.typ("管理費", 0, fee)
+        else:
+            f.radio("管理費", "無")
     f.typ("廣告標題", 0, g("案名"))
     exclusive = bool(kind and kind[1])
     f.paste_html(build_rent_desc_html(d, exclusive), "\n".join(rent_info_lines(d) + desc_info_lines(d)))
@@ -1177,7 +1320,7 @@ def fill_rent(c, d, photos, city, area, kind):
     last, same = -1, 0
     for _ in range(60):
         time.sleep(1)
-        n_ = c.js("(__it('房屋照片')||document).querySelectorAll('img').length") - n0
+        n_ = c.js("(__it('房屋照片')||document).querySelectorAll('img:not([src*=icon-])').length") - n0
         banner(c, WORKING + f"（上傳照片 {n_}/{len(photos)}）")
         same = same + 1 if n_ == last else 0
         last = n_
@@ -1186,18 +1329,274 @@ def fill_rent(c, d, photos, city, area, kind):
     return f
 
 
+# ───────────────────────── 出租店面(12-22 使用者：透天店面也要能刊) ─────────────────────────
+# 591 第 1 步：出租 → 店面 → 房屋型態(公寓/別墅/透天厝/店面（店鋪）/電梯大樓)。跟整層住家的表單不一樣：
+# 沒有電梯/格局/完工時間；多了 可工商登記、可隔間(必填)、規格(面寬/層高/進深 米)、臨路路寬、類型(必填)、經營狀態、
+# 適合行業、禁用行業、提供設備；租金旁要選含不含水電費；照片最多 15 張。
+# 使用者 12-22：不要在物調表加欄位 → 物件編輯器沒有的(可工商登記、可隔間、水電費…)留給使用者在 591 勾。
+RENT_SHOP_USES = ("店面",)
+RENT_SHOP_SHAPE = {"透天": "透天厝", "透天厝": "透天厝", "別墅": "別墅", "公寓": "公寓", "華廈": "電梯大樓",
+                   "大樓": "電梯大樓", "電梯大樓": "電梯大樓"}
+SHOP_MAX_PHOTOS = 15
+SHOP_STREET_SHAPES = ("透天厝", "別墅", "公寓")      # 類型先選「路邊/臨街門面」(使用者 12-22 同意，請他確認)
+SHOP_STATE = (("空", "空置中"), ("出租", "出租中"), ("營業", "經營中"), ("自用", "經營中"))
+
+
+def shop_state(s):
+    """物件編輯器「現況」→ 591 經營狀態；對不上回空字串"""
+    for k, v in SHOP_STATE:
+        if k in str(s or ""):
+            return v
+    return ""
+
+
+def shop_size_ok(d, shape):
+    """面寬×進深 比土地還大(超過一成五) → 多半填錯，不帶進 591(12-22 實例：面寬 22 米其實是 11 米多)。
+    只檢查整棟(透天/別墅)：大樓店面的地坪是持分，比不出來"""
+    try:
+        w, dp = float(num(str(d.get("面寬") or "")) or 0), float(num(str(d.get("深度") or "")) or 0)
+        land = float(num(str(d.get("總地坪") or "")) or 0) * 3.30579
+    except ValueError:
+        return False
+    if not (w and dp):
+        return True
+    return shape not in WHOLE_BUILDING or not land or w * dp <= land * 1.15
+
+
+def fill_rent_shop(c, d, photos, city, area, kind, shape):
+    f = Form(c)
+    f.helpers()
+    banner(c, WORKING + "（填寫地址、坪數、租金）")
+    g = lambda k: str(d.get(k) or "").strip()
+    fill_address(c, f, d, city, area, shape, "出租地址", "出租樓層")
+    if num(g("地上層數")):
+        f.typ("出租樓層", 2, num(g("地上層數")))     # 店面表單的「總樓層」在出租樓層那一列第 3 格
+    else:
+        f.miss.append("總樓層")
+    _rent_community(f, d)
+    fc = facing(g("座向"))
+    if fc:
+        f.pick("朝向", 0, fc)
+    use = _use_ping(d)
+    own = num(g("產權建坪")) or num(g("總建坪"))
+    if use:
+        f.typ("可使用坪數", 0, f"{use:.2f}".rstrip("0").rstrip("."))
+    elif own:                                   # 必填：沒有主建物坪數時先填權狀坪數(整棟沒有公設，通常一樣)
+        f.typ("可使用坪數", 0, own)
+        f.notes.append(f"可使用坪數先填權狀坪數 {own} 坪，請確認")
+    else:
+        f.miss.append("可使用坪數")
+    f.typ("權狀坪數", 0, own)
+    car = d.get("車位") or {}
+    if str(car.get("有無") or "").startswith("有"):
+        f.pick("車位", 0, "有")
+    f.radio("產權登記", "已辦產")
+    if shop_size_ok(d, shape):
+        f.typ("規格", 0, num(g("面寬")))
+        f.typ("規格", 2, num(g("深度")))
+    else:
+        d["_面寬存疑"] = True                    # 描述的【物件資料】也不寫面寬、深度
+        f.notes.append(f"面寬 {g('面寬')} 米 × 深度 {g('深度')} 米比土地 {g('總地坪')} 坪還大，可能填錯，"
+                       "規格(面寬/進深)和描述都沒有寫，請量好再自己填")
+    f.typ("臨路路寬", 0, num(g("面臨道路")))
+    p = p591(d, "店面出租")                     # 12-22 物件編輯器「591 刊登專用」區(不印在物調表)
+    if p["店面類型"]:
+        f.radio("類型", p["店面類型"])
+    elif shape in SHOP_STREET_SHAPES:
+        if f.radio("類型", "路邊/臨街門面"):
+            f.notes.append("類型先選「路邊/臨街門面」，請確認（物件編輯器「591 刊登專用」可以選）")
+    else:
+        f.miss.append("類型（商業街店面、社區底商…）")
+    st = shop_state(g("現況"))
+    if st:
+        f.radio("經營狀態", st)
+    for lab, key in (("可工商登記", "可工商登記"), ("可隔間", "可隔間")):
+        if p[key]:
+            f.radio(lab, p[key])
+        else:
+            f.miss.append(f"{lab}（物件編輯器「591 刊登專用」可以先選好）")
+    if first_num(p["層高"]):                    # 打「3.6米」也認得
+        f.typ("規格", 1, first_num(p["層高"]))
+    for lab in ("提供設備", "客流人群", "禁用行業"):
+        for v in p[lab]:
+            f.radio(lab, v)
+    if p["免租期"]:
+        f.pick("免租期", 0, p["免租期"])
+    if p["裝潢程度"]:
+        f.radio("裝潢程度", p["裝潢程度"])
+    apply_p591(f, d, "店面出租", only=("生活機能",))
+    f.todo = []                                 # 店面沒選的另外用 shop_todo 講
+    f = _rent_terms(c, f, d, photos, kind)
+    if p["水電費"]:
+        f.radio("租金", p["水電費"])
+    else:
+        f.miss.append("租金含不含水電費（物件編輯器「591 刊登專用」可以先選好）")
+    return f
+
+
+# ───────── 物件編輯器「📤 591 刊登專用」區 ─────────
+# 12-22 先做店面出租；12-23 使用者：其他種類也要，依售/租、型式、用途自動換成那種 591 表單的欄位。
+# 只存進物件資料 data["591"][表單名]，★不印在物調表。物件資料本來就有的(坪數、管理費、建蔽率…)不放這裡，直接帶。
+# 每項：(存檔名, 591 欄名(#第幾格), 怎麼填, 選項)；怎麼填 one=單選、many=複選、pick=下拉、text=打字。
+# ★選項文字要跟 591 一模一樣才點得到(12-22/12-23 在 591 表單上實際抄下來的)。
+LIFE = ["近便利商店", "近傳統市場", "近百貨公司", "近公園綠地", "近學校", "近醫療機構", "近夜市"]
+P591_FORMS = {
+    "住宅出售": [
+        ("裝潢程度", "裝潢程度", "one", ["尚未裝潢", "簡易裝潢", "中檔裝潢", "高檔裝潢"]),
+        ("生活機能", "生活機能", "many", LIFE),
+        ("特色標籤", "特色標籤", "many", ["制震宅", "重劃區", "明星學區"]),
+    ],
+    "住家出租": [
+        ("裝潢程度", "裝潢程度", "one", ["尚未裝潢", "簡易裝潢", "中檔裝潢", "高檔裝潢"]),
+        ("提供設備", "提供設備", "many", ["洗衣機", "冰箱", "電視", "冷氣", "熱水器", "網路", "第四台", "天然瓦斯"]),
+        ("提供家具", "提供家具", "many", ["床", "衣櫃", "沙發", "桌子", "椅子"]),
+        ("租金包含", "租金包含", "many", ["無", "管理費", "水費", "電費", "網路", "第四台", "清潔費", "瓦斯費"]),
+        ("水費", "費用不含#0", "pick", ["按度計費", "臺水繳費", "平分帳單", "費用另計", "其他"]),
+        ("電費", "費用不含#1", "pick", ["按度計費", "臺電繳費", "平分帳單", "費用另計", "其他"]),
+        ("車位租金", "車位租金", "one", ["含租金內", "費用另計"]),
+        ("機車位", "機車位", "one", ["有", "無"]),
+        ("垃圾代收", "垃圾代收", "one", ["有", "無"]),
+        ("身份要求", "身份要求", "many", ["學生", "上班族", "家庭"]),
+        ("開伙", "開伙", "one", ["可", "不可"]),
+        ("爐具類型", "爐具類型", "one", ["瓦斯爐", "IH爐", "電陶爐", "其他"]),
+        ("養寵物", "養寵物", "one", ["可", "不可", "可議 (需詢問)"]),
+        ("預約看房", "預約看房", "one", ["當天可看房", "提前預約"]),
+        ("租金補貼", "租金補貼", "many", ["可申報租金補貼"]),
+        ("特色標籤", "特色標籤", "many", ["社會住宅", "高齡友善", "可報稅", "可入籍"]),
+        ("生活機能", "生活機能", "many", LIFE),
+        ("收取方式", "收取方式", "one", ["半個月租金", "1 個月租金", "其他"]),
+    ],
+    "店面出租": [
+        ("可工商登記", "可工商登記", "one", ["是", "否", "暫不確定"]),
+        ("可隔間", "可隔間", "one", ["是", "否", "視情況而定"]),
+        ("水電費", "租金", "one", ["含水電費", "不含水電費"]),
+        ("店面類型", "類型", "one", ["商業街店面", "社區底商", "辦公樓配套", "購物/百貨中心店面",
+                                 "路邊/臨街門面", "檔口攤位", "交通設施商鋪", "其他"]),
+        ("裝潢程度", "裝潢程度", "one", ["尚未裝潢", "簡易裝潢", "高檔裝潢", "豪華裝潢"]),
+        ("免租期", "免租期", "pick", ["無", "半個月", "一個月", "二個月"]),
+        ("層高", "規格#1", "text", []),
+        ("提供設備", "提供設備", "many", ["客梯", "貨梯", "上水(自來水)", "下水(排污水)", "380V三相電", "排煙管道",
+                                     "排污管道", "天然瓦斯", "中央空調", "寬頻網路", "獨立衛浴", "停車位",
+                                     "獨立出入口", "熱水器"]),
+        ("客流人群", "客流人群", "many", ["上班族", "附近居民", "遊客"]),
+        ("禁用行業", "禁用行業", "many", ["無", "油煙餐飲業（輕食可）", "八大行業", "夾娃娃機", "寵物店",
+                                     "洗車業", "遊藝場", "宗教團體"]),
+        ("生活機能", "生活機能", "many", LIFE),
+    ],
+    "土地出售": [
+        ("適合用途", "適合用途", "many", ["住宅", "加工廠", "中小企業", "高科技業", "廠房", "倉庫", "廣告", "開店",
+                                     "停車場", "個人投資", "其他"]),
+        ("重劃", "重劃", "one", ["是", "否"]),
+        ("基礎設施", "基礎設施", "many", ["有電", "有水", "通路", "地面平整", "暫無"]),
+        ("嫌惡設施", "嫌惡設施", "many", ["無", "變電所", "高壓電塔", "寺廟", "殯儀館", "瓦斯行", "加油站"]),
+        ("可分割出售", "可分割出售", "one", ["是", "否", "視情況而定"]),
+        ("交通優勢", "交通優勢", "text", []),
+    ],
+}
+# 物件編輯器上顯示的名字(沒列的就用存檔名)
+P591_LABEL = {"水電費": "租金含不含水電費", "店面類型": "店面類型", "層高": "層高（米）", "水費": "水費怎麼收（租金不含時）",
+              "電費": "電費怎麼收（租金不含時）", "車位租金": "車位租金（有車位時）", "收取方式": "服務費收取方式",
+              "交通優勢": "交通優勢（6～30 字）", "爐具類型": "爐具類型（可開伙時）"}
+# 591 自己預設好的(沒選就照 591 預設，最後提醒使用者)
+P591_DEFAULT = {"住宅出售": {"裝潢程度": "簡易裝潢"}, "住家出租": {"開伙": "可", "養寵物": "可", "身份要求": "全勾"}}
+HIDE_DOOR = ("隱藏門號", "隱藏門牌號")              # 12-23 住家出租新版叫「隱藏門牌號」
+NEW_WORDING = {"1年": "一年", "2年": "兩年", "其它": "其他", "1個月": "一個月", "2個月": "兩個月"}
+
+
+def p591_form(d):
+    """這件要用哪一種 591 表單(對到 P591_FORMS)；591 還不能自動刊的回 ""。跟 main() 的分法一樣"""
+    g = lambda k: str(d.get(k) or "").strip()
+    if "租" in g("交易類型"):
+        if g("用途") in RENT_SHOP_USES:
+            return "店面出租" if not g("型式") or g("型式") in RENT_SHOP_SHAPE else ""
+        if g("用途") in RENT_POST_TYPES and (not g("型式") or g("型式") in RENT_SHAPE):
+            return "住家出租"
+        return ""
+    if g("型式") == "土地":
+        return "土地出售"
+    return "住宅出售" if not g("型式") or g("型式") in SHAPE_MAP else ""
+
+
+def p591(d, form="店面出租"):
+    """物件編輯器「591 刊登專用」(data["591"][表單名])；沒填的回空字串／空清單。
+    12-22 第一版只有店面、沒分表單(直接放在 data["591"] 底下) → 當成店面出租"""
+    x = d.get("591") if isinstance(d.get("591"), dict) else {}
+    if any(isinstance(x.get(k), dict) for k in P591_FORMS):
+        x = x.get(form) if isinstance(x.get(form), dict) else {}
+    elif form != "店面出租":
+        x = {}
+    out = {}
+    for key, _lab, how, _opts in P591_FORMS.get(form, []):
+        v = x.get(key)
+        if how == "many":
+            out[key] = [str(i) for i in v if str(i).strip()] if isinstance(v, list) else []
+        else:
+            out[key] = str(v or "").strip()
+    return out
+
+
+def apply_p591(f, d, form, skip=(), only=None):
+    """把物件編輯器「591 刊登專用」選好的填進 591；沒選的記到 f.todo(最後提醒使用者自己勾)。
+    生活機能另外照物件資料「鄰近學校」自動勾「近學校」"""
+    p = p591(d, form)
+    for key, lab, how, opts in P591_FORMS[form]:
+        if key in skip or (only is not None and key not in only):
+            continue
+        v = p[key]
+        if key == "生活機能" and str(d.get("鄰近學校") or "").strip() and "近學校" not in v:
+            v = v + ["近學校"]
+        if not v:
+            f.todo.append(P591_LABEL.get(key, key))
+            continue
+        lab, _, k = lab.partition("#")
+        k = int(k or 0)
+        if how == "one":
+            f.radio(lab, v)
+        elif how == "pick":
+            f.pick(lab, k, v)
+        elif how == "text":
+            f.typ(lab, k, first_num(v) if key == "層高" else v)
+        else:
+            f.checks(lab, v, opts)
+    return p
+
+
+def todo_lines(f, form):
+    """最後的提醒：物件編輯器沒選、要自己在 591 勾的；591 有預設值的講預設是什麼"""
+    if not f.todo:
+        return []
+    out = ["請自己在 591 勾（下次可以先在物件編輯器「📤 591 刊登專用」選好）：" + "、".join(f.todo)]
+    dft = [f"{k}：{v}" for k, v in P591_DEFAULT.get(form, {}).items() if k in f.todo]
+    if dft:
+        out.append("591 預設「" + "」「".join(dft) + "」，跟屋主談的不一樣請改")
+    return out
+
+
+def shop_todo(d):
+    """填完還要使用者自己在 591 勾的(物件編輯器「591 刊登專用」沒選的)"""
+    p = p591(d)
+    out = [k for k, ok in (("層高", first_num(p["層高"])), ("提供設備", p["提供設備"]), ("客流人群", p["客流人群"]),
+                          ("禁用行業", p["禁用行業"]), ("免租期", p["免租期"]), ("裝潢程度", p["裝潢程度"])) if not ok]
+    ind = industries(d)
+    out.append(f"適合行業（物件編輯器勾了：{'、'.join(ind)}）" if ind else "適合行業")
+    return out
+
+
 def verify_rent(c):
     return c.js(r"""(()=>{const V=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('input[type=text],input:not([type])')].filter(e=>e.offsetParent).map(e=>e.value).filter(Boolean).join(' '):''};
 const ck=(l,t)=>{const x=__lab(l,t);return !!(x&&(x.className.includes('checked')||(x.querySelector('input')||{}).checked))};
 const S=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('/'):''};
-return {地址:S('出租地址')+' '+V('出租地址'),隱藏門號:ck('出租地址','隱藏門號'),租金:V('租金'),
-專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('房屋照片')||document).querySelectorAll('img').length,
+return {地址:S('出租地址')+' '+V('出租地址'),隱藏門號:ck('出租地址','隱藏門號')||ck('出租地址','隱藏門牌號'),租金:V('租金'),
+專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('房屋照片')||document).querySelectorAll('img:not([src*=icon-])').length,
 描述字數:(document.getElementById('are-wrapper')||{innerText:''}).innerText.length}})()""")
 
 
-def main_rent(c, d, folder, photos, city, area, kind):
+def main_rent(c, d, folder, photos, city, area, kind, shop=False):
     g = lambda k: str(d.get(k) or "").strip()
-    shape = RENT_SHAPE[g("型式")]
+    shape = (RENT_SHOP_SHAPE if shop else RENT_SHAPE)[g("型式")]
+    if shop and len(photos) > SHOP_MAX_PHOTOS:
+        say(f"WARN:591 店面照片最多 {SHOP_MAX_PHOTOS} 張，先放前 {SHOP_MAX_PHOTOS} 張（共 {len(photos)} 張）")
+        photos = photos[:SHOP_MAX_PHOTOS]
     com, how = landmap_community(folder, city)
     d["_社區"] = com or "無"
     if how == "查到":
@@ -1206,13 +1605,16 @@ def main_rent(c, d, folder, photos, city, area, kind):
         say("阿生地圖查無社區 → 社區名稱填「無」")
     else:
         say("WARN:連不上阿生地圖，社區名稱先填「無」，有社區請自己改")
-    say(f"開 591 出租（照片 {len(photos)} 張）…")
-    open_form(c, ("出租", "整層住家", shape))
+    say(f"開 591 出租{'店面' if shop else ''}（照片 {len(photos)} 張）…")
+    open_form(c, ("出租", "店面" if shop else "整層住家", shape))
     say("填寫中，請不要動那個 Chrome 視窗…")
-    f = fill_rent(c, d, photos, city, area, kind)
+    if shop:
+        f = fill_rent_shop(c, d, photos, city, area, kind, shape)
+    else:
+        f = fill_rent(c, d, photos, city, area, kind)
     v = verify_rent(c) or {}
     if not v.get("隱藏門號"):
-        f.radio("出租地址", "隱藏門號")
+        f.radio_any("出租地址", HIDE_DOOR)
         v = verify_rent(c) or {}
     say(f"OK:地址 {v.get('地址', '')}｜隱藏門號 {'✓' if v.get('隱藏門號') else '✗'}｜租金 {v.get('租金', '')} 元｜"
         f"{'專任' if v.get('專任') else ('一般' if v.get('一般') else '委託書未選')}｜照片 {v.get('照片', 0)} 張")
@@ -1223,8 +1625,11 @@ def main_rent(c, d, folder, photos, city, area, kind):
     for m in f.notes:
         say(f"WARN:{m}")
     banner(c, "✅ 填好了！請往下檢查，沒問題再自己按「保存資料，下一步」（阿生不會幫你送出）　點這條可關掉", done=True)
-    say("WARN:物件編輯器沒有的請自己勾：裝潢程度、提供設備／家具、租金包含、水電費、服務費收取方式")
-    say("WARN:591 預設「開伙：可」「養寵物：可」「身份要求：全勾」，跟屋主談的不一樣請改")
+    if shop:
+        say("WARN:請自己在 591 勾：" + "、".join(shop_todo(d)))
+    else:
+        for m in todo_lines(f, "住家出租"):
+            say(f"WARN:{m}")
     say("填好了：請在 Chrome 檢查，沒問題再自己按「保存資料，下一步」選套餐刊登")
     return 0
 
@@ -1386,6 +1791,14 @@ def load_land_photos(folder):
     return [os.path.join(d, n) for n in spread(names, LAND_MAX_PHOTOS)]
 
 
+def announced_value_wan_ping(s):
+    """物件資料公告現值(元/㎡) → 591 要的「萬/坪」(1 坪 = 3.30579 ㎡)；看不懂回 "" """
+    v = num(str(s or "").replace("元", "").replace("/㎡", "").replace("/M²", "").strip())
+    if not v or float(v) <= 0:
+        return ""
+    return f"{float(v) * 3.30579 / 10000:.2f}".rstrip("0").rstrip(".")
+
+
 def fill_land(c, d, photos, city, area, section, lot, kind):
     f = Form(c)
     f.helpers()
@@ -1422,8 +1835,15 @@ def fill_land(c, d, photos, city, area, section, lot, kind):
             f.radio("使用地類別", cat)
     else:
         f.miss.append("使用分區（物件資料沒有分區）")
-    if "農地" in land_types(d):
-        f.radio("適合用途", "農作")
+    # 12-23 591 的適合用途沒有「農作」(以前這裡勾農作一定失敗) → 改由物件編輯器「591 刊登專用」選
+    apply_p591(f, d, "土地出售")              # 適合用途、重劃、基礎設施、嫌惡設施、可分割出售、交通優勢
+    for lab, key in (("建蔽率", "建蔽率"), ("容積率", "容積率")):
+        if num(g(key).rstrip("%")):
+            f.typ(lab, 0, num(g(key).rstrip("%")))
+    pv = announced_value_wan_ping(g("公告現值"))
+    if pv:
+        f.typ("公告現值", 0, pv)
+        f.notes.append(f"公告現值：物件資料 {g('公告現值')} 元/㎡ 換成 {pv} 萬/坪填，請確認年份")
     f.radio("所有權", "民有土地")
     f.typ("臨路路寬", 0, num(g("面臨道路")))
     f.typ("面寬", 0, num(g("面寬")))
@@ -1448,7 +1868,7 @@ def fill_land(c, d, photos, city, area, section, lot, kind):
     last, same = -1, 0
     for _ in range(90):
         time.sleep(1)
-        n = c.js("(__it('土地照片')||document).querySelectorAll('img').length") - n0
+        n = c.js("(__it('土地照片')||document).querySelectorAll('img:not([src*=icon-])').length") - n0
         banner(c, WORKING + f"（上傳照片 {n}/{len(photos)}）")
         same = same + 1 if n == last else 0
         last = n
@@ -1462,7 +1882,7 @@ def verify_land(c):
 const ck=(l,t)=>{const x=__lab(l,t);return !!(x&&(x.className.includes('checked')||(x.querySelector('input')||{}).checked))};
 const S=(l)=>{const f=__it(l);return f?[...f.querySelectorAll('.ant-select-selection-item')].map(s=>s.innerText).join('/'):''};
 return {地段:S('地段'),地號:V('地號'),隱藏地號:ck('地號','隱藏地號'),隱藏門號:ck('地址','隱藏門號'),面積:V('土地面積'),售價:V('售價'),
-專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('土地照片')||document).querySelectorAll('img').length}})()""")
+專任:ck('委託書','有簽訂專任約'),一般:ck('委託書','有簽訂'),照片:(__it('土地照片')||document).querySelectorAll('img:not([src*=icon-])').length}})()""")
 
 
 def main_land(c, d, folder, a, kind):
@@ -1494,7 +1914,9 @@ def main_land(c, d, folder, a, kind):
     for m in f.notes:
         say(f"WARN:{m}")
     banner(c, "✅ 填好了！請往下檢查，沒問題再自己按「保存資料，下一步」（阿生不會幫你送出）　點這條可關掉", done=True)
-    say("WARN:地形圖、公告現值、基礎設施沒自動填（地籍圖會露出地號，先不放），需要的話自己補")
+    for m in todo_lines(f, "土地出售"):
+        say(f"WARN:{m}")
+    say("WARN:地形圖沒自動放（地籍圖會露出地號），需要的話自己補")
     say("填好了：請在 Chrome 檢查，沒問題再自己按「保存資料，下一步」選套餐刊登")
     return 0
 
@@ -1516,14 +1938,25 @@ def main(argv):
         say("FAIL:這個案件還沒有物件資料（請先在物件編輯器填好、存檔）")
         return 1
     g = lambda k: str(d.get(k) or "").strip()
+    if not g("建物門牌") and g("型式") != "土地":
+        door = door_from_transcript(folder)
+        if door:                                # 12-22 實例：物件編輯器門牌空白，謄本裡有
+            d["建物門牌"] = door
+            say(f"物件編輯器沒填門牌，用謄本的：{door}")
+    if not g("地上層數") and g("型式") != "土地":
+        fl = floors_from_transcript(folder)
+        if fl:
+            d["地上層數"] = fl
+            say(f"物件編輯器沒填樓層數，用謄本的：{fl} 層")
     rent = "租" in g("交易類型")
     if rent:                                    # 12-15 使用者：租件也要刊(先做住家整層：公寓、華廈、大樓、透天、別墅)
         if not g("型式"):
             say("FAIL:物件編輯器的「型式」還沒選，請先在物件編輯器選好型式（透天、大樓、公寓、華廈…）、存檔，再按刊登到 591。")
             return 1
-        if g("型式") not in RENT_SHAPE or g("用途") not in RENT_POST_TYPES:
-            say(f"FAIL:出租的「{g('型式')}{('・' + g('用途')) if g('用途') else ''}」591 表單不一樣，目前先做住家整層出租"
-                "（公寓、華廈、大樓、透天、別墅）；店面、辦公、土地、套房請自己到 591 刊")
+        shop = g("用途") in RENT_SHOP_USES     # 12-22 使用者：透天店面也要刊(591 店面表單)
+        if (g("型式") not in (RENT_SHOP_SHAPE if shop else RENT_SHAPE)) or (not shop and g("用途") not in RENT_POST_TYPES):
+            say(f"FAIL:出租的「{g('型式')}{('・' + g('用途')) if g('用途') else ''}」591 表單不一樣，目前做住家整層出租"
+                "（公寓、華廈、大樓、透天、別墅）和店面出租；辦公、土地、套房請自己到 591 刊")
             return 1
         city, area = a.city, a.area
         if not (city and area):
@@ -1534,7 +1967,7 @@ def main(argv):
             say(f"WARN:契約編號「{g('契約編號')}」認不出專任或一般，委託書請自己選")
         c = CDP(ensure_chrome())
         c.call("Page.enable")
-        return main_rent(c, d, folder, photos, city, area, kind)
+        return main_rent(c, d, folder, photos, city, area, kind, shop)
     is_land = g("型式") == "土地"
     shape = SHAPE_MAP.get(g("型式"))
     if not g("型式"):
@@ -1595,7 +2028,8 @@ def main(argv):
     for m in f.notes:
         say(f"WARN:{m}")
     banner(c, "✅ 填好了！請往下檢查，沒問題再自己按「保存資料，下一步」（阿生不會幫你送出）　點這條可關掉", done=True)
-    say("WARN:裝潢程度 591 預設「簡易裝潢」，請確認")
+    for m in todo_lines(f, "住宅出售"):
+        say(f"WARN:{m}")
     say("填好了：請在 Chrome 檢查，沒問題再自己按「保存資料，下一步」選套餐刊登")
     return 0
 

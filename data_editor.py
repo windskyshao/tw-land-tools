@@ -8861,6 +8861,85 @@ def open_data_editor():
 
     entries["適合行業別"] = 適合行業別_vars
 
+    # === 591 刊登專用（12-22 使用者：591 要手動勾的欄位放這裡；只存進物件資料，不印在物調表）===
+    # 12-23 使用者：不只店面，每種 591 表單都要 → 欄位表在 post591.P591_FORMS，依售/租、型式、用途自動換
+    try:
+        import post591 as _p591
+        _P591_FORMS, _P591_LABEL, _p591_form = _p591.P591_FORMS, _p591.P591_LABEL, _p591.p591_form
+    except Exception as _e:
+        print(f"[591] 讀不到 591 欄位表：{_e}")
+        _P591_FORMS, _P591_LABEL, _p591_form = {}, {}, (lambda _d: "")
+    p591_frame = create_section(scrollable_frame, "📤 591 刊登專用（不會印在物調表）")
+    p591_title = section_titles[-1]
+    p591_all = data.get("591") if isinstance(data.get("591"), dict) else {}
+    if p591_all and not any(isinstance(p591_all.get(_k), dict) for _k in _P591_FORMS):
+        p591_all = {"店面出租": p591_all}          # 12-22 第一版只有店面，沒分表單
+    p591_hint = tk.Label(p591_frame, text="", font=entry_font, fg="#334155", anchor="w", justify="left")
+    p591_hint.pack(fill=tk.X, pady=(0, 3))
+    p591_vars = {}
+    p591_boxes = {}
+    for _form, _fields in _P591_FORMS.items():
+        _box = tk.Frame(p591_frame)
+        p591_boxes[_form] = _box
+        _old = p591_all.get(_form) if isinstance(p591_all.get(_form), dict) else {}
+        _fv = {}
+        for _key, _lab591, _how, _opts in _fields:
+            _lab = _P591_LABEL.get(_key, _key) + "："
+            if _how in ("one", "pick"):
+                _row = tk.Frame(_box)
+                _row.pack(fill=tk.X, pady=3)
+                tk.Label(_row, text=_lab, font=label_font, width=30, anchor="e").pack(side=tk.LEFT, padx=5)
+                _v = tk.StringVar(value=str(_old.get(_key) or ""))
+                ttk.Combobox(_row, textvariable=_v, font=combo_font, width=20, state="readonly",
+                             values=[""] + list(_opts)).pack(side=tk.LEFT, padx=5)
+                _fv[_key] = _v
+            elif _how == "text":
+                _row = tk.Frame(_box)
+                _row.pack(fill=tk.X, pady=3)
+                tk.Label(_row, text=_lab, font=label_font, width=30, anchor="e").pack(side=tk.LEFT, padx=5)
+                _e = tk.Entry(_row, font=entry_font, width=10 if _key == "層高" else 34)
+                _e.insert(0, str(_old.get(_key) or ""))
+                _e.pack(side=tk.LEFT, padx=5)
+                _fv[_key] = _e
+            else:
+                _had = set(_old.get(_key) or [])
+                _vs = {}
+                for _i in range(0, len(_opts), 6):          # 一排 6 個
+                    _row = tk.Frame(_box)
+                    _row.pack(fill=tk.X, pady=2)
+                    tk.Label(_row, text=_lab if _i == 0 else "", font=label_font, width=30, anchor="e").pack(side=tk.LEFT, padx=5)
+                    for _o in _opts[_i:_i + 6]:
+                        _b = tk.BooleanVar(value=_o in _had)
+                        tk.Checkbutton(_row, text=_o, variable=_b, font=entry_font).pack(side=tk.LEFT, padx=4)
+                        _vs[_o] = _b
+                _fv[_key] = _vs
+        p591_vars[_form] = _fv
+
+    def refresh_p591(*_a):
+        """售/租、型式、用途一改，591 這區就換成那種 591 表單的欄位"""
+        try:
+            form = _p591_form({"交易類型": transaction_var.get(), "型式": type_var.get(), "用途": use_var.get()})
+        except Exception:
+            form = ""
+        for _f, _b in p591_boxes.items():
+            if _f == form:
+                _b.pack(fill=tk.X)
+            else:
+                _b.pack_forget()
+        if form:
+            p591_title.config(text=f"📤 591 刊登專用（{form}；不會印在物調表）")
+            p591_hint.config(text="按「刊登到 591」時會幫你填進 591；沒選的就照 591 預設，最後會列出來請你自己確認。\n"
+                                  "會跟著上面的「交易類型、型式、用途」自動換成那種 591 表單要的欄位。")
+        else:
+            p591_title.config(text="📤 591 刊登專用（不會印在物調表）")
+            p591_hint.config(text=f"這種物件（{transaction_var.get()}・{type_var.get() or '型式未選'}・{use_var.get() or '用途未選'}）"
+                                  "591 還不能自動刊，這區不用填。")
+
+    for _var in (transaction_var, type_var, use_var):
+        _var.trace_add('write', refresh_p591)
+    refresh_p591()
+    entries["591"] = p591_vars
+
     # 定義全選/取消選擇函數
     def select_all_industries(select: bool):
         """全選或取消選擇所有行業別（不包含其他）"""
@@ -8894,6 +8973,7 @@ def open_data_editor():
             rent_fields_frame.pack_forget()
             # 🔥 隱藏其他條件區塊（租件專用）
             other_conditions_frame.master.pack_forget()
+            p591_frame.master.pack(fill=tk.X, pady=5, before=selling_frame.master)   # 12-23 售件也有 591 專用欄
             # 🔥 隱藏稅賦配置區塊（租件專用）
             tax_frame.master.pack_forget()
             # 🔥 更新車位選單為售件選項
@@ -8929,6 +9009,7 @@ def open_data_editor():
             rent_fields_frame.pack(fill=tk.X)
             # 🔥 顯示其他條件和稅賦配置區塊（租件專用）- 插入在訴求重點之前
             other_conditions_frame.master.pack(fill=tk.X, pady=5, before=selling_frame.master)
+            p591_frame.master.pack(fill=tk.X, pady=5, before=selling_frame.master)
             tax_frame.master.pack(fill=tk.X, pady=5, before=selling_frame.master)
             # 🔥 更新車位選單為租件選項（只有「有」和「無」）
             park_combo['values'] = ["有", "無"]
@@ -10454,6 +10535,8 @@ def open_data_editor():
                 elif key == "適合行業別":
                     # 處理適合行業別複選框
                     continue
+                elif key == "591":                  # 591 刊登專用(下面另外處理)
+                    continue
                 elif key == "承辦人列表":
                     # 處理承辦人列表
                     continue
@@ -10490,6 +10573,18 @@ def open_data_editor():
                         # 處理複選框
                         適合行業別_dict[key] = widget.get()
                 data["適合行業別"] = 適合行業別_dict
+
+            # 591 刊登專用(12-22；12-23 分表單)：{表單名: {欄: 值}}，下拉/打字存文字、複選存清單；不印在物調表
+            if "591" in entries:
+                p591 = {}
+                for form, fields in entries["591"].items():
+                    p591[form] = {}
+                    for key, widget in fields.items():
+                        if isinstance(widget, dict):
+                            p591[form][key] = [o for o, v in widget.items() if v.get()]
+                        else:
+                            p591[form][key] = widget.get().strip()
+                data["591"] = p591
 
             # 處理承辦人列表
             if "承辦人列表" in entries:

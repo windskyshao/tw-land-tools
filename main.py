@@ -149,8 +149,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.9"
-BUILD_DATE = "2026-12-21"
+VERSION = "1.2.10"
+BUILD_DATE = "2026-12-23"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -199,16 +199,24 @@ def has_contacts_admin():
         return False
 
 def _contacts_headers():
-    """🔒 通訊錄只給公司同事：帶阿生地圖登入憑證(伺服器確認是不是富住通同事)；
+    """🔒 通訊錄只給公司同事：帶阿生地圖發的「短效通行證」(fyy 拿去問阿生地圖是不是富住通同事)。
+    ★12-23 資安：原本把完整的阿生地圖登入憑證交給 fyy → fyy 或那條連線外洩就能冒用整個帳號。
+    通行證只能問「是不是同事」、1 小時作廢。換不到(阿生地圖連不上)→當連線失敗，不要當成沒登入(否則會誤清掉登入)。
     舊共用權杖只在過渡期(到 2026-11-15)還有效，先一起帶著"""
     h = {'X-Contacts-Token': CONTACTS_DL_TOKEN}
     try:
         import landmap_login
-        t = landmap_login.token()
-        if t:
-            h['X-Landmap-Session'] = t
     except Exception:
-        pass
+        return h
+    try:
+        t = landmap_login.fyy_ticket()
+    except landmap_login.TicketNetError as e:
+        import requests
+        raise requests.exceptions.ConnectionError(str(e))
+    except Exception:
+        t = ""
+    if t:
+        h['X-Landmap-Ticket'] = t
     return h
 
 
@@ -9076,6 +9084,12 @@ def open_quick_lookup(text):
                 root.after(300, _transcript_intake)
 
     update_message(f"🔎 查詢「{text}」…（結果會開新視窗）")
+    # 12-23 使用者：在下方輸入欄打新地址，左邊「歡迎回來」彈窗還蓋在快速建立案件上 → 開始查就關掉它
+    try:
+        import next_step_popup
+        next_step_popup.close()
+    except Exception:
+        pass
     # 🔥 寫「程式資料夾的 data.json 主檔」(跟地籍便民一樣)，再由 quick_case 備份到案件資料夾/4.其他相關。
     #    不能用 get_data_json_path()：它回傳的是「目前案件資料夾裡的備份」，建新案件會把新資料寫進舊案件的備份、主檔反而沒更新
     quick_case.open_quick_case(root, text, os.path.join(PROGRAM_DIR, 'data.json'), BASE_DIR, on_saved=on_saved, log=update_message,
@@ -11446,6 +11460,15 @@ def _solo_origin_cleanup(st, tdir):
     return moved
 
 
+def _tax_pdf_ok(p):
+    """12-22 Dot：土增稅 PDF 是空檔或沒寫完 → 不算「已經算好了」"""
+    try:
+        import case_attach as _CA
+        return _CA.file_ok(p)
+    except ImportError:
+        return os.path.getsize(p) > 0
+
+
 def _solo_tax_pdf(case_dir, t0):
     """這次(t0 之後)結構化程式裡算好的土增稅試算表 PDF；沒有回 None"""
     d = os.path.join(case_dir, "1.基本資料")
@@ -11453,7 +11476,7 @@ def _solo_tax_pdf(case_dir, t0):
     try:
         for n in os.listdir(d):
             p = os.path.join(d, n)
-            if n.startswith("01_土地增值稅_程式試算") and n.lower().endswith(".pdf"):
+            if n.startswith("01_土地增值稅_程式試算") and n.lower().endswith(".pdf") and _tax_pdf_ok(p):
                 t = os.path.getmtime(p)
                 if t >= t0 - 2 and (best is None or t > best[0]):
                     best = (t, p)
@@ -12318,8 +12341,8 @@ def _cf_next_after_struct():
     if skip:
         text += "\nⓘ 程式判斷可以不用：" + "；".join(skip)
     # 12-21 使用者：結構化完要判斷土增稅算了沒 → 提醒裡說清楚(算過＝不用再勾；沒算＝最上面財政部土增稅會一起算)
-    import glob as _g
-    if _g.glob(os.path.join(case["folder"], "1.基本資料", "01_土地增值稅_*")):
+    # 12-22 Dot：只看檔名不夠，空檔、沒寫完的 PDF 不算算好了
+    if CA.tax_files(case["folder"], "01_土地增值稅_*"):
         text += "\n✓ 土增稅已經算好了（1.基本資料），不用再算。"
     else:
         text += "\n💰 土增稅還沒算：清單最上面的「財政部土增稅」勾著，會跟附件一起算。"
@@ -12336,6 +12359,16 @@ def _cf_step_go(step):
     return a[0].replace("▶", "").strip(), (lambda k=a[1]: _cf_action(k))
 
 
+def _quick_case_open():
+    """快速建立案件視窗還開著嗎(下方輸入欄打了地址/地號)"""
+    try:
+        import quick_case
+        w = quick_case._QC.get("w")
+        return bool(w is not None and w.top.winfo_exists())
+    except Exception:
+        return False
+
+
 def _cf_popup(headline, step_line="", detail="", lines=(), go=None):
     """12-10 使用者：提醒要用彈窗(跟開始面板同一套配色)"""
     try:
@@ -12346,7 +12379,11 @@ def _cf_popup(headline, step_line="", detail="", lines=(), go=None):
         title = (_cf_case() or {}).get("title", "")
 
         def _show():
+            if _quick_case_open():           # 12-23 正在快速建立案件(打了新地址)→ 不跳上一件的提醒蓋在上面
+                return
             next_step_popup.show(root, headline, title, step_line, detail, lines, go)
+        if _quick_case_open():
+            return
         try:
             import feature_tips
             feature_tips.when_closed(_show)  # 新功能提示還在跳 → 看完再彈(不疊在一起)

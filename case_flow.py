@@ -169,9 +169,11 @@ def scan(case, stage="委託", running=None, account=None):
             [("結構化", "struct", bool(got))], tip="把謄本 PDF 轉成資料：面積、持分、所有權人、前次移轉現值…")
 
     # ⑤ 土地增值稅
-    pt = _glob(f, "1.基本資料/01_土地增值稅_程式試算*")
-    ft = _glob(f, "1.基本資料/01_土地增值稅_財政部版*")
-    kt = _glob(f, "1.基本資料/01-1_土地增值稅_高雄市版*")
+    # 12-22 Dot：空檔、沒寫完的 PDF 不算算好了
+    ok = CA.file_ok if CA else (lambda p: os.path.getsize(p) > 0)
+    pt = [p for p in _glob(f, "1.基本資料/01_土地增值稅_程式試算*") if ok(p)]
+    ft = [p for p in _glob(f, "1.基本資料/01_土地增值稅_財政部版*") if ok(p)]
+    kt = [p for p in _glob(f, "1.基本資料/01-1_土地增值稅_高雄市版*") if ok(p)]
     if pt or ft or kt:
         add("tax", "調", "土地增值稅", "done",
             "　".join(x for x in ("試算 ✓" if pt else "", "財政部 ✓" if ft else "", "高雄市 ✓" if kt else "") if x),
@@ -1344,7 +1346,7 @@ class Guide(tk.Frame):
         self._redraw()
 
     # 清單點一行：上面大卡片換成那一步，並直接打開「先看一下」的東西(不會花錢、不會自己跑一長串的)；
-    # 要付費或會覆蓋的(調謄本、重做結構化)只換卡片、閃一下，讓使用者自己按大按鈕
+    # 要付費或會自己跑一長串的(調謄本、財政部土增稅)只換卡片、閃一下，讓使用者自己按大按鈕
     def _click_act(self, s):
         k, st = s["key"], s["state"]
         if st == "lock":
@@ -1352,7 +1354,9 @@ class Guide(tk.Frame):
         return {"query": "query_list",                     # 附件：先開清單看每一項(查無資料的也看得到)
                 "map": "cadastral", "photo": "folder_photo", "editor": "editor",
                 "deliver": "owner_pack" if self.stage == "開發" else "merge",   # 合併列印會先讓你勾選、預覽
-                "struct": "struct" if st != "done" else None,
+                # 12-22 使用者：要重做結構化，點了清單沒反應，原來還要再按上面的「重做」→ 點了就開
+                # (會先問電子／電傳，不會一點就蓋掉資料)
+                "struct": "struct",
                 "tax": "tax_fin" if st != "done" else None,
                 # 12-09 使用者：清單點「10. 匯出」就要動作，不用再點上面大按鈕(匯出不花錢，只是複製一份到公司共用的地方)
                 "export": "export_open" if st == "done" else "export",

@@ -112,6 +112,17 @@ def parse_output(lines):
     return out
 
 
+def xlsx_of(pdf):
+    """結果 PDF「01_土地增值稅_程式試算_X.pdf」→ 同一次的試算表「01.1_土地增值稅_程式試算_X.xlsx」；沒有回空字串"""
+    if not pdf:
+        return ""
+    d, n = os.path.split(pdf)
+    if not n.startswith("01_"):
+        return ""
+    x = os.path.join(d, "01.1_" + n[3:-4] + ".xlsx") if n.lower().endswith(".pdf") else ""
+    return x if x and os.path.exists(x) else ""
+
+
 def clean(line):
     s = _ANSI.sub("", line).rstrip()
     if s.startswith("__PROGRESS__") or s.startswith("[DEBUG]"):
@@ -168,6 +179,11 @@ def run_tax_window(master, json_path, base_dir, wait=True):
         if state["pdf"] and os.path.exists(state["pdf"]):
             os.startfile(state["pdf"])
 
+    def open_xlsx():
+        x = xlsx_of(state["pdf"])
+        if x:
+            os.startfile(x)
+
     def open_dir():
         p = state["pdf"]
         d = os.path.dirname(p) if p else ""
@@ -185,7 +201,9 @@ def run_tax_window(master, json_path, base_dir, wait=True):
 
     close_b = btn("關閉", close)
     close_b.pack(side="right")
-    pdf_b = btn("📄 打開試算表", open_pdf, "#55B092")
+    # 12-22 使用者：「打開試算表」開的是結果 PDF，不是試算表 → 分成兩顆，各開各的
+    xlsx_b = btn("📊 打開試算表（Excel）", open_xlsx, "#55B092")
+    pdf_b = btn("📄 打開結果（PDF）", open_pdf)
     dir_b = btn("📂 打開資料夾", open_dir)
     win.protocol("WM_DELETE_WINDOW", close)
     win.bind("<Escape>", lambda e: close())
@@ -214,6 +232,8 @@ def run_tax_window(master, json_path, base_dir, wait=True):
             where = os.path.dirname(r["pdf"]) if r["pdf"] else ""
             sub.config(text=f"試算表存在：{where}" if where else "試算完成")
             if r["pdf"]:
+                if xlsx_of(r["pdf"]):
+                    xlsx_b.pack(side="right", padx=(0, 10))
                 pdf_b.pack(side="right", padx=(0, 10))
                 dir_b.pack(side="right", padx=(0, 10))
         else:

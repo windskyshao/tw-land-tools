@@ -75,6 +75,35 @@ def token():
     return (d or {}).get("token")
 
 
+class TicketNetError(Exception):
+    """有登入，但跟阿生地圖換通行證失敗(連不上/暫停)。呼叫端要當「連不上」處理，不可當成登入失效清掉登入。"""
+
+
+_TICKET = {"t": "", "tok": "", "exp": 0}
+
+
+def fyy_ticket():
+    """★12-23 資安：通訊錄同步改送 fyy「短效通行證」(只能問是不是同事、1 小時作廢)，不再把完整登入憑證交給 fyy。
+    回通行證字串；沒登入或登入已失效回 ""；有登入但換不到 → 丟 TicketNetError。"""
+    import time
+    tok = token()
+    if not tok:
+        return ""
+    now = time.time()
+    if _TICKET["t"] and _TICKET["tok"] == tok and _TICKET["exp"] - 120 > now:
+        return _TICKET["t"]
+    try:
+        j = _req("/api/auth/fyy_ticket", tok, method="POST", timeout=20)
+    except Exception as e:
+        raise TicketNetError(f"連不上阿生地圖：{e}")
+    if j.get("status") == "OK" and j.get("ticket"):
+        _TICKET.update(t=j["ticket"], tok=tok, exp=now + int(j.get("ttl") or 3600))
+        return j["ticket"]
+    if j.get("status") == "LOGIN_REQUIRED":
+        return ""
+    raise TicketNetError(j.get("msg") or "阿生地圖暫時無法使用")
+
+
 def call(path):
     """帶登入憑證呼叫阿生地圖 API(給之後的周邊行情、行情推估用)"""
     return _req(path, token())
