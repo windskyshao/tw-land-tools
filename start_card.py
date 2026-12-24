@@ -164,6 +164,31 @@ def raise_now(w):
             pass
 
 
+def open_dialogs(root, skip=()):
+    """本程式現在開著、看得到的對話框(掛在別的視窗底下的 Toplevel，例：「載入成功」)，skip 裡的不算"""
+    skip_ids = {str(w_) for w_ in skip if w_ is not None}
+    out = []
+
+    def walk(w):
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            return
+        for k in kids:
+            if not isinstance(k, tk.Toplevel):
+                continue
+            try:
+                # 沒邊框的(其他小卡、提示框)不算對話框，免得兩張小卡互相搶上面
+                if (str(k) not in skip_ids and k.winfo_viewable() and k.state() == "normal"
+                        and str(k.wm_transient() or "") and not k.overrideredirect()):
+                    out.append(k)
+            except Exception:
+                pass
+            walk(k)
+    walk(root)
+    return out
+
+
 def keep_above_main(root, wins_fn, every=400):
     """12-11 使用者：彈窗還是在最上面、點別的程式還被擋 → 這些視窗完全不設「最上層」(Windows 自己會讓你點的程式蓋過去，
     就算主程式在忙也一樣)；只有主程式(或這些視窗自己)在最前面時，把它們放回主程式上面。
@@ -178,7 +203,8 @@ def keep_above_main(root, wins_fn, every=400):
         r = _fg_state()
         if r is not None and r[0]:
             fg = r[1]
-            mine = {_hwnd(root)} | {_hwnd(w_) for w_ in wins}
+            dlgs = open_dialogs(root, wins)
+            mine = {_hwnd(root)} | {_hwnd(w_) for w_ in wins} | {_hwnd(d) for d in dlgs}
             if fg in mine:
                 for w_ in wins:
                     try:
@@ -187,6 +213,10 @@ def keep_above_main(root, wins_fn, every=400):
                     except Exception:
                         pass
                     raise_now(w_)
+                # 12-24 使用者：歡迎小卡把「載入成功」那種對話框擋住，點了還是被擋
+                #   → 開著的對話框一律放回小卡上面(小卡只壓主程式，不壓對話框)
+                for d in dlgs:
+                    raise_now(d)
         try:
             root.after(every, tick)
         except Exception:

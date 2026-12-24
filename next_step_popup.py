@@ -149,8 +149,18 @@ def show(root, headline, case_name="", step_line="", detail="", lines=(), go=Non
     tw.geometry(f"{W}x{H}+{x}+{y}")
     tw.deiconify()
     try:
+        from start_card import open_dialogs, raise_now
+        dlgs = open_dialogs(root, [tw])
+    except Exception:
+        dlgs, raise_now = [], None
+    try:
         tw.lift()
-        tw.focus_force()
+        if dlgs:
+            # 12-24 使用者：已經開著的對話框(例：「載入成功」)不要被小卡蓋住、也別搶走它的焦點
+            for d in dlgs:
+                raise_now(d)
+        else:
+            tw.focus_force()
     except tk.TclError:
         pass
     tw._pos = (x, y, W, H)

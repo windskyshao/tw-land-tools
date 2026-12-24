@@ -149,8 +149,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.10"
-BUILD_DATE = "2026-12-23"
+VERSION = "1.2.11"
+BUILD_DATE = "2026-12-24"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -3728,6 +3728,84 @@ def _swap_back_aside(data_json_path):
     return os.path.join(std, "4.其他相關", "data.json")
 
 
+def _case_load_summary(data_list, trans_path=None, limit=8):
+    """「載入成功」視窗要列的地號、建號(12-24 使用者：載入別的案件要看得到地段地號、建號)。
+    地號照 data.json 每一筆；建號 data.json 沒有，從謄本結構化檔的建物謄本拿。同段的合成一行"""
+    import re
+
+    def _group(pairs):
+        order, nums = [], {}
+        for sec, n in pairs:
+            if sec not in nums:
+                order.append(sec)
+                nums[sec] = []
+            if n not in nums[sec]:
+                nums[sec].append(n)
+        total = sum(len(v) for v in nums.values())
+        parts, shown = [], 0
+        for sec in order:
+            take = nums[sec][:max(0, limit - shown)]
+            shown += len(take)
+            if take:
+                parts.append(f"{sec} {'、'.join(take)}")
+        text = "；".join(parts)
+        if total > shown:
+            text += f"…等共 {total} 筆"
+        elif total > 1:
+            text += f"（共 {total} 筆）"
+        return text
+
+    lands = []
+    for d in data_list or []:
+        if not isinstance(d, dict):
+            continue
+        sec = f"{d.get('area', '')}{d.get('section', '')}".strip()
+        n = str(d.get('lot_number', '') or '').strip()
+        if sec or n:
+            lands.append((sec, n))
+    blds = []
+    if trans_path:
+        try:
+            with open(trans_path, encoding="utf-8") as f:
+                recs = json.load(f)
+        except Exception:
+            recs = []
+        for r in recs if isinstance(recs, list) else []:
+            info = (r.get("基本資訊") or {}) if isinstance(r, dict) else {}
+            s = str(info.get("地號建號", "") or "")
+            if "建號" not in s:
+                continue
+            m = re.search(r'(.+?段)\s*-?\s*(\d+)(?:-(\d+))?', s)
+            if not m:
+                continue
+            n = str(int(m.group(2)))
+            if m.group(3) and int(m.group(3)):
+                n += f"-{int(m.group(3))}"
+            # 12-24 使用者：建號也要秀門牌(建物謄本標示部的「建物門牌」)
+            mark = (r.get("標示部") or {}) if isinstance(r.get("標示部"), dict) else {}
+            door = str(mark.get("建物門牌") or mark.get("門牌") or "").strip()
+            door = door.translate(str.maketrans("０１２３４５６７８９－", "0123456789-"))
+            key = (m.group(1).strip(), n)
+            if key not in [b[:2] for b in blds]:
+                blds.append(key + (door,))
+    lines = []
+    if lands:
+        lines.append(f"地號：{_group(lands)}")
+    if blds:
+        def _one(b):
+            return f"{b[0]} {b[1]}" + (f"　門牌：{b[2]}" if b[2] else "　（謄本沒寫門牌）")
+        if len(blds) == 1:
+            lines.append(f"建號：{_one(blds[0])}")
+        else:
+            lines.append(f"建號（共 {len(blds)} 筆）：")
+            lines += [f"  ・{_one(b)}" for b in blds[:limit]]
+            if len(blds) > limit:
+                lines.append(f"  …還有 {len(blds) - limit} 筆沒列")
+    elif trans_path:
+        lines.append("建號：謄本裡沒有建物")
+    return "\n".join(lines)
+
+
 def _load_case_data_json(data_json_path, show_dialog=True):
     """把某個案件的 4.其他相關/data.json 載入成目前案件(並連動找它的謄本結構化 JSON)。
     「載入案件 data.json」和開始面板「切到最近的案件」共用；回傳 True＝載入成功"""
@@ -3839,9 +3917,14 @@ def _load_case_data_json(data_json_path, show_dialog=True):
 
                 # 🔥 最後才顯示對話框（這樣狀態列已經更新完成）
                 if show_dialog:
+                    try:
+                        _summary = _case_load_summary(data_list, found_trans)
+                    except Exception:
+                        _summary = ""
+                    _summary = _summary or f"筆數：{len(data_list)}"
                     show_large_message(
                         "載入成功",
-                        f"已開啟案件\n\n案件：{info}\n筆數：{len(data_list)}{trans_status_text}"
+                        f"已開啟案件\n\n案件：{info}\n{_summary}{trans_status_text}"
                     )
                 return True
             else:
@@ -9855,6 +9938,28 @@ def _update_download_all(updates, temp_dir, exe_dir, prog):
     return download_results
 
 
+def _bat_wait_main_closed(current_exe):
+    """updater/復原 bat 用：複製前確認這個資料夾的主程式真的都關了(按名稱找、有路徑的要對得上)，
+    15 秒還關不掉就停下來請使用者自己關、按任意鍵再檢查。★12-24 同事更新時主程式沒關掉→
+    robocopy 每個檔「被別的程式使用」一直重試、看起來無限重複，還會留下一半新一半舊的 _internal"""
+    return [
+        f'set "UPD_EXE={current_exe}"',
+        ':wait_main_closed',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:UPD_EXE; for($i=0;$i -lt 15;$i++){ '
+        '$r=@(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($p)) -ErrorAction SilentlyContinue | '
+        'Where-Object { -not $_.Path -or $_.Path -eq $p }); if($r.Count -eq 0){ exit 0 }; '
+        '$r | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }; exit 1"',
+        'if errorlevel 1 (',
+        '    echo.',
+        '    echo [!] 地籍資料查詢系統 還開著，檔案被佔住沒辦法更新（目前什麼都還沒改）。',
+        '    echo     請把「地籍資料查詢系統」的視窗都關掉（關不掉就用工作管理員結束它），',
+        '    echo     關好之後，在這個黑色視窗按任意鍵繼續。',
+        '    pause',
+        '    goto wait_main_closed',
+        ')',
+    ]
+
+
 def _finish_multi_update(updates, download_results, temp_dir, exe_dir, current_exe):
     """(主執行緒) 全部下載好之後：產生 updater.bat → 提示 → 啟動 updater、關閉主程式"""
     import subprocess
@@ -9877,6 +9982,10 @@ def _finish_multi_update(updates, download_results, temp_dir, exe_dir, current_e
         # 🔥 用 taskkill 確認 main exe 真的關了（雖然 sys.exit 應該已關，但保險起見）
         'taskkill /F /IM 地籍資料查詢系統.exe 2>nul',
         'timeout /t 2 /nobreak > nul',
+        # ★12-24 同事更新時主程式根本沒關掉(視窗還開著)→ robocopy 每個檔「被別的程式使用」一直重試、看起來無限重複，
+        #   而且會留下一半新一半舊的 _internal。→ 複製前確認這個資料夾的主程式真的都關了；關不掉就請使用者自己關，
+        #   關好才往下做(什麼都還沒動到)
+    ] + _bat_wait_main_closed(current_exe) + [
         '',
         # 🔥 程式資料夾寫不進去(權限被收緊、裝在別的帳號建的資料夾…)→ 跳 UAC 用系統管理員身分重跑這個 bat
         #    路徑放環境變數傳給 PowerShell，中文路徑不用再跳脫引號
@@ -10128,6 +10237,7 @@ def restore_previous_version():
         'timeout /t 8 /nobreak > nul',
         'taskkill /F /IM 地籍資料查詢系統.exe 2>nul',
         'timeout /t 2 /nobreak > nul',
+    ] + _bat_wait_main_closed(current_exe) + [
         f'robocopy "{bk_dir}\\_internal" "{exe_dir}\\_internal" /E /R:10 /W:2 /NFL /NDL /NJH /NJS',
         'if errorlevel 8 ( echo [X] restore _internal failed & pause & exit /b 1 )',
         f'copy /Y "{bk_exe}" "{current_exe}" >nul',
