@@ -4351,6 +4351,11 @@ def parse_land_lots_from_data(data):
         traceback.print_exc()
         return []
 
+def _prev_store(stores, idx):
+    """承辦人第 idx 組往上找最近一組有選的店別(都沒有回 "")"""
+    return next((s for s in reversed(stores[:idx]) if s), "")
+
+
 def open_data_editor():
     """開啟資料編輯視窗"""
 
@@ -10037,6 +10042,14 @@ def open_data_editor():
                 agent_phone_labels[idx].config(text="")
 
         name_var.trace('w', lambda *args, idx=i: on_name_change(idx))
+
+        # 12-24 使用者：第一組選好了，第二組直接點姓名就好 → 這組還沒選店時，點開姓名下拉先帶上一組(往上找最近一組有選的)的店
+        def on_name_post(idx=i):
+            if idx and not agent_store_vars[idx].get():
+                prev = _prev_store([v.get() for v in agent_store_vars], idx)
+                if prev:
+                    agent_store_vars[idx].set(prev)      # 觸發 on_store_change → 姓名清單換成這家店的人
+        name_combo.configure(postcommand=on_name_post)
 
         # 初始化：載入已儲存的值
         if i < len(saved_agents):

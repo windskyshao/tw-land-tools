@@ -1325,6 +1325,7 @@ class Guide(tk.Frame):
             for w in fr.winfo_children():
                 w.destroy()
         self.lst.configure(height=1)
+        self._det_lbl = None
         self._draw_cur(main, cur, auto)
         if self.busy:                       # 程式執行中：收起清單，讓訊息框大一點(子程式的提問在那裡)
             tk.Label(self.lst, text="（程式執行中，步驟清單先收起來）",
@@ -1335,6 +1336,20 @@ class Guide(tk.Frame):
         self.card._fit()
         if self.cat:
             self.cat.set_mode("work" if self.busy else ("done" if self.note or not auto else "idle"))
+
+    def update_detail(self, steps, key, text):
+        """12-24 使用者：附件縮小在背景查時，主程式每一、二秒閃一下(「還剩約幾秒」一變就整張卡片拆掉重畫)
+        → 只有這行進度字變了：直接改那個字，不重畫。畫面上沒有這行(看的是別的步驟)也只記下來，下次重畫就是新的"""
+        if self._last:
+            self._last = (steps,) + tuple(self._last[1:])
+        k_lbl = getattr(self, "_det_lbl", None)
+        if not k_lbl or k_lbl[0] != key:
+            return
+        try:
+            if k_lbl[1].winfo_exists() and k_lbl[1].cget("text") != text:
+                k_lbl[1].configure(text=text)
+        except tk.TclError:
+            pass
 
     def _redraw(self):
         if self._last:
@@ -1495,8 +1510,10 @@ class Guide(tk.Frame):
         if cur.get("items"):
             self._draw_items(box, cur["items"], pad)
         elif cur["detail"] and st not in ("lock", "done"):
-            _autowrap(tk.Label(box, text=cur["detail"], font=(FAM, 13), bg=ORANGE_BG, fg=INK2, anchor="w",
-                               justify="left")).pack(fill=tk.X, **pad)
+            lbl = _autowrap(tk.Label(box, text=cur["detail"], font=(FAM, 13), bg=ORANGE_BG, fg=INK2, anchor="w",
+                                     justify="left"))
+            lbl.pack(fill=tk.X, **pad)
+            self._det_lbl = (cur["key"], lbl)
         acts = [a for a in cur["actions"] if a[1] != "query_stop"]
         big, small = acts[:2], acts[2:]
         if big:

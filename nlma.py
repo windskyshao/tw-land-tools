@@ -897,7 +897,7 @@ def run_query_session():
                 print(f"\033[96m開始處理資料：city={city}, area={area}, section={section}, lot_number={lot_number}\033[0m", flush=True)
                 select_city(city)
 
-                status, results = perform_search("4", city, area, section, lot_number)
+                status, results = _search_lot(city, area, section, lot_number)
             
             elif query_type == "2":  # 建築地址查詢
                 city = address_data.get('city', '')
@@ -1220,7 +1220,7 @@ def test():
                         select_city(city)
 
                         # 只執行建築地號查詢（對應原代碼中的類型"4"）
-                        status, results = perform_search("4", city, area, section, lot_number)
+                        status, results = _search_lot(city, area, section, lot_number)
 
                         # 處理查詢結果
                         if status == "manual_exit":
@@ -1756,6 +1756,9 @@ def select_section(section_name):
                 return True
 
             if _sec_no_pick(section_name):   # ★12-18 背景(網頁版案件附件)沒人能手選→這筆放棄，不進下面的詢問迴圈
+                return False
+            if _QUIET_SECTION[0]:   # ★12-24 自動改試母地號的舊段名：選單沒有這個段就跳過，不要叫人手選
+                print(f"\033[93m（選單裡沒有「{section_name}」，跳過）\033[0m", flush=True)
                 return False
             print(f"無法找到地段：{section_name}，可用選項為：", flush=True)
             while True: #加入了 While 無限迴圈，強制使用者在這裏輸入。
@@ -2597,6 +2600,57 @@ def scroll_until_element_visible(element, max_attempts=10):
         time.sleep(0.5)  # 等待頁面載入
     return False
 
+_QUIET_SECTION = [False]
+
+
+def _parent_lot_candidates(section, lot_number):
+    """分割前的母地號候選 [(段名, 母號)]。
+    ★12-24 使用者：某案 OO段一小段 123-4 用本地號查無，土地標示部「分割自123地號」「原段名為OO段」，
+    執照其實登記在分割前的 OO段123（同一批建照好幾戶）。→ 有子號才試：同段的母號、再試去掉「X小段」的舊段名。"""
+    t = str(lot_number or "").translate(str.maketrans("０１２３４５６７８９－", "0123456789-")).replace(" ", "")
+    m = re.fullmatch(r"(\d+)-(\d+)", t)
+    if not m or int(m.group(2)) == 0:
+        return []
+    mother = str(int(m.group(1)))
+    out = [(section, mother)]
+    old = re.sub(r"[一二三四五六七八九十0-9]+小段$", "", section or "")
+    if old and old != section:
+        out.append((old, mother))
+    return out
+
+
+def _search_lot(city, area, section, lot_number):
+    """建築地號查詢；高雄本地號查無 → 自動改查分割前的母地號（不多問問題，查到的標「可能」）。"""
+    status, results = perform_search("4", city, area, section, lot_number)
+    if status != "no_data" or "高雄" not in str(city or ""):
+        return status, results
+    for i, (sec, mother) in enumerate(_parent_lot_candidates(section, lot_number)):
+        print(f"\n\033[93m本地號「{section}{lot_number}」查無 → 改查分割前的母地號「{sec}{mother}」"
+              f"（執照常登記在分割前的母地號）\033[0m", flush=True)
+        try:
+            driver.get("https://cloudbm.nlma.gov.tw/CPTL/cpt0407m.do?")
+            time.sleep(2)
+            select_city(city)
+        except Exception as e:
+            print(f"重新開啟查詢頁失敗：{e}", flush=True)
+            break
+        _QUIET_SECTION[0] = i > 0          # 舊段名(去掉小段)選單裡可能沒有 → 沒有就跳過，不問人
+        try:
+            s2, r2 = perform_search("4", city, area, sec, mother)
+        finally:
+            _QUIET_SECTION[0] = False
+        if s2 == "success" and r2:
+            print(f"\033[93m用母地號「{sec}{mother}」查到 {len(r2)} 筆。母地號上常是同一批蓋的好幾戶，"
+                  f"這一戶「可能」是其中一張，請對照門牌、起造人、樓層確認。\033[0m", flush=True)
+            for r in r2:   # ★12-25 Dot：只有一筆會自動存檔，檔名要看得出是母地號候選、不是確定
+                if isinstance(r, dict):
+                    r["_parent_lot"] = f"{sec}{mother}"
+            return s2, r2
+        if s2 != "no_data":
+            return s2, r2
+    return status, results
+
+
 def perform_search(query_type, city, area, section, lot_number, address=None, license_number=None):
     global CURRENT_QUERY_DESCRIPTION
     global SHOULD_EXIT_PROGRAM  # 增加這一行
@@ -3342,6 +3396,10 @@ def click_and_save_pdf(result, base_directory):
         # 設置檔名
         sanitized_name = (license_number or "執照").replace("/", "_").replace("\\", "_").strip()
         filename = f"02_使用執照-{sanitized_name}.pdf"
+        if result.get("_parent_lot"):   # ★12-25 從分割前母地號查到的 → 只是候選，檔名標出來
+            filename = f"02_使用執照-母地號候選-{sanitized_name}.pdf"
+            print(f"\033[93m這張是用母地號「{result['_parent_lot']}」查到的候選，"
+                  f"存成「{filename}」，請對門牌確認是不是這一戶。\033[0m", flush=True)
         filepath = os.path.join(pdf_directory, filename)
 
         # 保存頁面為 PDF

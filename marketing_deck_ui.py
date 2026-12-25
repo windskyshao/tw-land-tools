@@ -879,8 +879,10 @@ def _step_photos(root, photos, facts, state, sc, W):
     for i, p in enumerate(photos):
         fr = tk.Frame(body, bg="white", highlightthickness=1, highlightbackground=UNUSED, padx=6, pady=6)
         fr.grid(row=i // cols, column=i % cols, padx=8, pady=8, sticky="n")
-        img_lbl = tk.Label(fr, bg="#E2E8F0", image=blank, bd=0)
+        img_lbl = tk.Label(fr, bg="#E2E8F0", image=blank, bd=0, cursor="hand2")
         img_lbl.pack()
+        # 12-24 使用者：挑照片時點照片也要能放大預覽(跟②頁面內容的縮圖同一個大圖視窗：滾輪縮放、拖曳)
+        img_lbl.bind("<Button-1>", lambda e, p=p: _preview(root, p["path"], p["name"]))
         name = ("⭐ " if p["ad"] else "") + p["name"]
         tk.Label(fr, text=name, font=(FAM, 12), fg=INK, bg="white", wraplength=TW, justify="left").pack(anchor="w", pady=(4, 2))
         v = tk.StringVar(master=root, value=p["cat"])

@@ -149,8 +149,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.11"
-BUILD_DATE = "2026-12-24"
+VERSION = "1.2.12"
+BUILD_DATE = "2026-12-25"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -3755,24 +3755,37 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
             text += f"（共 {total} 筆）"
         return text
 
+    _fw = str.maketrans("０１２３４５６７８９－—–", "0123456789---")
+
+    def _num(t):
+        """地號/建號正規化(Dot 12-24)：0001-0000、1、１ 都是「1」；0100-0001 → 100-1"""
+        t = str(t or "").strip().translate(_fw).replace("地號", "").replace("建號", "")
+        mm = re.fullmatch(r"(\d+)(?:-(\d+))?", t)
+        if not mm:
+            return t
+        return str(int(mm.group(1))) + (f"-{int(mm.group(2))}" if mm.group(2) and int(mm.group(2)) else "")
+
     lands = []
     for d in data_list or []:
         if not isinstance(d, dict):
             continue
         sec = f"{d.get('area', '')}{d.get('section', '')}".strip()
-        n = str(d.get('lot_number', '') or '').strip()
+        n = _num(d.get('lot_number', ''))
         if sec or n:
             lands.append((sec, n))
     blds = []
+    bad = False                                      # 結構化檔讀不到/格式不對：不能說「沒有建物」(Dot 12-24)
     if trans_path:
         try:
             with open(trans_path, encoding="utf-8") as f:
                 recs = json.load(f)
         except Exception:
-            recs = []
-        for r in recs if isinstance(recs, list) else []:
+            recs = None
+        if not isinstance(recs, list):
+            bad, recs = True, []
+        for r in recs:
             info = (r.get("基本資訊") or {}) if isinstance(r, dict) else {}
-            s = str(info.get("地號建號", "") or "")
+            s = str(info.get("地號建號", "") or "").translate(_fw)
             if "建號" not in s:
                 continue
             m = re.search(r'(.+?段)\s*-?\s*(\d+)(?:-(\d+))?', s)
@@ -3784,10 +3797,13 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
             # 12-24 使用者：建號也要秀門牌(建物謄本標示部的「建物門牌」)
             mark = (r.get("標示部") or {}) if isinstance(r.get("標示部"), dict) else {}
             door = str(mark.get("建物門牌") or mark.get("門牌") or "").strip()
-            door = door.translate(str.maketrans("０１２３４５６７８９－", "0123456789-"))
+            door = door.translate(_fw)
             key = (m.group(1).strip(), n)
-            if key not in [b[:2] for b in blds]:
+            old = next((i for i, b in enumerate(blds) if b[:2] == key), None)
+            if old is None:
                 blds.append(key + (door,))
+            elif door and not blds[old][2]:          # 同建號重複：門牌取有寫的那筆(Dot 12-24)
+                blds[old] = key + (door,)
     lines = []
     if lands:
         lines.append(f"地號：{_group(lands)}")
@@ -3801,6 +3817,8 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
             lines += [f"  ・{_one(b)}" for b in blds[:limit]]
             if len(blds) > limit:
                 lines.append(f"  …還有 {len(blds) - limit} 筆沒列")
+    elif bad:
+        lines.append("建號：謄本結構化檔讀不到，請打開謄本確認")
     elif trans_path:
         lines.append("建號：謄本裡沒有建物")
     return "\n".join(lines)
@@ -8881,9 +8899,11 @@ def _transcript_intake_run(force=False):
     if not force:
         if cov and all(ok for _t, ok in cov):
             update_message(f"📄 【{name}】每一筆都已經有謄本（在「0.謄本」）")
+            root.after(300, lambda: _cf_guide_next(f"【{name}】的謄本都有了！"))     # 12-24 也要說下一步做什麼
             return                              # 每一筆都有謄本了(例：同名舊案件接著用)
         if selected_json_path and not _structured_problem():
             update_message(f"📄 【{name}】已經接上這件的謄本結構化資料")
+            root.after(300, lambda: _cf_guide_next(f"【{name}】的謄本結構化已經接上了！"))
             return                              # output 已經自動接上這件的結構化資料
     missing = [t for t, ok in cov if not ok]
     ans = show_large_choice(
@@ -8898,6 +8918,7 @@ def _transcript_intake_run(force=False):
         _intake_import(dl, case_dir, name, targets)
     else:
         update_message(f"📄 謄本先不處理（{len(missing)} 筆還沒有謄本）。要調：【謄本與土增稅】全國地政電子謄本／電傳資訊系統")
+        root.after(300, lambda: _cf_guide_next("謄本先不處理。"))
 
 
 def _intake_remember(case_dir, answer):
@@ -9159,12 +9180,24 @@ def open_quick_lookup(text):
                            kind="ask", ok="還有，繼續查", cancel="沒有了",
                            cancel_color="#55B092", center_screen=True):   # 12-04 使用者：放正中間、「沒有了」也上色
             quick_case.set_intent("add", name)
-            update_message(f"➕ 接著查下一筆，查好按「加入 {name}」")
+            update_message(f"➕ 接著查下一筆，查好按「加入 {name}」；沒有要加了按面板上的「✓ 沒有要加了」")
+
+            def _add_done():            # 12-24 面板按「沒有要加了」/關閉 → 跟這裡選「沒有了」一樣接著問謄本
+                update_message(f"✓ {name} 不再加了")
+                _after_adding()
+            quick_case.ON_ADD_DONE[0] = _add_done
             open_quick_panel()
         else:
             quick_case.set_intent(None)
-            if _intake.pop("pending", False):
-                root.after(300, _transcript_intake)
+            quick_case.ON_ADD_DONE[0] = None
+            _after_adding()
+
+    def _after_adding():
+        """加完了(選「沒有了」或面板按「沒有要加了」)：要問謄本就問(問完它會帶下一步)；不用問 → 直接說下一步做什麼"""
+        if _intake.pop("pending", False):
+            root.after(300, _transcript_intake)
+        else:
+            root.after(300, lambda: _cf_guide_next("案件資料建好了！"))
 
     update_message(f"🔎 查詢「{text}」…（結果會開新視窗）")
     # 12-23 使用者：在下方輸入欄打新地址，左邊「歡迎回來」彈窗還蓋在快速建立案件上 → 開始查就關掉它
@@ -9939,8 +9972,9 @@ def _update_download_all(updates, temp_dir, exe_dir, prog):
 
 
 def _bat_wait_main_closed(current_exe):
-    """updater/復原 bat 用：複製前確認這個資料夾的主程式真的都關了(按名稱找、有路徑的要對得上)，
-    15 秒還關不掉就停下來請使用者自己關、按任意鍵再檢查。★12-24 同事更新時主程式沒關掉→
+    """updater/復原 bat 用：複製前確認這個資料夾的主程式真的都關了，15 秒還關不掉就停下來請使用者自己關、按任意鍵再檢查。
+    只強制關「完整路徑就是這個 exe」的；讀不到路徑的同名程式(系統管理員身分開的)不碰，但當成可能還佔著 → 停下來請使用者關
+    (12-24 Dot：別的資料夾的同名安裝不能被關)。★12-24 同事更新時主程式沒關掉→
     robocopy 每個檔「被別的程式使用」一直重試、看起來無限重複，還會留下一半新一半舊的 _internal"""
     return [
         f'set "UPD_EXE={current_exe}"',
@@ -9948,7 +9982,7 @@ def _bat_wait_main_closed(current_exe):
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:UPD_EXE; for($i=0;$i -lt 15;$i++){ '
         '$r=@(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($p)) -ErrorAction SilentlyContinue | '
         'Where-Object { -not $_.Path -or $_.Path -eq $p }); if($r.Count -eq 0){ exit 0 }; '
-        '$r | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }; exit 1"',
+        '$r | Where-Object { $_.Path -eq $p } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }; exit 1"',
         'if errorlevel 1 (',
         '    echo.',
         '    echo [!] 地籍資料查詢系統 還開著，檔案被佔住沒辦法更新（目前什麼都還沒改）。',
@@ -9979,9 +10013,7 @@ def _finish_multi_update(updates, download_results, temp_dir, exe_dir, current_e
         'echo Waiting for main program to fully release files...',
         # 🔥 等久一點，給 Windows 充分時間釋放 pyd 等檔案
         'timeout /t 8 /nobreak > nul',
-        # 🔥 用 taskkill 確認 main exe 真的關了（雖然 sys.exit 應該已關，但保險起見）
-        'taskkill /F /IM 地籍資料查詢系統.exe 2>nul',
-        'timeout /t 2 /nobreak > nul',
+        # (12-24 Dot：以前這裡 taskkill /IM 按名稱關 → 會連別的資料夾的安裝一起關；改由 _bat_wait_main_closed 只關這個路徑的)
         # ★12-24 同事更新時主程式根本沒關掉(視窗還開著)→ robocopy 每個檔「被別的程式使用」一直重試、看起來無限重複，
         #   而且會留下一半新一半舊的 _internal。→ 複製前確認這個資料夾的主程式真的都關了；關不掉就請使用者自己關，
         #   關好才往下做(什麼都還沒動到)
@@ -10235,8 +10267,6 @@ def restore_previous_version():
         'echo Restoring previous version...',
         'echo Waiting for main program to fully release files...',
         'timeout /t 8 /nobreak > nul',
-        'taskkill /F /IM 地籍資料查詢系統.exe 2>nul',
-        'timeout /t 2 /nobreak > nul',
     ] + _bat_wait_main_closed(current_exe) + [
         f'robocopy "{bk_dir}\\_internal" "{exe_dir}\\_internal" /E /R:10 /W:2 /NFL /NDL /NJH /NJS',
         'if errorlevel 8 ( echo [X] restore _internal failed & pause & exit /b 1 )',
@@ -11067,6 +11097,19 @@ def _suggest_sub(paths):
     return 4
 
 
+def _split_inside_case(paths, case_dir):
+    """(已經在案件資料夾裡的, 不在裡面的)"""
+    base = os.path.normcase(os.path.abspath(case_dir))
+    inside, outside = [], []
+    for p in paths:
+        try:
+            ok = os.path.commonpath([base, os.path.normcase(os.path.abspath(p))]) == base
+        except ValueError:                  # 不同磁碟
+            ok = False
+        (inside if ok else outside).append(p)
+    return inside, outside
+
+
 def _on_main_drop(paths, event=None):
     import shutil
     paths = [p for p in paths if os.path.exists(p)]
@@ -11075,6 +11118,15 @@ def _on_main_drop(paths, event=None):
     case_dir, case_name = _current_case_folder()
     if not case_dir:
         show_large_message("拖曳檔案", "請先建立或選擇案件，再把檔案拖進來。\n（檔案會放進目前案件的資料夾）")
+        return None
+    # 12-24 使用者：在檔案總管看案件的 0.謄本，點檔案時不小心拖到程式上 → 跳「放到哪個資料夾」。
+    #   本來就在這個案件資料夾裡的檔案不用再放 → 不問，訊息欄說一聲就好(混著外面的檔案只問外面的)
+    inside, paths = _split_inside_case(paths, case_dir)
+    if inside:
+        update_message("📂 " + "、".join(os.path.basename(p) for p in inside[:3])
+                       + (f" 等 {len(inside)} 個" if len(inside) > 3 else "")
+                       + f" 本來就在案件「{case_name}」的資料夾裡，不用再放（可能是不小心拖到程式上了）")
+    if not paths:
         return None
     sug = _suggest_sub(paths)
     names = "、".join(os.path.basename(p) for p in paths[:3]) + (f" 等 {len(paths)} 個" if len(paths) > 3 else "")
@@ -11846,8 +11898,8 @@ def _dl_new_pdfs(t0):
 
 def _dl_section_key(path):
     """謄本檔名 → 「區＋段」(用來看是不是同一件)；看不懂回 None
-    電子：土地登記第二類謄本-苓雅區林興段 0399-0000地號.pdf；地籍圖：地籍圖謄本-屏東縣屏東巿新和生段53地號.pdf
-    電傳：高雄市前鎮區瑞南段一小段-1038-6-….pdf"""
+    電子：土地登記第二類謄本-苓雅區OO段 0123-0000地號.pdf；地籍圖：地籍圖謄本-屏東縣屏東巿OO段53地號.pdf
+    電傳：高雄市前鎮區OO段一小段-123-4-….pdf"""
     n = os.path.splitext(os.path.basename(path))[0]
     if "謄本-" in n:
         n = n.split("謄本-", 1)[1]
@@ -12523,6 +12575,24 @@ def _cf_guide_to(key, headline, step_line="", detail="", go=None):
     if go is None and step is not None:
         go = _cf_step_go(step)
     _cf_popup(headline, step_line, detail, (), go)
+
+
+def _cf_guide_next(headline):
+    """12-24 使用者：加完地號(按「沒有要加了」)也要告訴使用者下一步做什麼 → 帶到步驟清單裡下一個還沒做的"""
+    try:
+        _cf_refresh(force=True)
+    except Exception:
+        pass
+    steps = _cf_steps_now()
+    nxt = next((s for s in steps if s.get("state") == "next"), None) or \
+        next((s for s in steps if s.get("state") == "todo"), None)
+    if nxt:
+        _cf_guide_to(nxt["key"], headline, f"下一步：第 {steps.index(nxt) + 1} 步 {nxt['title']}",
+                     nxt.get("detail") or "")
+    elif steps:
+        _cf_popup(headline, "這件的步驟都做完了！", "")
+    else:
+        update_message(f"👉 {headline}：接著用上面的按鈕查詢（地籍便民、謄本與土增稅…）")
 
 
 def _cf_steps_now():
@@ -14257,7 +14327,15 @@ def _cf_refresh(force=False):
         _cf_advance(case, steps, stage)                          # 12-10 做完一步 → 帶到下一步
         if _cf_back_after_tool(steps, st["skip"]):               # 12-10 工具關了 → 卡片回到真正的下一步
             force = True
-        sig = (case["folder"], stage, st["stage_set"], busy, repr(_cfw["acct"]), repr(steps), tuple(st["skip"]))
+        # 12-24 使用者：附件縮小在背景查時主程式每一、二秒閃一下 → 查詢中那行進度(幾項/還剩約幾秒)不算進 sig，
+        #   只有它變了就原地改字(f.update_detail)，不整張重畫
+        live = {s["key"]: s.get("detail", "") for s in steps if s.get("state") in ("run", "wait")}
+        sig_steps = [dict(s, detail="") if s["key"] in live else s for s in steps]
+        sig = (case["folder"], stage, st["stage_set"], busy, repr(_cfw["acct"]), repr(sig_steps), tuple(st["skip"]))
+        if not force and sig == _cfw["sig"] and live:
+            for k, d in live.items():
+                f.update_detail(steps, k, d)
+            return
         if force or sig != _cfw["sig"]:
             if _cfw["sig"] and _cfw["sig"][0] != case["folder"]:
                 f._prev_done, f.pick = None, None            # 換了案件：不要說「剛做好」

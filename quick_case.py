@@ -131,6 +131,21 @@ def _case_folder_name(e):
 #   "add"＝剛建好案件說「還有其他地號／門牌」→「加入○○」藍色
 #   兩種都只對設定當時的那個案件有效(換案件就失效)
 INTENT = {"mode": None, "case": None}
+# 12-24 使用者：「還有，繼續查」之後停在萬用查詢面板，不知道「加入」在哪、也沒地方說沒有要加了
+#   → 面板上有「✓ 沒有要加了」；按它或關掉面板＝結束加入，主程式接著做原本「沒有了」之後的事(問謄本調了沒)
+ON_ADD_DONE = [None]
+
+
+def finish_add():
+    """結束「加入這個案件」：清掉 intent，呼叫主程式掛的後續(只呼叫一次)"""
+    was = INTENT.get("mode") == "add"
+    set_intent(None)
+    cb, ON_ADD_DONE[0] = ON_ADD_DONE[0], None
+    if was and cb:
+        try:
+            cb()
+        except Exception as e:
+            print(f"[萬用查詢] 加入結束後續失敗：{e}")
 
 
 def case_name(data_json_path):
@@ -1507,8 +1522,8 @@ class QuickIntro:
         hl = tk.Label(hide_box, text="啟動時不要自動跳出", font=ui.F, fg=INK, bg=foot.cget("bg"), cursor="hand2")
         hl.pack(side=tk.LEFT)
         hl.bind("<Button-1>", lambda e: self.hide_var.set(not self.hide_var.get()))
-        ui.button(foot, "關閉", self._close, "ghost").pack(side=tk.RIGHT)
-        top.protocol("WM_DELETE_WINDOW", self._close)
+        ui.button(foot, "關閉", self._close_by_user, "ghost").pack(side=tk.RIGHT)
+        top.protocol("WM_DELETE_WINDOW", self._close_by_user)
 
         self.arrow = None
         self._orig = None
@@ -1925,10 +1940,15 @@ class QuickIntro:
                     bind_wheel(ch)
             bind_wheel(cv)
             st["tip"] = tk.Label(c, text={"new": "→這次要建立新案件：查好後按「建立新案件」",
-                                       "add": "→查好後按「加入」，就會加進上面這個案件"}.get(
+                                       "add": "→還要加一筆：在上面選好按「查詢地號」(門牌用「地址選單」)，\n"
+                                              "　查到的結果視窗裡按「加入」，就會加進上面這個案件"}.get(
                                      intent, "→加地號／建號：查詢後按「加入目前案件」；換案件：按「建立新案件」"),
                                  font=self.HF, fg=blue, bg="white", anchor="w", justify="left")
             st["tip"].pack(anchor="w", pady=(6, 0))
+            if intent == "add":
+                # 12-24 使用者：走到這裡「然後呢？」→ 沒有要加的就有一顆明顯的鈕可以按(螢幕不夠高也不收)
+                ui.button(c, "✓ 沒有要加了，這樣就好", self._add_done, "primary", color="#55B092").pack(
+                    anchor="w", pady=(6, 2))
 
         # ===== 第二部分：謄本結構化(簡單比對) =====
         text, fg, bbg = self._ST_BANNER[r["status"]]
@@ -2170,6 +2190,18 @@ class QuickIntro:
             except tk.TclError:
                 pass
             self.arrow = None
+
+    def _add_done(self):
+        """「✓ 沒有要加了」：關面板＋結束加入(主程式接著問謄本調了沒)"""
+        self._close()
+        finish_add()
+
+    def _close_by_user(self):
+        """使用者自己按「關閉」/✕：在加入模式也當作沒有要加了(主程式按其他功能鈕關面板不算，走 _close)"""
+        adding = bool(self.case_info) and INTENT.get("mode") == "add"
+        self._close()
+        if adding:
+            finish_add()
 
     def _close(self, focus=False):
         _set_intro_hidden(self.flag_dir, self.hide_var.get())
