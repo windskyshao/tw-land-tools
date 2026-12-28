@@ -179,8 +179,8 @@ def _append_a4(doc, src):
 def merge(case_dir, duplex=False, title=None, log=print, files=None, unpicked=None):
     info = os.path.join(case_dir, "1.基本資料")
     os.makedirs(info, exist_ok=True)
-    if files is None:
-        files = pick_files(info)
+    if files is None:                                 # 沒經過挑選視窗：母地號候選的使照(門牌待核)不放(12-26 Dot)
+        files = [p for p in pick_files(info) if "母地號候選" not in os.path.basename(p)]
     if not files:
         raise RuntimeError("沒有勾選任何要合併的檔案")
     title = title or os.path.basename(os.path.normpath(case_dir))

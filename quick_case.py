@@ -136,16 +136,30 @@ INTENT = {"mode": None, "case": None}
 ON_ADD_DONE = [None]
 
 
-def finish_add():
-    """結束「加入這個案件」：清掉 intent，呼叫主程式掛的後續(只呼叫一次)"""
+def finish_add(data_json_path=None):
+    """結束「加入這個案件」：清掉 intent，呼叫主程式掛的後續(只呼叫一次)。
+    ★12-26 Dot：給了 data_json_path 就要比案件——A 案加地號、切到 B 案再關面板，A 的後續不能跑到 B"""
     was = INTENT.get("mode") == "add"
+    if was and data_json_path is not None:
+        cur = case_name(data_json_path)               # 讀不到目前案件名 → 不當作換案(照舊)
+        if cur and INTENT.get("case") and cur != INTENT["case"]:
+            was = False                               # 案件換了：intent 已失效，只清掉不呼叫
+    cb = ON_ADD_DONE[0]
     set_intent(None)
-    cb, ON_ADD_DONE[0] = ON_ADD_DONE[0], None
     if was and cb:
         try:
             cb()
         except Exception as e:
             print(f"[萬用查詢] 加入結束後續失敗：{e}")
+
+
+def _intro_dj(intro):
+    """面板目前案件的 data.json 主檔路徑(case_info() 回 (data.json, 結構化))；拿不到回 None＝不比案件"""
+    try:
+        ci = getattr(intro, "case_info", None)
+        return ci()[0] if ci else None
+    except Exception:
+        return None
 
 
 def case_name(data_json_path):
@@ -156,6 +170,9 @@ def case_name(data_json_path):
 
 
 def set_intent(mode, case=None):
+    """換 intent 就清掉舊的「加入結束」回呼(12-26 Dot)；主程式要掛新回呼，在 set_intent 之後才掛"""
+    if (mode, case) != (INTENT.get("mode"), INTENT.get("case")):
+        ON_ADD_DONE[0] = None
     INTENT.update(mode=mode, case=case)
 
 
@@ -2194,14 +2211,15 @@ class QuickIntro:
     def _add_done(self):
         """「✓ 沒有要加了」：關面板＋結束加入(主程式接著問謄本調了沒)"""
         self._close()
-        finish_add()
+        finish_add(_intro_dj(self))
 
     def _close_by_user(self):
-        """使用者自己按「關閉」/✕：在加入模式也當作沒有要加了(主程式按其他功能鈕關面板不算，走 _close)"""
+        """使用者自己按「關閉」/✕：在加入模式也當作沒有要加了(主程式按其他功能鈕關面板不算，走 _close)。
+        12-26 Dot：要比案件——加入模式是別的案件設的(已切案)就只清掉、不跑它的後續"""
         adding = bool(self.case_info) and INTENT.get("mode") == "add"
         self._close()
         if adding:
-            finish_add()
+            finish_add(_intro_dj(self))
 
     def _close(self, focus=False):
         _set_intro_hidden(self.flag_dir, self.hide_var.get())

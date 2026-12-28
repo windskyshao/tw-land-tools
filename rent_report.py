@@ -293,6 +293,66 @@ def read_lease_lines(path, progress=None):
 _NUM = r"[\d一二三四五六七八九十壹貳參叁肆伍陸柒捌玖拾佰百零〇]+"
 _MONEY = r"[\d,，一二三四五六七八九十壹貳參叁肆伍陸柒捌玖拾零萬仟千佰百]+"
 
+# 24② 衍生費用：(申報書上的名稱, 合約裡的寫法)；「水電費」同時算水費和電費
+_FEE_WORDS = [("管理費", r"管理費"), ("水費", r"水電|水費|水、電"), ("電費", r"水電|電費|水、電"),
+              ("瓦斯費", r"瓦斯|天然氣"), ("網路費", r"網路|寬頻")]
+_PARTY = r"(甲方|乙方|出租人|承租人)"
+
+
+def parse_fees(flat):
+    """12-27 Dot(高雄地政局申報手冊 p76、p69)：每種衍生費用 → {"含": 租金含不含, "金額": 合約寫明的內含金額或 None,
+    "由": 誰付, "原文": 合約那句}；合約沒提到的費用不列。
+    ‧「租金含管理費1,000元」→ 含、金額 1000(申報時從 15 租金扣掉)
+    ‧「租金含管理費及水費」→ 含、沒金額(扣不掉 → 24②勾)
+    ‧「租金不含…」/「…由乙方(承租人)負擔」→ 不含
+    ‧「…由甲方(出租人)負擔」→ 含，但不算「租金內含金額」(沒寫租金含多少，不自己扣)"""
+    out = {}
+
+    def amount_of(pat, seg):
+        m = re.search(rf"(?:{pat})[^\d一二三四五六七八九十壹貳參叁肆伍陸柒捌玖，、及與和]{{0,8}}?({_MONEY})\s*元", seg)
+        if m:
+            try:
+                return cn2int(m.group(1).replace("，", "").replace(",", "")) or None
+            except Exception:
+                return None
+        return None
+
+    def put(fee, inc, amt, who, src):
+        old = out.get(fee)
+        if old and old["含"] == inc and (old["金額"] or old["由"]) and not amt:
+            if who and not old["由"]:
+                old["由"] = who
+            return
+        out[fee] = {"含": inc, "金額": amt, "由": who or (old or {}).get("由", ""), "原文": src[:60]}
+
+    for sent in re.split(r"[。；;]", flat):
+        if not sent:
+            continue
+        said = set()             # 這句已經明講含不含的費用，後面「由誰負擔」不再蓋掉
+        # ① 租金(不)含 …
+        for m in re.finditer(r"租金(?:(?!由|押金|保證金|擔保金).){0,30}?(不|未|並不|並未)?(?:內含|包含|包括|含)", sent):
+            neg = bool(m.group(1))
+            tail = re.split(r"[)）]|但|惟|其餘|另|不含|由|押金|保證金", sent[m.end(): m.end() + 40])[0]
+            for fee, pat in _FEE_WORDS:
+                if re.search(pat, tail):
+                    put(fee, not neg, None if neg else amount_of(pat, tail), "", sent)
+                    said.add(fee)
+        # ①' 管理費(已)含在租金內
+        for fee, pat in _FEE_WORDS:
+            if re.search(rf"(?:{pat})[^，。由]{{0,10}}?(?:已|均|皆)?(?:包含|包括|含)(?:在|於)?(?:每月)?租金", sent):
+                put(fee, True, None, "", sent)
+                said.add(fee)
+        # ② … 由誰負擔(一句裡可能好幾段：管理費由甲方負擔，水電費由乙方負擔)
+        last = 0
+        for m in re.finditer(rf"由\s*{_PARTY}\s*(?:自行)?(?:負擔|負責|支付|繳納|繳付|負)", sent):
+            seg = sent[last:m.start()]
+            last = m.end()
+            who = "出租人" if m.group(1) in ("甲方", "出租人") else "承租人"
+            for fee, pat in _FEE_WORDS:
+                if re.search(pat, seg) and fee not in said:
+                    put(fee, who == "出租人", None, who, sent)
+    return out
+
 
 def parse_lease(path, progress=None):
     """回傳 dict：承租人[]、起訖、訂約日、租金、管理費由誰付、附屬設備、來源類型
@@ -373,6 +433,9 @@ def parse_lease(path, progress=None):
         m = re.search(r"由\s*([甲乙])\s*方負", seg) or re.search(r"由(出租人|承租人)負", seg)
     if m:
         res["管理費由"] = "出租人" if m.group(1) in ("甲", "出租人") else "承租人"
+    res["費用"] = parse_fees(flat)
+    if res.get("管理費由") and "管理費" not in res["費用"]:      # 舊寫法抓到、新的沒抓到 → 補進去
+        res["費用"]["管理費"] = {"含": res["管理費由"] == "出租人", "金額": None, "由": res["管理費由"], "原文": ""}
 
     m = re.search(r"附屬?設備(?:計有|如下|包括|包含)[：:]?(.+?)。", flat) or         re.search(r"附屬?設備[：:](.{1,150}?)(?:。|第[一二三四五六七八九十]+條)", flat)
     eq_text = m.group(1) if m else ""
@@ -554,7 +617,7 @@ def gather(case_dir, lease_path=None, progress=None):
     v["設備"] = set()
     v["冷氣台數"] = ""
     v["起"] = v["迄"] = v["訂約"] = None
-    v["含管理費"] = False
+    v["費用"] = {}
     cands = find_lease_candidates(case_dir)
     lease = lease_path or find_lease_file(case_dir)
     if not lease and cands:
@@ -585,7 +648,7 @@ def gather(case_dir, lease_path=None, progress=None):
                         v["租金"] = str(L["租金"])
                 else:
                     v["租金"] = str(L["租金"])
-            v["含管理費"] = L.get("管理費由") == "出租人"
+            v["費用"] = L.get("費用") or {}
             if not v["承租人"]:
                 notes.append(("warn", "租約裡抓不到承租人，請手動填"))
             if not v["起"]:
@@ -600,9 +663,48 @@ def gather(case_dir, lease_path=None, progress=None):
     v["來源"] = sources
     if not v["訂約"]:
         notes.append(("warn", "租約上的簽約日期是空白(多半手寫)，請填「訂約日期」"))
-    if v["含管理費"]:
-        notes.append(("info", "租約寫管理費由出租人負擔 → 備註勾「租金含管理費」"))
+    apply_fees(v, notes, num(str(df.get("管理費", "") or "")))
     return v, notes
+
+
+def apply_fees(v, notes, master_mgmt=None):
+    """12-27 Dot(高雄地政局申報手冊 p76)：15 租金不含管理費、水電等衍生費用。
+    ‧ 合約寫明「租金內含 X 多少錢」→ 從 15 扣掉，24⑤其他註明已扣多少
+    ‧ 含但合約沒寫金額(扣不掉)→ 24② 勾該費用
+    ‧ 不拿物件資料的管理費去扣(那不是合約寫的)，只提醒核對"""
+    fees = v.get("費用") or {}
+    known = {f: d["金額"] for f, d in fees.items() if d.get("含") and d.get("金額")}
+    unknown = [f for f in FEES if f in fees and fees[f].get("含") and not fees[f].get("金額")]
+    rent = num(v.get("租金") or "")
+    if known:
+        ded = sum(known.values())
+        if rent and ded < rent:
+            v["租金扣費前"] = v["租金"]
+            v["租金"] = str(int(round(rent - ded)))
+            v["扣除費用"] = dict(known)
+            txt = "租金已扣除內含" + "、".join(f"{f}{a:,}元/月" for f, a in known.items())
+            v.setdefault("備註文字", {})["其他說明"] = txt
+            v.setdefault("備註勾", set()).add("其他4")
+            notes.append(("info", f"合約寫明租金含{'、'.join(f'{f} {a:,} 元' for f, a in known.items())} → "
+                                  f"15 租金由 {int(rent):,} 扣成 {int(rent - ded):,}，24⑤其他註明「{txt}」"))
+        else:
+            unknown = [f for f in FEES if f in known or f in unknown]
+            notes.append(("warn", f"合約寫的內含費用金額({ded:,})不小於租金，沒有扣，改勾 24②，請核對合約"))
+    v["衍生費用"] = set(unknown)
+    if unknown:
+        notes.append(("info", f"合約寫租金含{'、'.join(unknown)}但沒寫金額(扣不掉) → 24② 勾「含衍生費用：{'、'.join(unknown)}」"))
+    for f, d in fees.items():
+        if d.get("由") == "出租人" and f in unknown:
+            notes.append(("warn", f"合約寫{f}由出租人負擔，依手冊算租金含{f}(已勾 24②)；"
+                                  "如果合約有寫明租金裡含多少，請把 15 租金改成扣掉後的金額、取消勾選，並在⑤其他註明"))
+            break
+    if master_mgmt and master_mgmt > 0:
+        m = fees.get("管理費")
+        if not m:
+            notes.append(("warn", f"物件資料有管理費 {int(master_mgmt):,} 元，但合約沒寫管理費誰付、租金含不含，請核對合約"))
+        elif m.get("含") and not m.get("金額"):
+            notes.append(("warn", f"物件資料寫管理費 {int(master_mgmt):,} 元，但合約沒寫明租金裡含多少管理費，"
+                                  "依規定不扣租金、只勾 24②；若合約其實有寫金額，請改租金並在⑤其他註明"))
 
 
 # ============================================================
@@ -1267,7 +1369,7 @@ def run_dialog(case_dir, v, notes, template_path):
         f = tk.Frame(parent)
         f.pack(anchor="w", padx=(24, 0), pady=(0, 4))
         tk.Label(f, text=label, font=F, fg="#444444").pack(side=tk.LEFT)
-        var = tk.StringVar()
+        var = tk.StringVar(value=(v.get("備註文字") or {}).get(REMARK_TEXT.get(key, ""), "") or "")
         tk.Entry(f, textvariable=var, font=F, width=14, fg="#000000").pack(side=tk.LEFT)
         vars_["文字_" + key] = var
 
@@ -1276,7 +1378,7 @@ def run_dialog(case_dir, v, notes, template_path):
     rm_check(left, "含稅", "含稅(限非居住用或混合用)")
     tk.Label(left, text="租金含下列費用：", font=F, fg="#1a1a1a").pack(anchor="w", pady=(4, 0))
     for fname in FEES:
-        rm_check(left, "費_" + fname, "　" + fname, fname == "管理費" and v.get("含管理費"))
+        rm_check(left, "費_" + fname, "　" + fname, fname in (v.get("衍生費用") or set()))   # 合約寫含、沒寫金額的
     rm_check(left, "費_其他", "　其他")
     rm_text(left, "費_其他", "請敘明")
     mid = sub("③租賃標的", 1)
@@ -1284,9 +1386,9 @@ def run_dialog(case_dir, v, notes, template_path):
         rm_check(mid, key, label)
         if key in REMARK_TEXT:
             rm_text(mid, key, "請敘明全部門牌" if key == "多門牌" else "請敘明")
-    right = sub("④特殊交易情況 / ④其他", 2)
+    right = sub("④特殊交易情況 / ⑤其他", 2)       # 12-27 Dot：手冊 p70 是 ⑤其他(範本 PDF 印成 ④，照官方表單不改)
     for key, label in REMARK_RIGHT:
-        rm_check(right, key, label)
+        rm_check(right, key, label, key in (v.get("備註勾") or set()))
         if key in REMARK_TEXT:
             rm_text(right, key, "請敘明")
     for c in range(3):
@@ -1491,7 +1593,6 @@ def main():
         v, notes = gather(case_dir, progress=print)
         for lv, m in notes:
             print(f"[{'警告' if lv == 'warn' else '資訊'}] {m}")
-        v["衍生費用"] = {"管理費"} if v.get("含管理費") else set()
         path = a.out or output_path(case_dir, v)
         build_pdf(v, template, path)
         _stamp(case_dir, "申報書")

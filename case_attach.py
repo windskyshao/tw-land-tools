@@ -338,11 +338,41 @@ def limited(item, city):
     return bool(item.get("home")) and (city or "").replace("臺", "台") != item["home"]
 
 
-def found_files(item, case):
+PARENT_MARK = "母地號候選"     # nlma.py 用分割前的母地號查到的使照：只是「可能是這一戶」，要對門牌
+
+
+def is_candidate(p):
+    return PARENT_MARK in os.path.basename(p or "")
+
+
+def _item_files(item, case):
     out = []
     for pat in item["files"]:
         out += [p for p in glob.glob(os.path.join(case["folder"], pat)) if p.lower().endswith((".pdf", ".png", ".xlsx"))]
     return out
+
+
+def found_files(item, case):
+    """做好的檔。★12-26 Dot：「母地號候選」不算已有(只有候選時不能顯示 ✓ 已有、不能當交件完成)"""
+    return [p for p in _item_files(item, case) if not is_candidate(p)]
+
+
+def candidate_files(item, case):
+    """母地號查到、門牌還沒核對的使照"""
+    return [p for p in _item_files(item, case) if is_candidate(p)]
+
+
+def confirm_candidate(p):
+    """門牌核對過、確定是這一戶 → 檔名拿掉「母地號候選-」變正式檔(改名本身就是核對紀錄)；回新路徑"""
+    d, b = os.path.split(p)
+    nb = b.replace(PARENT_MARK + "-", "", 1).replace(PARENT_MARK, "", 1)
+    stem, ext = os.path.splitext(nb)
+    q, i = os.path.join(d, nb), 2
+    while os.path.exists(q):
+        q = os.path.join(d, f"{stem}({i}){ext}")
+        i += 1
+    os.replace(p, q)
+    return q
 
 
 def file_ok(p):
@@ -842,7 +872,8 @@ def pick_merge_files(parent, folder):
             return
         sync[0] = True
         n = sum(1 for r in rows if r[1].get())
-        allv.set(bool(rows) and n == len(rows))
+        base = [r for r in rows if r[1].get() or not is_candidate(r[2])]     # 沒勾的母地號候選不影響「全選」打勾
+        allv.set(bool(base) and all(r[1].get() for r in base))
         go.itemconfigure(go._text, text=f"▶ 合併 {n} 份")
         sync[0] = False
 
@@ -850,10 +881,17 @@ def pick_merge_files(parent, folder):
         if sync[0]:
             return
         sync[0] = True
+        held = []
         for r in rows:
+            if allv.get() and is_candidate(r[2]) and not r[1].get():   # 12-26 Dot：全選不帶母地號候選
+                held.append(os.path.basename(r[2]))
+                continue
             r[1].set(allv.get())
         sync[0] = False
         upd()
+        if held:
+            ui.message(top, "合併列印", "下面這幾張使用執照是用分割前的母地號查到的，不一定是這一戶，沒有跟著全選：\n\n"
+                       + "\n".join("・" + h for h in held[:8]) + "\n\n對過門牌確定是這一戶，再自己勾。")
     ar = tk.Frame(body, bg=bg)
     ar.pack(fill=tk.X, pady=(0, 4))
     ui.big_check(ar, allv).pack(side=tk.LEFT)
@@ -948,6 +986,8 @@ def pick_merge_files(parent, folder):
             on = True
         elif key in unpicked_before:
             on = False
+        elif is_candidate(path):                     # 12-26 Dot：母地號候選預設不勾(對過門牌再自己勾，合併紀錄會記住)
+            on = False
         else:
             on = path in tdef if sec == "0.謄本" else True
         fr = tk.Frame(lst, bg="white", highlightthickness=1, highlightbackground="#CBD5E1", padx=10, pady=5)
@@ -969,6 +1009,8 @@ def pick_merge_files(parent, folder):
         ui.button(fr, "預覽", lambda p=path: open_or_focus(p), "ghost", padx=12, pady=2).pack(side=tk.RIGHT)
         tk.Label(fr, text=time.strftime("%m/%d %H:%M", time.localtime(os.path.getmtime(path))), font=(FAM, 12),
                  fg=INK2, bg="white").pack(side=tk.RIGHT, padx=(6, 10))
+        if is_candidate(path):
+            tk.Label(fr, text="⚠ 母地號候選・門牌待核", font=(FAM, 12, "bold"), fg=ORANGE, bg="white").pack(side=tk.RIGHT)
         v.trace_add("write", upd)
         rows.append(r)
     repack()
@@ -1129,6 +1171,9 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         if fs:
             t = max(os.path.getmtime(x) for x in fs)
             return f"✓ 已有（{time.strftime('%m/%d %H:%M', time.localtime(t))}）", GREEN
+        cf = candidate_files(item, case)
+        if cf:                                        # 12-26 Dot：只有母地號候選 → 不算完成
+            return f"◐ 母地號候選 {len(cf)} 張・門牌待核", ORANGE
         if item["key"] == "zcert":
             rc = zcert_record(case)
             ap = rc.get("tainan_applied") or rc.get("kaohsiung_applied")
@@ -1145,7 +1190,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
     def open_done(item, e):
         """點「✓ 已有」：一個檔就直接開；好幾個(例：使照有好幾張)就跳小選單挑，最下面可開所在資料夾"""
         fs = sorted(found_files(item, case), key=os.path.getmtime, reverse=True)
-        if not fs:
+        cf = sorted(candidate_files(item, case), key=os.path.getmtime, reverse=True)
+        if not fs and not cf:
             return
 
         def _open(p):
@@ -1153,13 +1199,38 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                 os.startfile(p)
             except Exception as ex:
                 ui.message(win, "打開檔案", f"打不開：{os.path.basename(p)}\n{ex}", kind="warn")
-        if len(fs) == 1:
+
+        def _confirm(p):                              # 12-26 Dot：使用者自己對過門牌才轉正式
+            if not ui.message(win, "門牌核對", f"{os.path.basename(p)}\n\n這張是用分割前的母地號查到的。\n"
+                              "你已經對過門牌、起造人、樓層，確定是這一戶嗎？\n\n按「確定」會改成正式檔名，算「已有使用執照」。",
+                              kind="ask"):
+                return
+            try:
+                confirm_candidate(p)
+            except OSError as ex:
+                ui.message(win, "門牌核對", f"改檔名失敗（檔案可能開著）：\n{ex}", kind="warn")
+                return
+            R = rows.get(item["key"])
+            if R:
+                st_, col_ = status_text(item)
+                R["status"].configure(text=st_, fg=col_)
+                R["view"]()
+        if len(fs) == 1 and not cf:
             _open(fs[0])
             return
         m = tk.Menu(win, tearoff=0, font=(FAM, 13))
         for p in fs[:20]:
             m.add_command(label="📄 " + os.path.basename(p), command=lambda p=p: _open(p))
+        for p in cf[:20]:
+            m.add_command(label="⚠ " + os.path.basename(p) + "（門牌待核）", command=lambda p=p: _open(p))
+        if cf:
+            m.add_separator()
+            for p in cf[:20]:
+                m.add_command(label="✓ 門牌對過了，是這一戶：" + os.path.basename(p).replace(PARENT_MARK + "-", ""),
+                              command=lambda p=p: _confirm(p))
         m.add_separator()
+        if not fs:
+            fs = cf
         m.add_command(label="📂 開啟所在資料夾", command=lambda: _open(os.path.dirname(fs[0])))
         m.tk_popup(e.x_root, e.y_root)
 
@@ -1176,7 +1247,8 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
                       highlightbackground=ORANGE if todo else "#CBD5E1", padx=10, pady=6)
         fr.pack(fill=tk.X, pady=3)
         over = limited(item, case["city"])
-        dv = ok and not found_files(item, case) and not nodata_at(item, case) and not warn and not over and not skip
+        dv = ok and not found_files(item, case) and not nodata_at(item, case) and not warn and not over and not skip \
+            and not candidate_files(item, case)       # 有母地號候選：先對門牌，不要預設重跑
         if default is not None:
             dv = dv and default
         v = tk.BooleanVar(master=win, value=dv)
@@ -1203,7 +1275,7 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         sl.pack(side=tk.LEFT, padx=(6, 6))
         # 「✓ 已有」可以點：直接打開做好的檔案看(好幾個檔就列出來挑)，才知道做得對不對
         sl.bind("<Enter>", lambda e, it=item, sl=sl: sl.configure(
-            cursor="hand2", font=(FAM, 13, "bold", "underline")) if found_files(it, case) else None)
+            cursor="hand2", font=(FAM, 13, "bold", "underline")) if found_files(it, case) or candidate_files(it, case) else None)
         sl.bind("<Leave>", lambda e, sl=sl: sl.configure(cursor="", font=(FAM, 13, "bold")))
         sl.bind("<Button-1>", lambda e, it=item: open_done(it, e))
         vbox = tk.Frame(fr, bg=rb)                   # 有檔案才出現的「📄 看檔案」綠色按鈕(比點狀態字明顯)
@@ -1212,8 +1284,10 @@ def open_window(root, on_finish=None, old_mode=None, on_line=None, tax_check=Non
         def show_view(it=item, vbox=vbox):
             for w in vbox.winfo_children():
                 w.destroy()
-            if found_files(it, case):
-                vb = ui.button(vbox, "📄 看檔案", None, "chip", GREEN, font=(FAM, 13, "bold"), padx=10, pady=2)
+            have = found_files(it, case)
+            if have or candidate_files(it, case):
+                vb = ui.button(vbox, "📄 看檔案" if have else "📄 對門牌", None, "chip", GREEN if have else ORANGE,
+                               font=(FAM, 13, "bold"), padx=10, pady=2)
                 vb.command = lambda vb=vb: open_done(it, type("E", (), dict(
                     x_root=vb.winfo_rootx(), y_root=vb.winfo_rooty() + vb.winfo_height()))())
                 vb.pack()

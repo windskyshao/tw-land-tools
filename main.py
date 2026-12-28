@@ -49,6 +49,289 @@ for _ico_dir in (getattr(__import__("sys"), "_MEIPASS", ""), os.path.dirname(os.
         except Exception:
             pass
         break
+
+
+def _refresh_outer_icon(app_dir=None, src=None, notify=True):
+    """12-26 使用者：同事更新後桌面/工作列圖示還是舊的，刪掉重建也一樣。
+    原因：安裝程式的捷徑圖示指向安裝資料夾最外層的 app.ico，但自動更新只換 exe 和 _internal，
+    最外層那份永遠是當初安裝時的舊圖 → 捷徑、重建的捷徑、工作列釘選都讀到舊圖。
+    做法：開程式時比對 _internal\\app.ico；不一樣就換成新的，再請 Windows 刷新圖示。
+    最外層沒有 app.ico(不是用安裝程式裝的，例如 dist-0)就不動。回傳做了什麼(給測試/紀錄看)"""
+    import os, sys
+    try:
+        if app_dir is None:
+            if not getattr(sys, "frozen", False):
+                return "skip-dev"
+            app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if src is None:
+            src = os.path.join(getattr(sys, "_MEIPASS", "") or os.path.join(app_dir, "_internal"), "app.ico")
+        dst = os.path.join(app_dir, "app.ico")
+        if not os.path.isfile(dst) or not os.path.isfile(src):
+            return "skip-none"
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+            return "skip-same-file"
+        with open(src, "rb") as f:
+            new = f.read()
+        with open(dst, "rb") as f:
+            old = f.read()
+        if not new or new == old:
+            return "same"
+        tmp = dst + ".new"
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.replace(tmp, dst)
+        if notify:
+            _shell_icon_refresh()
+        return "updated"
+    except Exception as e:
+        try:
+            if os.path.exists(dst + ".new"):
+                os.remove(dst + ".new")
+        except Exception:
+            pass
+        return f"fail:{e}"
+
+
+def _shell_icon_refresh():
+    """請 Windows 重讀圖示(桌面/開始選單/工作列)"""
+    import os
+    try:
+        import ctypes
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)   # SHCNE_ASSOCCHANGED
+    except Exception:
+        pass
+    try:
+        import subprocess
+        ie4 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "ie4uinit.exe")
+        if os.path.isfile(ie4):
+            subprocess.Popen([ie4, "-show"], creationflags=0x08000000)   # CREATE_NO_WINDOW
+    except Exception:
+        pass
+
+
+_ICON_TOOL_PREFIXES = ("地籍圖處理工具", "電子謄本結構化", "電傳謄本結構化")
+
+
+def _icon_fingerprint_file(app_dir, src=None):
+    """12-28 使用者：圖示要從根本解決。Windows 是「照路徑」記圖示：同一路徑的檔案換了內容，
+    它常常照樣顯示記住的舊圖(刪快取、重開機都不一定好)。
+    根本做法：主程式圖示另存一份「檔名帶內容指紋」的 app_<8碼>.ico 放在安裝資料夾最外層
+    (更新只覆蓋 _internal，不會被刪)；圖示一改檔名就變，捷徑改指新檔名 → Windows 一定重讀。
+    回傳指紋圖示的完整路徑；做不到回 None"""
+    import os, sys, hashlib
+    try:
+        if src is None:
+            src = os.path.join(getattr(sys, "_MEIPASS", "") or os.path.join(app_dir, "_internal"), "app.ico")
+        with open(src, "rb") as f:
+            data = f.read()
+        if not data:
+            return None
+        dst = os.path.join(app_dir, f"app_{hashlib.md5(data).hexdigest()[:8]}.ico")
+        if not os.path.isfile(dst) or os.path.getsize(dst) != len(data):
+            tmp = dst + ".new"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dst)
+        return dst
+    except Exception:
+        return None
+
+
+def _old_fingerprint_icons(app_dir, keep):
+    """安裝資料夾裡舊的 app_<8碼>.ico(不含 keep)"""
+    import os, re
+    try:
+        names = os.listdir(app_dir)
+    except Exception:
+        return []
+    k = os.path.basename(keep or "").lower()
+    return [os.path.join(app_dir, n) for n in names
+            if re.fullmatch(r"app_[0-9a-f]{8}\.ico", n.lower()) and n.lower() != k]
+
+
+def _shortcut_fix_plan(app_dir, links, files=None, main_ico=None):
+    """12-26 使用者：有圖示的子工具也要修。捷徑(桌面/開始選單/工作列釘選)要怎麼改：
+    ‧ 子工具每次更新檔名帶新版號、舊版 exe 會刪掉 → 指著舊版的捷徑改指最新版(新路徑，圖示一定重讀)
+    ‧ 主程式捷徑 → 改指目前的指紋圖示 main_ico(見 _icon_fingerprint_file)
+    links：[{path, target, icon}]；回傳要改的 [{path, target, icon}]"""
+    import os, re
+    if files is None:
+        try:
+            files = os.listdir(app_dir)
+        except Exception:
+            files = []
+    app = os.path.normcase(os.path.abspath(app_dir))
+    low = {f.lower() for f in files}
+
+    def ver_key(name, prefix):
+        return tuple(int(n) for n in re.findall(r"\d+", name[len(prefix):]))
+
+    def newest(prefix):
+        c = [f for f in files if f.startswith(prefix) and f.lower().endswith(".exe")]
+        return max(c, key=lambda f: ver_key(f, prefix)) if c else None
+
+    if not main_ico:
+        main_ico = os.path.join(app_dir, "app.ico") if "app.ico" in low else os.path.join(app_dir, "_internal", "app.ico")
+    ours = {app, os.path.normcase(os.path.join(app, "_internal"))}
+    plan = []
+    for L in links or []:
+        t = str(L.get("target") or "")
+        if not t or not L.get("path"):
+            continue
+        if os.path.normcase(os.path.dirname(os.path.abspath(t))) != app:
+            continue
+        name = os.path.basename(t)
+        icon = str(L.get("icon") or "").rsplit(",", 1)[0].strip()
+        if name.lower() == "地籍資料查詢系統.exe":
+            # 圖示是空的或用本程式自己的檔(exe、app.ico、舊指紋圖示)→ 一律改指目前的指紋圖示；
+            # 使用者自己挑的別處圖示不動
+            mine = not icon or os.path.normcase(os.path.dirname(os.path.abspath(icon))) in ours
+            if mine and os.path.normcase(os.path.abspath(icon or "x")) != os.path.normcase(os.path.abspath(main_ico)):
+                plan.append({"path": L["path"], "target": t, "icon": main_ico + ",0"})
+            continue
+        for p in _ICON_TOOL_PREFIXES:
+            if name.startswith(p) and name.lower().endswith(".exe"):
+                cur = newest(p)
+                if cur and cur.lower() != name.lower():
+                    nt = os.path.join(app_dir, cur)
+                    plan.append({"path": L["path"], "target": nt, "icon": nt + ",0"})
+                break
+    return plan
+
+
+def _icon_candidate_lnks(app_dir, folders=None):
+    """桌面、開始選單、工作列釘選裡，內容提到本安裝資料夾名稱的 .lnk(捷徑檔裡路徑存成 UTF-16 或系統編碼)"""
+    import os
+    if folders is None:
+        folders = []
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(520)
+            for csidl, rec in ((0x10, False), (0x19, False), (0x0b, True), (0x16, True)):   # 桌面/公用桌面/開始選單/公用開始選單
+                buf.value = ""
+                if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+                    folders.append((buf.value, rec))
+        except Exception:
+            pass
+        ad = os.environ.get("APPDATA", "")
+        if ad:
+            folders.append((os.path.join(ad, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned"), True))
+    base = os.path.basename(os.path.normpath(app_dir))
+    needles = [base.encode("utf-16-le")]
+    try:
+        needles.append(base.encode("mbcs"))
+    except Exception:
+        pass
+    out, seen = [], set()
+    for d, rec in folders:
+        if not d or not os.path.isdir(d):
+            continue
+        walker = os.walk(d) if rec else [(d, [], os.listdir(d))]
+        for root_, _dirs, fs in walker:
+            for f in fs:
+                if not f.lower().endswith(".lnk"):
+                    continue
+                p = os.path.join(root_, f)
+                k = os.path.normcase(p)
+                if k in seen:
+                    continue
+                seen.add(k)
+                try:
+                    if os.path.getsize(p) > 1_000_000:
+                        continue
+                    with open(p, "rb") as fh:
+                        data = fh.read()
+                except Exception:
+                    continue
+                if any(n and n in data for n in needles):
+                    out.append(p)
+    return out
+
+
+def _run_ps_hidden(script, timeout=60):
+    """不開黑窗跑一段 PowerShell，回傳輸出文字(UTF-8)"""
+    import base64, subprocess
+    enc = base64.b64encode(("[Console]::OutputEncoding=[Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-EncodedCommand", enc], capture_output=True, timeout=timeout, creationflags=0x08000000)
+    return (r.stdout or b"").decode("utf-8", "replace").strip()
+
+
+def _icon_maintenance():
+    """開程式時：換最外層舊圖示；程式/子工具有更新過(檔案清單變了)才掃一次捷徑、修好再刷新圖示"""
+    import os, sys, json, base64
+    if not getattr(sys, "frozen", False):
+        return "skip-dev"
+    app_dir = os.path.dirname(os.path.abspath(sys.executable))
+    r1 = _refresh_outer_icon(app_dir, notify=False)
+    fp = _icon_fingerprint_file(app_dir)
+    try:
+        sig_parts = [os.path.basename(fp or "")]
+        for f in sorted(os.listdir(app_dir)):
+            if f.lower().endswith((".exe", ".ico")):
+                st = os.stat(os.path.join(app_dir, f))
+                sig_parts.append(f"{f}:{st.st_size}:{int(st.st_mtime)}")
+        sig = "|".join(sig_parts)
+        sig_f = os.path.join(app_dir, "_icon_check.txt")
+        try:
+            with open(sig_f, encoding="utf-8") as f:
+                old = f.read()
+        except Exception:
+            old = ""
+        if sig == old and r1 != "updated":
+            return f"{r1}/沒變"
+        cand = _icon_candidate_lnks(app_dir)      # 先用 Python 挑出內容有本資料夾名稱的捷徑(全部丟 PowerShell 讀 200 個要 30 秒)
+        links = []
+        if cand:
+            b = base64.b64encode(json.dumps(cand, ensure_ascii=False).encode("utf-8")).decode()
+            raw = _run_ps_hidden(
+                f"$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}'))|ConvertFrom-Json\n"
+                "$sh=New-Object -ComObject WScript.Shell;$o=@()\n"
+                "foreach($f in @($c)){ try{$l=$sh.CreateShortcut($f);"
+                "$o+=[pscustomobject]@{path=$f;target=$l.TargetPath;icon=$l.IconLocation}}catch{} }\n"
+                "ConvertTo-Json -InputObject @($o) -Compress")
+            links = json.loads(raw) if raw.startswith("[") else []
+        plan = _shortcut_fix_plan(app_dir, links, main_ico=fp)
+        n = "0"
+        if plan:
+            b = base64.b64encode(json.dumps(plan, ensure_ascii=False).encode("utf-8")).decode()
+            n = _run_ps_hidden(
+                f"$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}'))|ConvertFrom-Json\n"
+                "$sh=New-Object -ComObject WScript.Shell;$n=0\n"
+                "foreach($x in @($p)){ try{$l=$sh.CreateShortcut($x.path);$l.TargetPath=$x.target;"
+                "$l.WorkingDirectory=(Split-Path -LiteralPath $x.target);$l.IconLocation=$x.icon;$l.Save();$n++}catch{} }\n"
+                "\"$n\"")
+            try:                                  # 逐一通知「這個捷徑改了」(工作列釘選也會重讀)
+                import ctypes
+                for x in plan:
+                    ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x0005, x["path"], None)   # SHCNE_UPDATEITEM, SHCNF_PATHW
+            except Exception:
+                pass
+        all_ok = str(n).strip() == str(len(plan))
+        if fp and all_ok:                         # 捷徑都改好了，舊的指紋圖示才刪(改失敗的還指著它，留著)
+            for old_fp in _old_fingerprint_icons(app_dir, fp):
+                try:
+                    os.remove(old_fp)
+                except Exception:
+                    pass
+        _shell_icon_refresh()
+        if all_ok:                                # 有沒改成的，下次開程式再試
+            try:
+                with open(sig_f, "w", encoding="utf-8") as f:
+                    f.write(sig)
+            except Exception:
+                pass
+        return f"{r1}/{os.path.basename(fp or '')}/捷徑看了{len(links)}個、改了{n}/{len(plan)}個"
+    except Exception as e:
+        if r1 == "updated":
+            _shell_icon_refresh()
+        return f"{r1}/捷徑沒檢查：{e}"
+
+
+try:
+    __import__("threading").Thread(target=lambda: print(f"[圖示] {_icon_maintenance()}"), daemon=True).start()
+except Exception:
+    pass
 try:
     import tk_textmenu
     tk_textmenu.install(root)          # 所有輸入框/文字區(含物件編輯器等子視窗)：右鍵 剪下/複製/貼上/全選
@@ -149,8 +432,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.12"
-BUILD_DATE = "2026-12-25"
+VERSION = "1.2.13"
+BUILD_DATE = "2026-12-28"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -3775,6 +4058,8 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
             lands.append((sec, n))
     blds = []
     bad = False                                      # 結構化檔讀不到/格式不對：不能說「沒有建物」(Dot 12-24)
+    unread = 0                                       # 是建物謄本、但段/建號看不懂的筆數(12-26 Dot)
+    odd = 0                                          # 格式看不懂、分不出是不是建物的筆數
     if trans_path:
         try:
             with open(trans_path, encoding="utf-8") as f:
@@ -3784,12 +4069,26 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
         if not isinstance(recs, list):
             bad, recs = True, []
         for r in recs:
-            info = (r.get("基本資訊") or {}) if isinstance(r, dict) else {}
-            s = str(info.get("地號建號", "") or "").translate(_fw)
+            # 12-26 Dot：逐筆看型別，一筆怪的不能讓整個載入失敗；看不懂的建物要另外講，不能說「沒有建物」
+            if not isinstance(r, dict):
+                odd += 1
+                continue
+            info = r.get("基本資訊")
+            if isinstance(info, dict):
+                s = info.get("地號建號", "")
+            elif isinstance(info, str):
+                s = info
+            elif info in (None, ""):
+                s = ""
+            else:
+                odd += 1
+                continue
+            s = str(s or "").translate(_fw)
             if "建號" not in s:
                 continue
             m = re.search(r'(.+?段)\s*-?\s*(\d+)(?:-(\d+))?', s)
             if not m:
+                unread += 1
                 continue
             n = str(int(m.group(2)))
             if m.group(3) and int(m.group(3)):
@@ -3817,10 +4116,18 @@ def _case_load_summary(data_list, trans_path=None, limit=8):
             lines += [f"  ・{_one(b)}" for b in blds[:limit]]
             if len(blds) > limit:
                 lines.append(f"  …還有 {len(blds) - limit} 筆沒列")
+        if unread:
+            lines.append(f"  ⚠ 另有 {unread} 筆建物謄本看不懂段/建號，請打開原謄本核對")
     elif bad:
         lines.append("建號：謄本結構化檔讀不到，請打開謄本確認")
+    elif unread:
+        lines.append(f"建號：謄本裡有 {unread} 筆建物，但看不懂段/建號，請打開原謄本核對")
+    elif odd:
+        lines.append("建號：謄本結構化檔有幾筆看不懂，可能漏了建物，請打開原謄本核對")
     elif trans_path:
         lines.append("建號：謄本裡沒有建物")
+    if odd and (blds or unread):
+        lines.append(f"  ⚠ 另有 {odd} 筆謄本資料格式看不懂，請打開原謄本核對")
     return "\n".join(lines)
 
 
@@ -9184,20 +9491,28 @@ def open_quick_lookup(text):
 
             def _add_done():            # 12-24 面板按「沒有要加了」/關閉 → 跟這裡選「沒有了」一樣接著問謄本
                 update_message(f"✓ {name} 不再加了")
-                _after_adding()
+                _after_adding(name)
             quick_case.ON_ADD_DONE[0] = _add_done
             open_quick_panel()
         else:
             quick_case.set_intent(None)
             quick_case.ON_ADD_DONE[0] = None
-            _after_adding()
+            _after_adding(name)
 
-    def _after_adding():
-        """加完了(選「沒有了」或面板按「沒有要加了」)：要問謄本就問(問完它會帶下一步)；不用問 → 直接說下一步做什麼"""
-        if _intake.pop("pending", False):
-            root.after(300, _transcript_intake)
-        else:
-            root.after(300, lambda: _cf_guide_next("案件資料建好了！"))
+    def _after_adding(name=None):
+        """加完了(選「沒有了」或面板按「沒有要加了」)：要問謄本就問(問完它會帶下一步)；不用問 → 直接說下一步做什麼。
+        12-26 Dot：延遲後再確認一次還是同一件；已經切到別的案件 → 不把這件的提示套到別件"""
+        pend = _intake.pop("pending", False)
+
+        def _go():
+            if not _same_case(name):
+                update_message(f"（已經換到別的案件，【{name}】加完後的提示就不跳了）")
+                return
+            if pend:
+                _transcript_intake()
+            else:
+                _cf_guide_next("案件資料建好了！")
+        root.after(300, _go)
 
     update_message(f"🔎 查詢「{text}」…（結果會開新視窗）")
     # 12-23 使用者：在下方輸入欄打新地址，左邊「歡迎回來」彈窗還蓋在快速建立案件上 → 開始查就關掉它
@@ -9210,6 +9525,18 @@ def open_quick_lookup(text):
     #    不能用 get_data_json_path()：它回傳的是「目前案件資料夾裡的備份」，建新案件會把新資料寫進舊案件的備份、主檔反而沒更新
     quick_case.open_quick_case(root, text, os.path.join(PROGRAM_DIR, 'data.json'), BASE_DIR, on_saved=on_saved, log=update_message,
                                input_widget=input_field)
+
+
+def _same_case(name):
+    """目前案件還是不是 name(沒給 name、或讀不到目前案件名 → 當作是，照舊做)"""
+    if not name or name == "這個案件":
+        return True
+    try:
+        import quick_case
+        cur = quick_case.case_name(os.path.join(PROGRAM_DIR, 'data.json'))
+    except Exception:
+        return True
+    return not cur or cur == name
 
 
 def _panel_query(text):
@@ -9982,7 +10309,9 @@ def _bat_wait_main_closed(current_exe):
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:UPD_EXE; for($i=0;$i -lt 15;$i++){ '
         '$r=@(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($p)) -ErrorAction SilentlyContinue | '
         'Where-Object { -not $_.Path -or $_.Path -eq $p }); if($r.Count -eq 0){ exit 0 }; '
-        '$r | Where-Object { $_.Path -eq $p } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }; exit 1"',
+        # 12-26 Dot：前 5 秒先請它自己正常關(CloseMainWindow)，還關不掉才強制關
+        '$r | Where-Object { $_.Path -eq $p } | ForEach-Object { if($i -lt 5){ [void]$_.CloseMainWindow() } '
+        'else { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } }; Start-Sleep -Seconds 1 }; exit 1"',
         'if errorlevel 1 (',
         '    echo.',
         '    echo [!] 地籍資料查詢系統 還開著，檔案被佔住沒辦法更新（目前什麼都還沒改）。',
@@ -10042,14 +10371,28 @@ def _finish_multi_update(updates, download_results, temp_dir, exe_dir, current_e
 
         if dr['type'] == 'zip':
             # 🔥 主程式更新前，先把「目前版本」備份到 _backup_prev（供「復原上一版」用）
-            #    best effort：備份失敗也不擋更新
+            #    ★12-26 Dot：備份失敗(半套)不能留著當「上一版」，也不要悶著頭就開始覆蓋 →
+            #      刪掉半套備份、停下來問：Y 不備份照樣更新／N 取消(什麼都還沒改，重開舊版)
             bat_lines.extend([
                 'echo   backing up current version...',
                 f'rmdir /S /Q "{exe_dir}\\_backup_prev" 2>nul',
                 f'mkdir "{exe_dir}\\_backup_prev" 2>nul',
                 f'robocopy "{exe_dir}\\_internal" "{exe_dir}\\_backup_prev\\_internal" /E /R:3 /W:1 /NFL /NDL /NJH /NJS >nul',
+                f'if errorlevel 8 goto backup_fail_{i}',
                 f'copy /Y "{current_exe}" "{exe_dir}\\_backup_prev\\地籍資料查詢系統.exe" >nul',
+                f'if errorlevel 1 goto backup_fail_{i}',
                 f'>"{exe_dir}\\_backup_prev\\version.txt" echo {VERSION}',
+                f'goto backup_ok_{i}',
+                f':backup_fail_{i}',
+                f'rmdir /S /Q "{exe_dir}\\_backup_prev" 2>nul',
+                'echo.',
+                'echo [X] 備份目前版本失敗（目前什麼都還沒改）。照樣更新的話，這次之後就沒辦法「復原上一版」。',
+                'choice /C YN /M "要照樣更新嗎？Y＝照樣更新，N＝先不更新(重開目前版本)"',
+                'if errorlevel 2 (',
+                f'    start "" "{current_exe}"',
+                '    exit /b 1',
+                ')',
+                f':backup_ok_{i}',
                 '',
             ])
             # 主程式：更新 _internal/ + 替換 exe + 複製其他頂層檔案
