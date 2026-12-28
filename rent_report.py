@@ -293,64 +293,141 @@ def read_lease_lines(path, progress=None):
 _NUM = r"[\d一二三四五六七八九十壹貳參叁肆伍陸柒捌玖拾佰百零〇]+"
 _MONEY = r"[\d,，一二三四五六七八九十壹貳參叁肆伍陸柒捌玖拾零萬仟千佰百]+"
 
-# 24② 衍生費用：(申報書上的名稱, 合約裡的寫法)；「水電費」同時算水費和電費
-_FEE_WORDS = [("管理費", r"管理費"), ("水費", r"水電|水費|水、電"), ("電費", r"水電|電費|水、電"),
-              ("瓦斯費", r"瓦斯|天然氣"), ("網路費", r"網路|寬頻")]
+# 24② 衍生費用：合約裡的寫法 → 申報書上的名稱；「水電費」「水、電」一個詞同時算水費和電費(金額是兩項合計)
+_FEE_TOKEN = re.compile(r"水電費?|水、電費?|水費|電費|管理費|瓦斯費?|天然氣費?|網路費?|寬頻費?")
+_FEE_OF = [("水電", ["水費", "電費"]), ("水、電", ["水費", "電費"]), ("水費", ["水費"]), ("電費", ["電費"]),
+           ("管理費", ["管理費"]), ("瓦斯", ["瓦斯費"]), ("天然氣", ["瓦斯費"]), ("網路", ["網路費"]), ("寬頻", ["網路費"])]
 _PARTY = r"(甲方|乙方|出租人|承租人)"
+# 一個子句裡表示「含/不含/誰付」的字(順序有關：誰付 > 不含 > 含)
+_FEE_MARK = re.compile(
+    rf"(?P<party>(?:另行?|自行)?(?:由|歸)?{_PARTY}(?:自行|另行|另)?(?:負擔|負責|負责|負携|支付|繳納|繳付|給付|付|繳|負))"
+    r"|(?P<neg>(?:不|未|並不|並未|沒有|無)(?:內含|包含|包括|含)|另計|另付|另收|另行(?:計算|計收|支付|繳納|負擔)|外加|自付|自理|自行(?:負擔|繳納|支付))"
+    r"|(?P<pos>內含|包含|包括|含)")
+_RENT_WORD = re.compile(r"租金|房租|租費|月租")
+
+
+def _fee_amount(seg):
+    """費用名稱後面緊接的金額：(每月金額, 原本單位, 是否寫「共/合計」)；沒有回 (None, "", False)"""
+    m = re.match(rf"([^\d一二三四五六七八九十壹貳參叁肆伍陸柒捌玖，,、及與和；;。]{{0,8}}?)({_MONEY})\s*元整?\s*(?:[/／]\s*)?(月|年|季)?", seg)
+    if not m:
+        return None, "", False
+    try:
+        amt = cn2int(m.group(2).replace("，", "").replace(",", ""))
+    except Exception:
+        amt = None
+    if not amt:
+        return None, "", False
+    gap = m.group(1)
+    unit = m.group(3) or ("年" if "年" in gap else "季" if "季" in gap else "月")
+    per = {"年": 12, "季": 3}.get(unit, 1)
+    return (int(round(amt / per)), unit, bool(re.search(r"共|合計|總計|總共", gap)))
 
 
 def parse_fees(flat):
-    """12-27 Dot(高雄地政局申報手冊 p76、p69)：每種衍生費用 → {"含": 租金含不含, "金額": 合約寫明的內含金額或 None,
-    "由": 誰付, "原文": 合約那句}；合約沒提到的費用不列。
-    ‧「租金含管理費1,000元」→ 含、金額 1000(申報時從 15 租金扣掉)
+    """12-27/12-28 Dot(高雄地政局申報手冊 p76、p69)：每種衍生費用 → {"含": 租金含不含, "金額": 合約寫明的每月內含金額或 None,
+    "由": 誰付, "原文": 合約那句, "合計": 幾項共用一個金額時的名稱(水電費), "單位": 合約寫的月/年/季, "待核": 前後矛盾的說明}；
+    合約沒提到的費用不列。
+    做法：「含/不含/另計」逐子句看(含、不含管後面的費用；另計、含在租金內管前面的)，「由誰負擔」整句看：
+    ‧「租金含管理費1,000元」→ 含、1000(申報時從 15 租金扣掉)；「含水電費1,000元」→ 水、電合計 1000(只扣一次)
     ‧「租金含管理費及水費」→ 含、沒金額(扣不掉 → 24②勾)
-    ‧「租金不含…」/「…由乙方(承租人)負擔」→ 不含
-    ‧「…由甲方(出租人)負擔」→ 含，但不算「租金內含金額」(沒寫租金含多少，不自己扣)"""
+    ‧「不含管理費」「管理費不包含在租金內」「電費另計」「…由乙方負擔」→ 不含
+    ‧「…由甲方(出租人)負擔」→ 含，但不算租金內含金額
+    ‧ 同一項費用前後說法相反 → 標「待核」請人看合約"""
     out = {}
 
-    def amount_of(pat, seg):
-        m = re.search(rf"(?:{pat})[^\d一二三四五六七八九十壹貳參叁肆伍陸柒捌玖，、及與和]{{0,8}}?({_MONEY})\s*元", seg)
-        if m:
-            try:
-                return cn2int(m.group(1).replace("，", "").replace(",", "")) or None
-            except Exception:
-                return None
-        return None
-
-    def put(fee, inc, amt, who, src):
+    def put(fee, inc, amt, who, src, kind, group="", unit=""):
         old = out.get(fee)
-        if old and old["含"] == inc and (old["金額"] or old["由"]) and not amt:
-            if who and not old["由"]:
-                old["由"] = who
-            return
-        out[fee] = {"含": inc, "金額": amt, "由": who or (old or {}).get("由", ""), "原文": src[:60]}
+        if old:
+            if old["含"] != inc:
+                why = f"合約對{fee}前後說法不同(「{old['原文'][:24]}」/「{src[:24]}」)，請核對"
+                if not (old["_kind"] == "party" and kind != "party"):      # 明講含不含 > 誰付，其餘留先講的
+                    old["待核"] = why
+                    return
+                old = dict(old, 待核=why)
+            else:
+                if amt and not old["金額"]:
+                    old.update({"金額": amt, "合計": group, "單位": unit})
+                if who and not old["由"]:
+                    old["由"] = who
+                return
+        out[fee] = {"含": inc, "金額": amt, "由": who or (old or {}).get("由", ""), "原文": src[:60],
+                    "合計": group if amt else "", "單位": unit if amt else "", "待核": (old or {}).get("待核", ""),
+                    "_kind": kind}
 
     for sent in re.split(r"[。；;]", flat):
         if not sent:
             continue
-        said = set()             # 這句已經明講含不含的費用，後面「由誰負擔」不再蓋掉
-        # ① 租金(不)含 …
-        for m in re.finditer(r"租金(?:(?!由|押金|保證金|擔保金).){0,30}?(不|未|並不|並未)?(?:內含|包含|包括|含)", sent):
-            neg = bool(m.group(1))
-            tail = re.split(r"[)）]|但|惟|其餘|另|不含|由|押金|保證金", sent[m.end(): m.end() + 40])[0]
-            for fee, pat in _FEE_WORDS:
-                if re.search(pat, tail):
-                    put(fee, not neg, None if neg else amount_of(pat, tail), "", sent)
-                    said.add(fee)
-        # ①' 管理費(已)含在租金內
-        for fee, pat in _FEE_WORDS:
-            if re.search(rf"(?:{pat})[^，。由]{{0,10}}?(?:已|均|皆)?(?:包含|包括|含)(?:在|於)?(?:每月)?租金", sent):
-                put(fee, True, None, "", sent)
-                said.add(fee)
-        # ② … 由誰負擔(一句裡可能好幾段：管理費由甲方負擔，水電費由乙方負擔)
+        rent_ctx = bool(_RENT_WORD.search(sent))
+        said = set()                         # 這句已經明講含不含的費用，「由誰負擔」不再蓋掉
+        # ① 含／不含／另計：逗號切子句。「含、不含」管後面的費用(租金含管理費)；
+        #    「另計、自付」和「含在租金內、不包含於租金」管前面的費用(電費另計、管理費不包含在租金內)
+        for clause in re.split(r"(?<!\d)[，,：:]|[，,](?!\d{3})", sent):      # 1,000 的逗號不切
+            toks = [("fee", m.start(), m.end(), next(f for k, f in _FEE_OF if m.group().startswith(k)), m.group())
+                    for m in _FEE_TOKEN.finditer(clause)]
+            party_at = None
+            for m in _FEE_MARK.finditer(clause):
+                kind = m.lastgroup
+                if kind == "party":
+                    party_at = m.start() if party_at is None else party_at
+                    toks.append(("stop", m.start(), m.end(), None, m.group()))
+                    continue
+                if kind == "pos" and (not rent_ctx or (party_at is not None and m.start() > party_at)):
+                    continue                 # 「乙方負擔之費用包括水電費」：誰付後面的「包括」是在列舉，不是租金含
+                back = kind == "neg" and not re.search(r"含|包括", m.group()) or                     bool(re.match(r"\s*(?:在|於|入)?(?:每月)?(?:租金|房租)", clause[m.end():]))
+                toks.append(("back" if back else "fwd", m.start(), m.end(), kind == "pos", m.group()))
+            toks.sort(key=lambda t: t[1])
+            cur = None                       # 目前「含/不含」管到哪
+            before = []                      # 上一個說法之後、還沒歸屬的費用(給「另計/含在租金內」用)
+            nameless = []                    # 同一個「含」後面還沒寫金額的費用(給「共 X 元」用)
+            for t in toks:
+                if t[0] == "fee":
+                    if cur is None:
+                        before.append(t)
+                        continue
+                    inc = cur
+                    amt, unit, total = _fee_amount(clause[t[2]:]) if inc else (None, "", False)
+                    group = t[4] if amt and len(t[3]) > 1 else ""
+                    if amt and total and nameless:
+                        group = "、".join([n[4] for n in nameless] + [t[4]])
+                        for n in nameless:
+                            for f in n[3]:
+                                put(f, inc, amt, "", sent, "pos", group, unit)
+                        nameless = []
+                    elif inc and not amt:
+                        nameless.append(t)
+                    for f in t[3]:
+                        put(f, inc, amt, "", sent, "pos" if inc else "neg", group, unit)
+                        said.add(f)
+                elif t[0] == "back":
+                    for b in before:
+                        for f in b[3]:
+                            put(f, t[3], None, "", sent, "pos" if t[3] else "neg")
+                            said.add(f)
+                    before, cur, nameless = [], None, []
+                elif t[0] == "fwd":
+                    before, cur, nameless = [], t[3], []
+                else:                        # 誰付：留給 ② 處理
+                    before, cur, nameless = [], None, []
+        # ② … 由誰負擔：整句看，管「上一個誰付」到這裡之間的費用(一長串費用最後才寫誰負擔也算)
         last = 0
-        for m in re.finditer(rf"由\s*{_PARTY}\s*(?:自行)?(?:負擔|負責|支付|繳納|繳付|負)", sent):
+        for m in re.finditer(rf"(?:由|歸)\s*{_PARTY}\s*(?:自行|另行|另)?(?:負擔|負責|負责|負携|支付|繳納|繳付|給付|付|繳|負)", sent):
             seg = sent[last:m.start()]
             last = m.end()
             who = "出租人" if m.group(1) in ("甲方", "出租人") else "承租人"
-            for fee, pat in _FEE_WORDS:
-                if re.search(pat, seg) and fee not in said:
-                    put(fee, who == "出租人", None, who, sent)
+            for t in _FEE_TOKEN.finditer(seg):
+                for f in next(f for k, f in _FEE_OF if t.group().startswith(k)):
+                    if f not in said:
+                        put(f, who == "出租人", None, who, sent, "party")
+        # ②' 「乙方負擔之費用包括水電費…」：沒有「由」、誰付寫在前面
+        for m in re.finditer(rf"(?<![由歸]){_PARTY}(?:應|自行)?(?:負擔|支付|繳納)之?(?:費用)?(?:包括|包含|如下|為)", sent):
+            who = "出租人" if m.group(1) in ("甲方", "出租人") else "承租人"
+            seg = re.split(r"[，,：:]", sent[m.end():])[0] + "，" + "".join(re.split(r"[，,]", sent[m.end():])[1:2])
+            for t in _FEE_TOKEN.finditer(re.split(r"租金|房租", seg)[0]):
+                for f in next(f for k, f in _FEE_OF if t.group().startswith(k)):
+                    if f not in said:
+                        put(f, who == "出租人", None, who, sent, "party")
+    for d in out.values():
+        d.pop("_kind", None)
     return out
 
 
@@ -673,7 +750,11 @@ def apply_fees(v, notes, master_mgmt=None):
     ‧ 含但合約沒寫金額(扣不掉)→ 24② 勾該費用
     ‧ 不拿物件資料的管理費去扣(那不是合約寫的)，只提醒核對"""
     fees = v.get("費用") or {}
-    known = {f: d["金額"] for f, d in fees.items() if d.get("含") and d.get("金額")}
+    known = {}                               # 名稱 → 每月金額；「水電費1,000元」水、電共用一筆，只扣一次
+    for f in FEES:
+        d = fees.get(f) or {}
+        if d.get("含") and d.get("金額"):
+            known.setdefault(d.get("合計") or f, d["金額"])
     unknown = [f for f in FEES if f in fees and fees[f].get("含") and not fees[f].get("金額")]
     rent = num(v.get("租金") or "")
     if known:
@@ -682,14 +763,20 @@ def apply_fees(v, notes, master_mgmt=None):
             v["租金扣費前"] = v["租金"]
             v["租金"] = str(int(round(rent - ded)))
             v["扣除費用"] = dict(known)
-            txt = "租金已扣除內含" + "、".join(f"{f}{a:,}元/月" for f, a in known.items())
+            txt = "租金已扣除內含" + "、".join(f"{f}{a:,}元" for f, a in known.items()) + "(每月)"
             v.setdefault("備註文字", {})["其他說明"] = txt
             v.setdefault("備註勾", set()).add("其他4")
             notes.append(("info", f"合約寫明租金含{'、'.join(f'{f} {a:,} 元' for f, a in known.items())} → "
                                   f"15 租金由 {int(rent):,} 扣成 {int(rent - ded):,}，24⑤其他註明「{txt}」"))
+            yearly = sorted({f for f, d in fees.items() if d.get("金額") and d.get("單位") in ("年", "季")})
+            if yearly:
+                notes.append(("warn", f"合約的{'、'.join(yearly)}是按年/季寫的，已換算成每月再扣，請核對"))
         else:
-            unknown = [f for f in FEES if f in known or f in unknown]
+            unknown = [f for f in FEES if f in fees and fees[f].get("含")]
             notes.append(("warn", f"合約寫的內含費用金額({ded:,})不小於租金，沒有扣，改勾 24②，請核對合約"))
+    for f in FEES:
+        if (fees.get(f) or {}).get("待核"):
+            notes.append(("warn", fees[f]["待核"] + "；目前先照「" + ("含" if fees[f]["含"] else "不含") + "」填"))
     v["衍生費用"] = set(unknown)
     if unknown:
         notes.append(("info", f"合約寫租金含{'、'.join(unknown)}但沒寫金額(扣不掉) → 24② 勾「含衍生費用：{'、'.join(unknown)}」"))
@@ -812,6 +899,24 @@ def build_pdf(v, template_path, out_path):
             size = max(7, size * ((x1 - x0) - 2) / _text_w(value, size))
         fields.append((pno, fitz.Rect(x0, base - 11.5, x1, base + 3), value, size, align))
 
+    def other_note(value):
+        """24⑤「其他(請敘明)」底線很短：先寫在底線上(右邊空白也用)，放不下再接到下一行(表格框線上方那條空白)。
+        12-28 Dot：「租金已扣除內含管理費1,000元/月」縮到最小字還是被切成「1,000元/」"""
+        value = "" if value is None else str(value)
+        x0, x1, w2 = 620, 786, 786 - 519
+        if _text_w(value, 9) <= (x1 - x0) - 2:
+            return tf(1, x0, x1, B(502.5), value, 11)
+        cut = len(value)
+        while cut > 1 and _text_w(value[:cut], 9) > (x1 - x0) - 2:
+            cut -= 1
+        k = value.rfind("、", 0, cut)              # 盡量在「、」後面換行
+        if k >= cut // 2:
+            cut = k + 1
+        tf(1, x0, x1, B(502.5), value[:cut], 9)
+        rest = value[cut:]
+        size = 8 if _text_w(rest, 8) <= w2 - 2 else max(6, 8 * (w2 - 2) / _text_w(rest, 8))
+        fields.append((1, fitz.Rect(519, 514.6, 786, 524.0), rest, size, 0))
+
     def cell(pno, x0, x1, top, bot, value=""):
         base = (top + bot) / 2 + 12 * 0.36
         tf(pno, x0 + 1, x1 - 1, base, value, 12, 1)
@@ -906,7 +1011,7 @@ def build_pdf(v, template_path, out_path):
     tf(1, 185, 253, B(490.5), rt.get("其他費用"), 11)        # 24② 其他(請敘明)
     tf(1, 406, 503, B(434.0), rt.get("全部門牌"), 11)        # 24③ 多個門牌(請敘明全部門牌)
     tf(1, 380, 484, B(506.0), rt.get("不同租金情形"), 11)    # 24③ 不同租金約定情形
-    tf(1, 620, 719, B(502.5), rt.get("其他說明"), 11)        # 24④ 其他(請敘明)
+    other_note(rt.get("其他說明"))                          # 24⑤ 其他(請敘明)
 
     # ---- 勾選 ----
     on = {0: set(), 1: set()}
