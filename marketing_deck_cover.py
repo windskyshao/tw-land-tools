@@ -429,6 +429,41 @@ CO_ADDR = (0.037, 0.625, 0.404, 0.07)    # 地址
 CO_ROWS = (0.5, 0.07, 0.33, 0.105)       # 資料：左、第一行上緣、寬、每行高
 CO_STAMP = (0.851, 0.64, 0.12)           # 章：左、上、邊長(佔寬)
 CO_BAND_Y = 0.867                        # 公司帶上緣
+CO_CODES = (0.443, 0.5, 0.055, 0.108)    # 12-31 開發人員員工編號：標題條右邊那一小格(跟直式一樣在標題條右邊)
+
+CODE_GRAY = (0x2E, 0x36, 0x3D)       # 12-31 使用者：顏色再加重
+
+
+def put_codes(M, s, x, y, w, h, codes=None, align="r", color=CODE_GRAY, big=16, small=13, per_line=2):
+    """12-31 使用者：封面放開發人員(承辦人)的員工編號(像 C145)，分享給同事、過很久也找得回開發的人。
+    一位一行大一點；兩三位字小一點、一行 per_line 個。沒有編號就不放"""
+    from pptx.dml.color import RGBColor
+    codes = list(M.DEV_CODES if codes is None else codes)[:3]
+    if not codes:
+        return None
+    one = len(codes) == 1
+    tb = M.text(s, x, y, w, h, M.codes_text(codes, 1 if one else per_line), big if one else small, True, RGBColor(*color),
+                {"r": M.PP_ALIGN.RIGHT, "c": M.PP_ALIGN.CENTER}.get(align, M.PP_ALIGN.LEFT), M.MSO_ANCHOR.MIDDLE,
+                spacing=1.0)
+    tb.name = "dev_codes"
+    return tb
+
+
+def put_codes_pill(M, s, right, top, codes=None, size=14):
+    """照片鋪滿的封面：右上角一塊半透明深色底＋白字員工編號(照片什麼顏色都看得清楚)。
+    right＝底塊右緣、top＝上緣(設計座標，跟 M.box 一樣)。沒有編號就不放"""
+    from pptx.util import Inches
+    codes = list(M.DEV_CODES if codes is None else codes)[:3]
+    if not codes:
+        return None
+    t = "・".join(codes)
+    w = int(M._text_w(t, size) / (getattr(M, "SX", 1.0) or 1.0)) + Inches(0.36)
+    h = Inches(0.42)
+    bg = M.box(s, right - w, top, w, h, M.RGBColor(0x1A, 0x20, 0x26), alpha=0.6)
+    bg.name = "dev_codes_bg"
+    tb = M.text(s, right - w, top, w, h, t, size, True, M.WHITE, M.PP_ALIGN.CENTER, M.MSO_ANCHOR.MIDDLE, spacing=1.0)
+    tb.name = "dev_codes"
+    return tb
 
 
 def _co_texts(f, phones, show_agents):
@@ -486,6 +521,8 @@ def company_cover_land(M, s, f, cover, phones, show_agents, tmp):
     if T["agents"]:
         M.text(s, int(W * 0.45), fy, int(W * 0.52), H - fy, "　".join(T["agents"][:3]), 14, True, M.WHITE,
                M.PP_ALIGN.RIGHT, M.MSO_ANCHOR.MIDDLE)
+    cx, cy, cw, ch = CO_CODES
+    put_codes(M, s, int(W * cx), int(H * cy), int(W * cw), int(H * ch), align="c", small=12, per_line=1)
     return s
 
 

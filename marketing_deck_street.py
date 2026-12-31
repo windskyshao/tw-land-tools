@@ -336,6 +336,7 @@ def _cover_overlay(M, deck, C, f, cover, phones, show_agents, style):
             sz = int(sz * 0.8)
         M.text(s, int(M.SW * x), int(M.SH * y), int(M.SW * bw), int(M.SH * bh), t, sz, True, col[ck],
                PP_ALIGN.RIGHT if al == "r" else PP_ALIGN.LEFT, MSO_ANCHOR.TOP, spacing=1.05)
+    MC.put_codes_pill(M, s, M.SW - Inches(0.45), Inches(0.45))       # 12-31 開發人員員工編號(右上角)
 
 
 # 封面 A：左邊滿版照片、右邊白底資訊欄(原本的樣子)
@@ -360,6 +361,8 @@ def _cover_side(M, deck, C, f, cover, phones, show_agents):
     tag = _label(f)
     M.box(s, x, Inches(1.2), Inches(1.6), Inches(0.44), C["amber"])
     M.text(s, x, Inches(1.2), Inches(1.6), Inches(0.44), tag, 15, True, C["white"], PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    MC.put_codes(M, s, x + Inches(1.75), Inches(1.2), w - Inches(1.75), Inches(0.44),
+                 codes=["・".join(M.DEV_CODES[:3])] if M.DEV_CODES else [])   # 12-31 開發人員員工編號(標籤右邊)
     M.text(s, x, Inches(1.75), w, Inches(1.05), f["title"], 24 if len(f["title"]) <= 14 else 20, True, C["char"])
     M.text(s, x, Inches(2.8), w, Inches(0.4), f["door"], 14, False, C["grey"])
     M.box(s, x, Inches(3.28), Inches(0.8), Inches(0.04), C["amber"], radius=False)

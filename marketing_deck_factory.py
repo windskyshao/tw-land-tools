@@ -246,6 +246,7 @@ def cover_slide(M, deck, C, f, cover, ll, phones, show_agents):
     agents = [f"{nm}　{phones.get(nm, '')}".strip() for nm in f["agents"][:2]] if show_agents else []
     if agents:
         M.text(s, x, Inches(4.5), w, Inches(0.9), "\n".join(agents), 17, True, C["white"], PP_ALIGN.CENTER, spacing=1.05)
+    MC.put_codes_pill(M, s, SW - Inches(0.45), Inches(0.45))         # 12-31 開發人員員工編號(右上角)
     deck.footer(s)
 
 

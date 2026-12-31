@@ -432,8 +432,8 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.14"
-BUILD_DATE = "2026-12-28"
+VERSION = "1.2.15"
+BUILD_DATE = "2026-12-31"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
 #   這些是與 Render 環境變數共用的密鑰，寫死在程式裡等於一進版控就外流。
@@ -11357,7 +11357,11 @@ root.after(2000, _bg_check_update)  # 🔥 啟動 2 秒後背景檢查 GitHub �
 def _harden_install_dir():
     """🔒 安裝在 D:\\ 或 C:\\ 根目錄下時，Windows 預設讓同一台電腦「所有登入的帳號」都能修改這個資料夾
     (別的帳號可以換掉程式、偷看案件)。第一次執行就把資料夾權限收成：只有自己＋系統管理員＋SYSTEM。
-    只改最上層、不加 /T：子資料夾/檔案會自動繼承新權限(加 /T 會讓檔案變成沒有任何權限)。每個安裝位置只做一次。"""
+    只改最上層、不加 /T：子資料夾/檔案會自動繼承新權限(加 /T 會讓檔案變成沒有任何權限)。
+    12-30 Dot 複驗後改得更保守：
+      ‧ 拿不到自己帳號的 SID 就完全不動(不退回用帳號名稱：名稱可能對應到別人，自己反而被鎖在外面)
+      ‧ 動之前先 icacls /save 備份原本權限；icacls 回傳 0 而且自己還寫得進去，才記成「做好了」
+      ‧ 任何一步失敗 → 照備份還原(還原不了才 /reset)，記失敗次數、最多試 3 次；還原後自己還是寫不進去就跳提醒"""
     if not getattr(sys, 'frozen', False):
         return
     try:
@@ -11370,37 +11374,89 @@ def _harden_install_dir():
         if any(k in low for k in ("dropbox", "onedrive", "google drive", "googledrive", "我的雲端硬碟")):
             return                                   # 雲端同步資料夾：權限由同步程式管，動了反而更新失敗
         flag_dir = os.path.join(os.environ.get("APPDATA") or prof, "地籍資料查詢系統")
-        flag = os.path.join(flag_dir, "acl_" + hashlib.md5(os.path.normcase(exe_dir).encode("utf-8")).hexdigest()[:12])
+        key = hashlib.md5(os.path.normcase(exe_dir).encode("utf-8")).hexdigest()[:12]
+        flag = os.path.join(flag_dir, "acl_" + key)              # 只有「確定做好」才有這個檔
+        fail = os.path.join(flag_dir, "aclfail_" + key)          # 失敗次數
+        backup = os.path.join(flag_dir, "aclbak_" + key + ".txt")
         if os.path.exists(flag):
-            return
-        icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
-        me = f"{os.environ.get('USERNAME', '')}"
-        try:                                         # 用帳號 SID 比用名稱可靠(改過名、微軟帳號、中文名)
-            out = subprocess.run([os.path.join(os.path.dirname(icacls), "whoami.exe"), "/user", "/fo", "csv", "/nh"],
-                                 capture_output=True, timeout=20,
-                                 creationflags=0x08000000).stdout.decode("mbcs", "replace")
-            sid = out.strip().split(",")[-1].strip('"')
-            if sid.startswith("S-1-"):
-                me = "*" + sid
-        except Exception:
+            try:
+                with open(flag, encoding="utf-8") as f:
+                    old = f.read()
+            except OSError:
+                old = ""
+            if "rc=0" in old and "writable=True" in old:
+                return
+            try:                                     # 舊版連失敗也寫這個檔 → 刪掉重新判斷
+                os.remove(flag)
+            except OSError:
+                return
+        tries = 0
+        try:
+            with open(fail, encoding="utf-8") as f:
+                tries = int((f.read().strip() or "0").split()[0])
+        except (OSError, ValueError):
             pass
-        r = subprocess.run([icacls, exe_dir, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-                            "*S-1-5-18:(OI)(CI)F", f"{me}:(OI)(CI)F", "/Q"],
-                           capture_output=True, timeout=120, creationflags=0x08000000)
-        ok = True
-        test = os.path.join(exe_dir, "_internal", "_acl_test.tmp")
-        try:                                         # 收完自己還寫得進去嗎？寫不進去就還原(不然之後更新會失敗)
-            with open(test, "w") as f:
-                f.write("ok")
-            os.remove(test)
-        except OSError:
-            ok = False
-            subprocess.run([icacls, exe_dir, "/reset", "/Q"], capture_output=True, timeout=120, creationflags=0x08000000)
+        if tries >= 3:
+            return
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        icacls = os.path.join(sysdir, "icacls.exe")
+
+        def run(args, timeout=120):
+            try:
+                return subprocess.run(args, capture_output=True, timeout=timeout, creationflags=0x08000000)
+            except Exception:
+                return None
+
+        def ok_rc(r):
+            return r is not None and r.returncode == 0
+
+        def writable():                              # 自己還寫得進去嗎？(之後更新、存案件都要寫)
+            test = os.path.join(exe_dir, "_internal", "_acl_test.tmp")
+            try:
+                with open(test, "w") as f:
+                    f.write("ok")
+                os.remove(test)
+                return True
+            except OSError:
+                return False
+
+        def note_fail(why):
+            try:
+                os.makedirs(flag_dir, exist_ok=True)
+                with open(fail, "w", encoding="utf-8") as f:
+                    f.write(f"{tries + 1} {why}\n")
+            except OSError:
+                pass
+
+        out = run([os.path.join(sysdir, "whoami.exe"), "/user", "/fo", "csv", "/nh"], timeout=20)
+        sid = ""
+        if ok_rc(out):
+            sid = out.stdout.decode("mbcs", "replace").strip().split(",")[-1].strip().strip('"')
+        if not sid.startswith("S-1-"):
+            return note_fail("no-sid")               # 拿不到 SID：不動權限，下次開再試
         os.makedirs(flag_dir, exist_ok=True)
-        with open(flag, "w", encoding="utf-8") as f:
-            f.write(f"{exe_dir}\nrc={r.returncode}\nwritable={ok}\n")
-        if r.returncode == 0 and ok:
+        if not ok_rc(run([icacls, exe_dir, "/save", backup, "/Q"])) or not os.path.exists(backup):
+            return note_fail("save")                 # 備份不了原本權限：不動
+        r = run([icacls, exe_dir, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+                 "*S-1-5-18:(OI)(CI)F", f"*{sid}:(OI)(CI)F", "/Q"])
+        if ok_rc(r) and writable():
+            with open(flag, "w", encoding="utf-8") as f:
+                f.write(f"{exe_dir}\nrc=0\nwritable=True\nsid={sid}\n")
+            try:
+                os.remove(fail)
+            except OSError:
+                pass
             root.after(0, lambda: update_message("🔒 已把程式資料夾設成只有你自己（和系統管理員）能修改"))
+            return
+        # 失敗：照備份還原(/restore 要給上一層資料夾)，還原不了才回到預設繼承
+        if not ok_rc(run([icacls, os.path.dirname(exe_dir), "/restore", backup, "/Q"])):
+            run([icacls, exe_dir, "/reset", "/Q"])
+        note_fail(f"grant-rc={getattr(r, 'returncode', None)}")
+        if not writable():
+            msg = ("⚠️ 程式資料夾權限設定沒成功，你的帳號可能寫不進去(之後更新、存檔會失敗)。\n"
+                   "請用「系統管理員身分」開命令提示字元，執行：\n"
+                   f'icacls "{exe_dir}" /reset /T /C /Q')
+            root.after(0, lambda: update_message(msg))
     except Exception:
         pass
 
@@ -11871,6 +11927,8 @@ def _solo_struct_start(kind, files, then_tax=None, extras=(), origin=(), after=N
                    f"在「{display}」視窗按處理，做完把視窗關掉，就會自動建好案件資料夾。")
     button = structured_transcript_button if kind == "電子" else telereport_structured_button
     toggle_buttons(button, display, script)
+    _st_now = _solo_struct
+    root.after(3000, lambda: _solo_watch(_st_now))     # 12-30 轉好就先把謄本放進 0.謄本
     return True
 
 
@@ -11990,6 +12048,59 @@ def _solo_tax_pdf(case_dir, t0):
     return best[1] if best else None
 
 
+def _solo_case_entries(js):
+    """結構化 JSON → (案件地號清單, 有沒有土地謄本)；讀不到/看不懂回 ([], False)
+    12-16：有土地謄本 → 全部土地地號照由小到大(原本只寫結構化資料的第一筆)；
+           只有建物謄本 → 建物坐落地號(也照由小到大)。資料夾一律用第一筆＝地號最小的"""
+    try:
+        with open(js, encoding="utf-8") as f:
+            data = json.load(f)
+        land_entries = _trans_lot_info(data, all_lots=True)
+        return (land_entries or _building_case_entries(data)), bool(land_entries)
+    except Exception:
+        return [], False
+
+
+def _solo_place_pdfs(st, js=None):
+    """謄本 PDF(和跟著來的地籍圖謄本)放進案件的 0.謄本。回 0.謄本 路徑；還沒轉出資料、看不懂地號回 None
+    12-30 使用者：「我手上已經有謄本 PDF」結構化完，視窗還開著時資料夾就建好了(順便算的土增稅放 1.基本資料)，
+          0.謄本 卻是空的，要等視窗關掉才放 → 一轉好就放"""
+    js = js or _solo_newest_output(st["t0"], (".json",), ("trans_", "transcript_data_"))
+    if not js:
+        return None
+    entries, _ = _solo_case_entries(js)
+    if not entries:
+        return None
+    info = entries[0]
+    tdir = os.path.join(get_work_folder(f"{info['area']}{info['section']}-{info['lot_number']}"), "0.謄本")
+    os.makedirs(tdir, exist_ok=True)
+    staging = st.get("staging") or ""
+    if os.path.isdir(staging):
+        for n in os.listdir(staging):
+            if n.lower().endswith(".pdf"):
+                _copy_into(os.path.join(staging, n), tdir)
+    for p in st.get("extras") or []:          # 地籍圖謄本：不結構化，跟著放進 0.謄本
+        if os.path.isfile(p):
+            _copy_into(p, tdir)
+    return tdir
+
+
+def _solo_watch(st):
+    """單項結構化進行中：每 2 秒看一次轉好了沒，轉好就先把謄本放進 0.謄本(不用等視窗關掉)"""
+    if st is None or _solo_struct is not st or st.get("placed"):
+        return
+    try:
+        tdir = _solo_place_pdfs(st)
+    except Exception:
+        tdir = None
+    if tdir:
+        st["placed"] = tdir
+        update_message(f"📁 謄本已放進：{os.path.basename(os.path.dirname(tdir))}\\0.謄本"
+                       "（結構化視窗關掉後，資料會放進 4.其他相關）")
+        return
+    root.after(2000, lambda: _solo_watch(st))
+
+
 def _solo_struct_build(st):
     import shutil
     staging = st["staging"]
@@ -12001,17 +12112,8 @@ def _solo_struct_build(st):
         show_large_message("沒有轉出資料", "結構化視窗關掉了，但沒有轉出資料（可能還沒按處理就關掉了）。\n\n"
                                          "要再試一次：「🧰 其他功能」→「謄本結構化」。")
         return
-    try:
-        with open(js, encoding="utf-8") as f:
-            data = json.load(f)
-        # 12-16：有土地謄本 → 全部土地地號照由小到大寫進 data.json(原本只寫結構化資料的第一筆)；
-        #        只有建物謄本 → 建物坐落地號(也照由小到大)。資料夾一律用第一筆＝地號最小的
-        land_entries = _trans_lot_info(data, all_lots=True)
-        info = land_entries[0] if land_entries else None
-        entries = land_entries or _building_case_entries(data)
-    except Exception:
-        entries = []
-    bld_only = bool(entries) and not info
+    entries, has_land = _solo_case_entries(js)
+    bld_only = bool(entries) and not has_land
     if not entries:
         # 看不懂地號：資料留在暫存資料夾，告訴他在哪
         for p in (js, xl):
@@ -12028,14 +12130,8 @@ def _solo_struct_build(st):
     case_dir = get_work_folder(name)
     tdir, odir = os.path.join(case_dir, "0.謄本"), os.path.join(case_dir, "4.其他相關")
     try:
-        os.makedirs(tdir, exist_ok=True)
         os.makedirs(odir, exist_ok=True)
-        for n in os.listdir(staging):
-            if n.lower().endswith(".pdf"):
-                _copy_into(os.path.join(staging, n), tdir)
-        for p in st.get("extras") or []:          # 地籍圖謄本：不結構化，跟著放進 0.謄本
-            if os.path.isfile(p):
-                _copy_into(p, tdir)
+        _solo_place_pdfs(st, js)                  # 視窗開著時多半已經放過了(同名同大小會略過，不會重複)
         bn = os.path.basename(js)
         trans = _copy_into(js, odir, bn if bn.startswith("trans_") else "trans_" + bn)   # 載入案件時找 trans_*.json
         if xl:

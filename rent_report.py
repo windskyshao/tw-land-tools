@@ -47,12 +47,12 @@ LEASE_TYPES = ["整棟(戶)出租", "分層出租", "獨立套房", "分租套�
 ZONES = ["住", "商", "工", "農", "其他"]
 FEES = ["管理費", "水費", "電費", "瓦斯費", "網路費"]
 PARK_TYPES = ["①坡道平面", "②升降平面", "③坡道機械", "④升降機械", "⑤塔式車位", "⑥一樓平面", "⑦其他"]
-PARK_XY = [[(101.9, 334.0), (198.3, 334.9), (294.5, 334.9), (390.9, 334.9), (101.9, 348.1), (198.3, 347.6), (294.5, 347.6)],
+PARK_XY = [[(101.9, 334.9), (198.3, 334.9), (294.5, 334.9), (390.9, 334.9), (101.9, 347.6), (198.3, 347.6), (294.5, 347.6)],
            [(101.9, 363.3), (198.3, 363.3), (294.5, 363.3), (390.9, 363.3), (101.9, 376.0), (198.3, 376.0), (294.5, 376.0)]]
 SERVICES = ["無", "一般包租", "一般轉租", "一般代管", "社會住宅包租轉租", "社會住宅代管"]
 PARK_PRICING = ["", "單獨計價", "未單獨計算(已含入租金總額)"]
 # 24 備註(中/右欄)：(勾選框名稱, 視窗顯示文字)
-REMARK_MID = [("多門牌", "有多個門牌且未個別計算租金"), ("增建", "含增建或未登記建物"),
+REMARK_MID = [("多門牌", "含有多個門牌且未個別計算租金"), ("增建", "含增建或未登記建物"),
               ("部分範圍", "租賃建物部分範圍，且未計入共有部分面積"), ("未租車位", "未租賃車位，建物登記含有車位面積"),
               ("不同租金", "租賃期間有約定不同租金")]
 REMARK_RIGHT = [("親友", "親友、員工、共有人或其他特殊關係間之租賃"), ("急租", "急出租/急承租"),
@@ -345,6 +345,10 @@ def parse_fees(flat):
                     return
                 old = dict(old, 待核=why)
             else:
+                if amt and old["金額"] and amt != old["金額"]:
+                    old["待核"] = (f"合約寫的{fee}內含金額不一樣({old['金額']:,} 元／{amt:,} 元，"
+                                  f"「{old['原文'][:24]}」/「{src[:24]}」)，請核對")
+                    return
                 if amt and not old["金額"]:
                     old.update({"金額": amt, "合計": group, "單位": unit})
                 if who and not old["由"]:
@@ -359,6 +363,7 @@ def parse_fees(flat):
             continue
         rent_ctx = bool(_RENT_WORD.search(sent))
         said = set()                         # 這句已經明講含不含的費用，「由誰負擔」不再蓋掉
+        carry = None                         # 上一個子句結尾還在管的「含/不含」(逗號列舉：含管理費1000元，水費500元)
         # ① 含／不含／另計：逗號切子句。「含、不含」管後面的費用(租金含管理費)；
         #    「另計、自付」和「含在租金內、不包含於租金」管前面的費用(電費另計、管理費不包含在租金內)
         for clause in re.split(r"(?<!\d)[，,：:]|[，,](?!\d{3})", sent):      # 1,000 的逗號不切
@@ -377,6 +382,11 @@ def parse_fees(flat):
                 toks.append(("back" if back else "fwd", m.start(), m.end(), kind == "pos", m.group()))
             toks.sort(key=lambda t: t[1])
             cur = None                       # 目前「含/不含」管到哪
+            # 這個子句只有費用名稱(＋金額、及、等)、沒有自己的說法 → 延續上一句的含/不含
+            rest = re.sub(rf"{_FEE_TOKEN.pattern}|(?:每月|每年|每季|新台幣|新臺幣)?{_MONEY}\s*元整?(?:[/／]?[月年季])?|[及與和、等]",
+                          "", clause)
+            if carry is not None and all(t[0] == "fee" for t in toks) and len(rest) <= 1:
+                cur = carry
             before = []                      # 上一個說法之後、還沒歸屬的費用(給「另計/含在租金內」用)
             nameless = []                    # 同一個「含」後面還沒寫金額的費用(給「共 X 元」用)
             for t in toks:
@@ -408,6 +418,7 @@ def parse_fees(flat):
                     before, cur, nameless = [], t[3], []
                 else:                        # 誰付：留給 ② 處理
                     before, cur, nameless = [], None, []
+            carry = cur if any(t[0] == "fee" for t in toks) or cur is not None else None
         # ② … 由誰負擔：整句看，管「上一個誰付」到這裡之間的費用(一長串費用最後才寫誰負擔也算)
         last = 0
         for m in re.finditer(rf"(?:由|歸)\s*{_PARTY}\s*(?:自行|另行|另)?(?:負擔|負責|負责|負携|支付|繳納|繳付|給付|付|繳|負)", sent):
@@ -504,6 +515,7 @@ def parse_lease(path, progress=None):
         re.search(rf"每[個]?月租金(?:新[台臺]幣)?(?:[（(]以下同[)）])?({_MONEY})元", flat) or         re.search(rf"月租金(?:新[台臺]幣)?[^。元\d壹貳參肆伍陸柒捌玖一二三四五六七八九]{{0,6}}({_MONEY})元", flat)
     if m:
         res["租金"] = cn2int(m.group(1).replace("，", ""))
+    res["租金們"] = lease_rent_amounts(flat)
     m = re.search(r"管理費[^。]{0,6}?由\s*([甲乙])\s*方負擔", flat) or re.search(r"管理費[^。]{0,6}?由(出租人|承租人)負擔", flat)
     if not m:                # 「…水電費、瓦斯費、社區大樓管理費、清潔費…由乙方負(擔)」：同一句裡找誰負擔
         seg = next((x for x in re.split(r"[。；;]", flat) if "管理費" in x), "")
@@ -601,7 +613,7 @@ def gather(case_dir, lease_path=None, progress=None):
                 if ca and cr:
                     total += ca * cr
             bldgs.append({"縣市": short_county(city_full), "區": district, "段": section, "建號": number,
-                          "面積": f"{total:.2f}" if total else ""})
+                          "面積": f"{total:.2f}" if total else "", "門牌": mark.get("建物門牌", "") or ""})
             if not floors_total:
                 floors_total = str(cn2int(re.sub(r"層", "", fw2hw(mark.get("層數", "")))) or "")
             if not floor_no:
@@ -627,6 +639,7 @@ def gather(case_dir, lease_path=None, progress=None):
         notes.append(("warn", "找不到都市土地使用分區(非都市土地免勾)，請確認"))
     v["土地"] = lands[:2]
     v["建物"] = bldgs[:2]
+    all_bldgs = bldgs
 
     # ---------- 物件資料 ----------
     floors_total = floors_total or str(df.get("地上層數", "") or "")
@@ -695,6 +708,7 @@ def gather(case_dir, lease_path=None, progress=None):
     v["冷氣台數"] = ""
     v["起"] = v["迄"] = v["訂約"] = None
     v["費用"] = {}
+    rents, scanned = [], False
     cands = find_lease_candidates(case_dir)
     lease = lease_path or find_lease_file(case_dir)
     if not lease and cands:
@@ -726,6 +740,7 @@ def gather(case_dir, lease_path=None, progress=None):
                 else:
                     v["租金"] = str(L["租金"])
             v["費用"] = L.get("費用") or {}
+            rents, scanned = L.get("租金們") or [], L["類型"] == "掃描檔"
             if not v["承租人"]:
                 notes.append(("warn", "租約裡抓不到承租人，請手動填"))
             if not v["起"]:
@@ -740,8 +755,100 @@ def gather(case_dir, lease_path=None, progress=None):
     v["來源"] = sources
     if not v["訂約"]:
         notes.append(("warn", "租約上的簽約日期是空白(多半手寫)，請填「訂約日期」"))
+    apply_doors(v, notes, all_bldgs, city_full, rents, scanned)
     apply_fees(v, notes, num(str(df.get("管理費", "") or "")))
     return v, notes
+
+
+def _door_key(addr):
+    """比對門牌用：去空白、全形轉半形、去縣市"""
+    a = re.sub(r"\s+", "", fw2hw(addr or ""))
+    return re.sub(r"^..[市縣]", "", a)
+
+
+def _short_door_list(doors):
+    """24③ 欄位很短：第一個寫完整，後面只寫跟前一個不同的部分(X路10號、12號)"""
+    out, prev = [], ""
+    for d in doors:
+        d = _door_key(d)
+        if not prev:
+            out.append(d)
+        else:
+            k = 0
+            while k < min(len(prev), len(d)) and prev[k] == d[k]:
+                k += 1
+            while k > 0 and d[k - 1] not in "區鄉鎮市路街道段巷弄號之":
+                k -= 1
+            out.append(d[k:] or d)
+        prev = d
+    return "、".join(out)
+
+
+def lease_rent_amounts(flat):
+    """合約裡寫到的每月租金金額(去重複)；看到兩種以上 → 可能各門牌分開計租。總額、押金、違約金不算"""
+    found = []
+    for m in re.finditer(rf"(.{{0,6}})租金(?:每[個]?月)?([^。；\n]{{0,8}}?)新[台臺]幣\s*(?:[（(]以下同[)）])?\s*({_MONEY})\s*元", flat):
+        if re.search(r"總|全期|合計|押|保證|違約|遲延|逾期|倍", m.group(1) + m.group(2)):
+            continue
+        try:
+            amt = cn2int(m.group(3).replace("，", "").replace(",", ""))
+        except Exception:
+            amt = None
+        if amt and amt >= 1000 and amt not in found:
+            found.append(amt)
+    return found
+
+
+def apply_doors(v, notes, bldgs, city_full="", rents=(), scanned=False):
+    """12-29 Dot(內政部 112/9/1 生效申報書說明)：一份合約租好幾個門牌
+    ‧ 未分開計租 → 04 填面積最大的門牌(同面積取先列的)、07 填實際戶數、24③ 勾「多個門牌」並列全部門牌、
+      10 房廳衛要合計(物件資料只有一份格局 → 提醒核對)
+    ‧ 分開計租(合約有不同租金) → 要每個門牌分開申報，一張不能合填 → 提醒
+    ‧ 同門牌的專有＋共有建號算 1 戶；建號數不等於戶數"""
+    doors = {}
+    for b in bldgs:
+        d = (b.get("門牌") or "").strip()
+        if not d:
+            continue                          # 共有部分建號多半沒有門牌
+        k = _door_key(d)
+        if k not in doors:
+            doors[k] = {"門牌": d, "面積": 0.0, "未知": False}
+        a = num(b.get("面積", "") or "")
+        if a:
+            doors[k]["面積"] += a
+        else:
+            doors[k]["未知"] = True
+    if len(doors) < 2:
+        return
+    lst = list(doors.values())
+    names = "、".join(_door_key(d["門牌"]) for d in lst)
+    if len(rents) > 1:
+        notes.append(("warn", f"謄本有 {len(lst)} 個門牌({names})，合約寫了不同租金"
+                              f"({'、'.join(f'{r:,}' for r in rents)} 元)，看起來是各門牌分開計租："
+                              "依規定要每個門牌分開申報，一張申報書不能合填。04、07、10、15、22 請核對後分開填"
+                              + ("(租約是掃描檔，金額也請對照合約)" if scanned else "")))
+        v["門牌待核"] = True
+        return
+    v["建物棟數"] = str(len(lst))
+    v.setdefault("備註勾", set()).add("多門牌")
+    v.setdefault("備註文字", {})["全部門牌"] = _short_door_list([d["門牌"] for d in lst])
+    if any(d["未知"] for d in lst):
+        notes.append(("warn", f"謄本有 {len(lst)} 個門牌({names})一起出租，有的門牌面積算不出來，"
+                              "04 要填面積最大的門牌，請核對；07 已填 "
+                              f"{len(lst)} 戶，24③ 已勾「多個門牌」並列全部門牌"))
+        v["門牌待核"] = True
+    else:
+        big = max(lst, key=lambda d: d["面積"])      # 同面積：max 取先出現的
+        addr = re.sub(r"\s+", "", fw2hw(big["門牌"]))
+        if city_full and not re.match(r"^..[市縣]", addr):
+            addr = city_full + addr
+        if _door_key(addr) != _door_key(v.get("建物門牌", "")):
+            notes.append(("info", f"04 建物門牌改填面積最大的 {_door_key(addr)}({big['面積']:.2f}㎡)"))
+        v["建物門牌"] = addr
+        notes.append(("info", f"謄本有 {len(lst)} 個門牌一起出租(沒看到分開計租)：07 填 {len(lst)} 戶、"
+                              "24③ 勾「多個門牌」並列全部門牌"))
+    lay = "".join(f"{v.get(k) or '?'}{k}" for k in ("房", "廳", "衛"))
+    notes.append(("warn", f"多個門牌一起出租，10 房廳衛要填全部門牌合計；物件資料只有一份格局({lay})，請核對"))
 
 
 def apply_fees(v, notes, master_mgmt=None):
@@ -750,12 +857,15 @@ def apply_fees(v, notes, master_mgmt=None):
     ‧ 含但合約沒寫金額(扣不掉)→ 24② 勾該費用
     ‧ 不拿物件資料的管理費去扣(那不是合約寫的)，只提醒核對"""
     fees = v.get("費用") or {}
+    # 前後說法不同(待核)的費用：不自動扣、不勾，請人看合約；同一筆合計(水電費)裡有一項待核，整筆都不動
+    held = {f for f, d in fees.items() if d.get("待核")}
+    held |= {f for f, d in fees.items() if d.get("合計") and any(fees[h].get("合計") == d["合計"] for h in held)}
     known = {}                               # 名稱 → 每月金額；「水電費1,000元」水、電共用一筆，只扣一次
     for f in FEES:
         d = fees.get(f) or {}
-        if d.get("含") and d.get("金額"):
+        if f not in held and d.get("含") and d.get("金額"):
             known.setdefault(d.get("合計") or f, d["金額"])
-    unknown = [f for f in FEES if f in fees and fees[f].get("含") and not fees[f].get("金額")]
+    unknown = [f for f in FEES if f in fees and f not in held and fees[f].get("含") and not fees[f].get("金額")]
     rent = num(v.get("租金") or "")
     if known:
         ded = sum(known.values())
@@ -772,11 +882,14 @@ def apply_fees(v, notes, master_mgmt=None):
             if yearly:
                 notes.append(("warn", f"合約的{'、'.join(yearly)}是按年/季寫的，已換算成每月再扣，請核對"))
         else:
-            unknown = [f for f in FEES if f in fees and fees[f].get("含")]
+            unknown = [f for f in FEES if f in fees and f not in held and fees[f].get("含")]
             notes.append(("warn", f"合約寫的內含費用金額({ded:,})不小於租金，沒有扣，改勾 24②，請核對合約"))
     for f in FEES:
         if (fees.get(f) or {}).get("待核"):
-            notes.append(("warn", fees[f]["待核"] + "；目前先照「" + ("含" if fees[f]["含"] else "不含") + "」填"))
+            notes.append(("warn", fees[f]["待核"] + "；沒有自動扣租金也沒勾，請看合約後自己改 15 租金、24②"))
+    others = sorted(held - {f for f in held if fees[f].get("待核")})
+    if others:
+        notes.append(("warn", f"{'、'.join(others)}跟待核的費用是同一筆合計，也先不扣、不勾"))
     v["衍生費用"] = set(unknown)
     if unknown:
         notes.append(("info", f"合約寫租金含{'、'.join(unknown)}但沒寫金額(扣不掉) → 24② 勾「含衍生費用：{'、'.join(unknown)}」"))
@@ -823,41 +936,41 @@ B = lambda y: y + 10.0      # 12pt 字框上緣 → 基線
 
 # 勾選框位置(範本上 □ 字元左上角)
 BOX = {
-    0: {"經紀業": (68.5, 151.4), "包租業": (68.5, 165.4),
-        "居住用": (185.9, 360.9), "非居住用": (248.3, 360.5), "混合用": (316.7, 360.5),
-        "整棟(戶)出租": (526.6, 353.0), "分層出租": (618.5, 352.6), "獨立套房": (686.3, 352.6),
-        "分租套房": (526.6, 366.8), "分租雅房": (622.6, 366.8),
-        "棟數_土地": (185.9, 386.0), "棟數_建物": (302.3, 386.9), "棟數_房間": (456.5, 386.0),
-        "無隔間": (320.0, 433.8),
-        "公寓(無電梯)": (185.8, 454.3), "華廈(10層含以下有電梯)": (185.8, 466.3), "透天厝": (311.9, 454.3),
-        "店面(店舖)": (387.5, 454.3), "工廠": (387.5, 466.3), "辦公商業大樓": (490.0, 454.7),
-        "住宅大樓(11層含以上有電梯)": (584.2, 455.1), "廠辦": (490.0, 467.3), "農舍": (533.8, 467.3),
-        "倉庫": (582.4, 467.7), "其他": (625.6, 467.3),
-        "冷氣": (185.9, 486.0), "瓦斯或天然氣": (185.9, 498.4), "熱水器": (299.3, 486.4),
-        "有線電視": (299.3, 498.0), "洗衣機": (387.5, 486.4), "網路": (387.5, 498.0),
-        "電視機": (463.1, 486.0), "傢俱": (463.1, 498.4), "冰箱": (535.4, 486.4), "無上述設備": (535.4, 498.4)},
-    1: {"無車位": (425.0, 60.9), "有車位": (425.0, 75.2),
-        "管理組織_有": (196.9, 111.2), "管理組織_無": (232.9, 110.8),
-        "管理員_有": (439.0, 112.9), "管理員_無": (469.0, 112.5),
-        "電梯_有": (644.4, 112.0), "電梯_無": (674.4, 111.6),
-        "服務_無": (604.1, 137.4),
-        "分區1_住": (589.8, 195.9), "分區1_商": (614.9, 195.6), "分區1_工": (640.1, 195.6),
-        "分區1_農": (665.3, 195.6), "分區1_其他": (690.5, 194.6),
-        "分區2_住": (590.2, 212.4), "分區2_商": (615.4, 212.4), "分區2_工": (640.6, 212.4),
-        "分區2_農": (665.8, 212.4), "分區2_其他": (691.0, 211.5),
-        "單獨計價": (527.0, 76.2), "未單獨計算": (527.0, 90.1),
-        "服務_一般包租": (185.9, 137.1), "服務_一般轉租": (254.9, 137.1), "服務_一般代管": (323.3, 137.1),
-        "服務_社會住宅包租轉租": (391.7, 137.1), "服務_社會住宅代管": (510.5, 137.1),
+    0: {"經紀業": (65.5, 146.2), "包租業": (65.5, 158.2),
+        "居住用": (185.9, 359.1), "非居住用": (248.9, 359.1), "混合用": (324.5, 359.1),
+        "整棟(戶)出租": (526.6, 352.1), "分層出租": (621.4, 352.1), "獨立套房": (691.1, 352.1),
+        "分租套房": (526.6, 366.2), "分租雅房": (621.4, 366.2),
+        "棟數_土地": (185.9, 386.0), "棟數_建物": (302.3, 386.0), "棟數_房間": (456.5, 386.0),
+        "無隔間": (320.0, 432.4),
+        "公寓(無電梯)": (185.9, 453.8), "華廈(10層含以下有電梯)": (185.9, 465.8), "透天厝": (311.9, 453.8),
+        "店面(店舖)": (387.5, 453.8), "工廠": (390.8, 465.8), "辦公商業大樓": (490.0, 453.8),
+        "住宅大樓(11層含以上有電梯)": (590.8, 453.8), "廠辦": (490.0, 465.8), "農舍": (540.4, 465.8),
+        "倉庫": (590.8, 465.8), "其他": (641.2, 465.8),
+        "冷氣": (185.9, 485.5), "瓦斯或天然氣": (185.9, 497.5), "熱水器": (299.3, 485.5),
+        "有線電視": (299.3, 497.5), "洗衣機": (387.5, 485.5), "網路": (387.5, 497.5),
+        "電視機": (463.1, 485.5), "傢俱": (463.1, 497.5), "冰箱": (538.8, 485.5), "無上述設備": (538.8, 497.5)},
+    1: {"無車位": (427.4, 60.5), "有車位": (427.4, 76.4),
+        "管理組織_有": (197.9, 111.1), "管理組織_無": (233.9, 111.1),
+        "管理員_有": (439.4, 111.1), "管理員_無": (475.4, 111.1),
+        "電梯_有": (645.8, 111.1), "電梯_無": (681.8, 111.1),
+        "服務_無": (633.7, 136.6),
+        "分區1_住": (589.8, 194.1), "分區1_商": (615.0, 194.1), "分區1_工": (640.2, 194.1),
+        "分區1_農": (665.4, 194.1), "分區1_其他": (690.6, 194.1),
+        "分區2_住": (589.8, 211.5), "分區2_商": (615.0, 211.5), "分區2_工": (640.2, 211.5),
+        "分區2_農": (665.4, 211.5), "分區2_其他": (690.6, 211.5),
+        "單獨計價": (526.6, 76.4), "未單獨計算": (526.6, 92.4),
+        "服務_一般包租": (185.9, 136.6), "服務_一般轉租": (261.5, 136.6), "服務_一般代管": (337.1, 136.6),
+        "服務_社會住宅包租轉租": (412.7, 136.6), "服務_社會住宅代管": (538.8, 136.6),
         **{f"車位{r + 1}_{t}": xy for r in range(2) for t, xy in zip(PARK_TYPES, PARK_XY[r])},
-        "多人承租": (70.7, 418.5), "含衍生費用": (71.3, 455.4),
-        "費_管理費": (84.5, 467.4), "費_水費": (140.9, 467.0), "費_電費": (184.7, 467.0),
-        "費_瓦斯費": (84.5, 478.5), "費_網路費": (140.9, 478.5), "費_其他": (84.5, 490.5),
-        "含稅": (71.3, 442.5),
-        "多門牌": (272.1, 422.0), "增建": (272.1, 446.5), "部分範圍": (272.1, 458.5),
-        "未租車位": (272.1, 482.0), "不同租金": (272.1, 494.0),
-        "親友": (519.3, 418.5), "急租": (519.3, 430.5), "債務": (519.3, 442.5), "民俗": (519.3, 454.5),
-        "續租": (519.3, 478.5), "營業設備": (588.3, 478.5), "外牆": (669.3, 478.5),
-        "屋頂": (519.3, 490.5), "其他4": (519.3, 502.5)},
+        "多人承租": (70.7, 418.0), "含衍生費用": (70.7, 454.0),
+        "費_管理費": (88.0, 466.0), "費_水費": (145.0, 466.0), "費_電費": (189.4, 466.0),
+        "費_瓦斯費": (88.0, 478.0), "費_網路費": (145.0, 478.0), "費_其他": (88.0, 490.0),
+        "含稅": (70.7, 442.0),
+        "多門牌": (277.7, 418.0), "增建": (277.7, 442.0), "部分範圍": (277.7, 454.0),
+        "未租車位": (277.7, 478.0), "不同租金": (277.7, 490.0),
+        "親友": (518.7, 418.0), "急租": (518.7, 430.0), "債務": (518.7, 442.0), "民俗": (518.7, 454.0),
+        "續租": (518.7, 478.0), "營業設備": (588.3, 478.0), "外牆": (670.5, 478.0),
+        "屋頂": (518.7, 490.0), "其他4": (518.7, 502.0)},
 }
 
 
@@ -905,14 +1018,14 @@ def build_pdf(v, template_path, out_path):
         value = "" if value is None else str(value)
         x0, x1, w2 = 620, 786, 786 - 519
         if _text_w(value, 9) <= (x1 - x0) - 2:
-            return tf(1, x0, x1, B(502.5), value, 11)
+            return tf(1, x0, x1, B(502.0), value, 11)
         cut = len(value)
         while cut > 1 and _text_w(value[:cut], 9) > (x1 - x0) - 2:
             cut -= 1
         k = value.rfind("、", 0, cut)              # 盡量在「、」後面換行
         if k >= cut // 2:
             cut = k + 1
-        tf(1, x0, x1, B(502.5), value[:cut], 9)
+        tf(1, x0, x1, B(502.0), value[:cut], 9)
         rest = value[cut:]
         size = 8 if _text_w(rest, 8) <= w2 - 2 else max(6, 8 * (w2 - 2) / _text_w(rest, 8))
         fields.append((1, fitz.Rect(519, 514.6, 786, 524.0), rest, size, 0))
@@ -925,7 +1038,6 @@ def build_pdf(v, template_path, out_path):
     tf(0, 262, 566, B(122.4), ap.get("名稱"))
     tf(0, 634, 735, B(124.9), ap.get("統一編號"))
     tf(0, 634, 735, B(145.9), ap.get("電話"))
-    tf(0, 262, 566, B(156.5), ap.get("地址"))
     tf(0, 634, 788, B(169.2), ap.get("電子信箱"))
     ag = v.get("代理人") or {}
     tf(0, 262, 566, B(192.4), ag.get("姓名"))
@@ -938,11 +1050,14 @@ def build_pdf(v, template_path, out_path):
         tf(0, 252, 295, B(y1), short_county(a.get("縣市", "")))
         tf(0, 321, 350, B(y1), re.sub(r"區$", "", a.get("區", "")))
         tf(0, 399, 434, B(y1), re.sub(r"(路|街)$", "", a.get("路街", "")))
-        tf(0, 471, 482, B(y1), a.get("段", "")); tf(0, 495, 506, B(y1), a.get("巷", ""))
-        tf(0, 519, 548, B(y1), a.get("弄", ""))
+        tf(0, 459, 482, B(y1), a.get("段", ""), align=1); tf(0, 495, 518, B(y1), a.get("巷", ""), align=1)
+        tf(0, 531, 554, B(y1), a.get("弄", ""), align=1)          # 原本 519 起，會蓋到「巷」字
         tf(0, 420, 458, B(y2), a.get("號", ""), align=2)
         tf(0, 471, 512, B(y2), a.get("樓", ""), align=1)
-        tf(0, 524, 548, B(y2), a.get("室", ""))
+        tf(0, 525, 554, B(y2), a.get("室", ""), align=1)
+        if addr and not (a.get("縣市") or a.get("路街") or a.get("號")):
+            tf(0, 252, 566, B(y1), addr, 10)                     # 拆不出來：整串寫上去，至少不會漏
+    addr_fields(ap.get("地址", ""), 150.1, 170.2)        # 12-30 換正式版範本：01 通訊地址格子印了縣市/路街…，要分格填
     addr_fields(ag.get("地址", ""), 219.5, 239.4)
 
     tens = v.get("承租人") or []
@@ -975,15 +1090,15 @@ def build_pdf(v, template_path, out_path):
 
     yb = B(519.9)
     s, e, sg = v.get("起") or {}, v.get("迄") or {}, v.get("訂約") or {}
-    for x0, x1, val in [(188, 207, s.get("年")), (220, 235, s.get("月")), (246, 257, s.get("日")),
-                        (282, 301, e.get("年")), (314, 329, e.get("月")), (340, 351, e.get("日")),
-                        (530, 555, sg.get("年")), (570, 591, sg.get("月")), (602, 625, sg.get("日"))]:
+    for x0, x1, val in [(188, 211, s.get("年")), (223, 236, s.get("月")), (248, 261, s.get("日")),
+                        (284, 300, e.get("年")), (311, 324, e.get("月")), (337, 350, e.get("日")),
+                        (530, 562, sg.get("年")), (575, 598, sg.get("月")), (611, 634, sg.get("日"))]:
         tf(0, x0, x1, yb, val, align=1)
 
     rent = fw2hw(v.get("租金", "")).replace(",", "")
     tf(1, 205, 284, B(76.0), f"{int(rent):,}" if rent.isdigit() else rent, 11, align=2)
-    tf(1, 474, 490, B(74.2), v.get("車位個數") if v.get("車位") == "有" else "", align=1)
-    tf(1, 680, 734, B(76.2), v.get("車位租金總額") if v.get("車位計價") == "單獨計價" else "", align=1)
+    tf(1, 477, 494, B(74.4), v.get("車位個數") if v.get("車位") == "有" else "", align=1)
+    tf(1, 679, 727, B(76.4), v.get("車位租金總額") if v.get("車位計價") == "單獨計價" else "", align=1)
 
     cols21 = [(56, 100), (100, 164.5), (164.5, 313), (313, 419), (419, 588)]
     lands = (v.get("土地") or []) + [{}] * 2
@@ -1005,13 +1120,17 @@ def build_pdf(v, template_path, out_path):
             cell(1, x0, x1, top, bot, pk.get(key, ""))
     tf(1, 186, 204, B(417.0), str(len(tens)) if len(tens) > 1 else "", align=1)
     # 其餘「請敘明 / 其他」空白線：留空欄位，需要時直接在 PDF 點進去打
-    tf(0, 663, 788, B(467.3), v.get("建物型態其他") if v.get("建物型態") == "其他" else "")   # 11 其他
+    tf(0, 679, 788, B(465.8), v.get("建物型態其他") if v.get("建物型態") == "其他" else "")   # 11 其他
     tf(1, 356, 478, B(347.6), parks[0].get("其他", "")); tf(1, 356, 478, B(376.0), parks[1].get("其他", ""))  # 23 ⑦其他
     rt = v.get("備註文字") or {}
-    tf(1, 185, 253, B(490.5), rt.get("其他費用"), 11)        # 24② 其他(請敘明)
-    tf(1, 406, 503, B(434.0), rt.get("全部門牌"), 11)        # 24③ 多個門牌(請敘明全部門牌)
-    tf(1, 380, 484, B(506.0), rt.get("不同租金情形"), 11)    # 24③ 不同租金約定情形
-    other_note(rt.get("其他說明"))                          # 24⑤ 其他(請敘明)
+    tf(1, 189, 262, B(490.0), rt.get("其他費用"), 11)        # 24② 其他(請敘明)
+    doors_txt, other_txt = rt.get("全部門牌") or "", rt.get("其他說明") or ""
+    if doors_txt and _text_w(doors_txt, 7) > (503 - 416) - 2:     # 門牌太多寫不下 → 搬到⑤其他(有兩行)
+        other_txt = "③全部門牌：" + doors_txt + ("；" + other_txt if other_txt else "")
+        doors_txt = "詳⑤其他"
+    tf(1, 416, 503, B(430.0), doors_txt, 11)               # 24③ 多個門牌(請敘明全部門牌)
+    tf(1, 404, 503, B(502.0), rt.get("不同租金情形"), 11)    # 24③ 不同租金約定情形
+    other_note(other_txt)                                  # 24⑤ 其他(請敘明)
 
     # ---- 勾選 ----
     on = {0: set(), 1: set()}
@@ -1044,6 +1163,8 @@ def build_pdf(v, template_path, out_path):
     if len(tens) > 1:
         on[1].add("多人承租")
     on[1].update(v.get("備註勾") or set())
+    if other_txt:
+        on[1].add("其他4")
     if v.get("含稅"):
         on[1].add("含稅")
     fees = v.get("衍生費用") or set()
@@ -1491,7 +1612,7 @@ def run_dialog(case_dir, v, notes, template_path):
         rm_check(mid, key, label)
         if key in REMARK_TEXT:
             rm_text(mid, key, "請敘明全部門牌" if key == "多門牌" else "請敘明")
-    right = sub("④特殊交易情況 / ⑤其他", 2)       # 12-27 Dot：手冊 p70 是 ⑤其他(範本 PDF 印成 ④，照官方表單不改)
+    right = sub("④特殊交易情況 / ⑤其他", 2)       # 12-30 範本已換成內政部 112/9/1 正式版(印 ⑤其他)
     for key, label in REMARK_RIGHT:
         rm_check(right, key, label, key in (v.get("備註勾") or set()))
         if key in REMARK_TEXT:

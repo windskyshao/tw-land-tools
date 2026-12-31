@@ -38,6 +38,7 @@ from pptx.oxml.ns import qn
 COMPANY = "富住通商用不動產"
 HQ_TEL = "07-382-7999"                   # 找不到店別/那一店沒電話時用
 COMPANY_TEL = HQ_TEL
+DEV_CODES = []                 # 12-31 開發人員(承辦人)員工編號，lookup_phones 時從通訊錄帶(封面用)
 # 店別 → 店電話(程式內備援，12-14 使用者提供)；通訊錄最上面店別列旁邊填了電話會優先用
 STORE_TEL = {"至聖店": "07-557-0211", "中正店": "07-226-9777", "鳳山店": "07-382-7999",
              "楠梓店": "07-361-9797", "新興店": "07-225-5858", "台南店": "06-293-9666"}
@@ -833,7 +834,54 @@ def lookup_phones(names, base_dir):
     out = {nm: people[nm][1] for nm in names if nm in people and people[nm][1]}
     first = next((nm for nm in names if nm), "")
     COMPANY_TEL = store_tel(people.get(first, ("", ""))[0], stores=stores)
+    global DEV_CODES
+    DEV_CODES = dev_codes(names, base_dir)          # 12-31 封面放開發人員的員工編號
     return out
+
+
+def read_codes(base_dir):
+    """通訊錄.xlsx →{姓名: 員工編號}(像 C145)。編號欄寫「離職」等不是編號的不算"""
+    paths = [os.path.join(base_dir, "_internal", "通訊錄.xlsx"), os.path.join(base_dir, "通訊錄.xlsx"),
+             os.path.join(SCRIPT_DIR, "通訊錄.xlsx")]
+    path = next((p for p in paths if os.path.exists(p)), None)
+    out = {}
+    if not path:
+        return out
+    try:
+        import openpyxl
+        ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
+        ni = ci = None
+        for row in ws.iter_rows(values_only=True):
+            cells = ["" if c is None else str(c).strip() for c in row]
+            if ni is None:
+                if "姓名" in cells and "編號" in cells:
+                    ni, ci = cells.index("姓名"), cells.index("編號")
+                continue
+            nm = cells[ni] if len(cells) > ni else ""
+            cd = cells[ci].upper() if len(cells) > ci else ""
+            if nm and nm not in out and re.fullmatch(r"[A-Z]{1,2}\d{2,5}", cd):
+                out[nm] = cd
+    except Exception as e:
+        log(f"（讀通訊錄員工編號失敗：{e}）")
+    return out
+
+
+def dev_codes(names, base_dir):
+    """12-31 使用者：封面放開發人員(承辦人)的員工編號 → 簡報分享給同事、過很久也找得回是誰開發的。
+    照承辦人順序，最多 3 位；通訊錄找不到的略過"""
+    codes = read_codes(base_dir)
+    out = []
+    for nm in (names or [])[:3]:
+        cd = codes.get(str(nm or "").strip())
+        if cd and cd not in out:
+            out.append(cd)
+    return out
+
+
+def codes_text(codes, per_line=1):
+    """員工編號排成幾行：一行 per_line 個，用「・」隔開"""
+    codes = [c for c in (codes or []) if c]
+    return "\n".join("・".join(codes[i:i + per_line]) for i in range(0, len(codes), per_line))
 
 
 def facts(d, case_dir=""):
@@ -1835,6 +1883,9 @@ def slide_cover(deck, cover, phones, show_agents=True):
         rw = _X(lw)
         iw, ih = Image.open(logo).size
         s.shapes.add_picture(logo, _X(SW - lw - Inches(0.6)), _Y(Inches(0.52)), rw, int(rw * ih / iw))
+    # 12-31 開發人員員工編號：右上 LOGO 底塊正下方(沒有 LOGO 就在右上角)
+    MC.put_codes_pill(sys.modules[__name__], s, SW - Inches(0.45),
+                      Inches(0.4) + Inches(0.72) + Inches(0.24) + Inches(0.1) if logo else Inches(0.45))
     # 右下：專案人員(原本最後一頁的聯絡資訊併到封面)
     agents = [f"{nm} {phones.get(nm, '')}".strip() for nm in f["agents"][:3]] if show_agents else []
     if agents:

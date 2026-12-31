@@ -661,6 +661,84 @@ def _attach_gate():
     return False
 
 
+def _now():
+    return time.time()
+
+
+def _own_window(child, owner):
+    """12-30 讓 child 一直蓋在 owner 上面、但不擋別的程式(Windows「擁有者視窗」)。
+    tk 的 transient 對無邊框(overrideredirect)視窗沒效；-topmost 會連工作管理員都壓住。成功回 True"""
+    try:
+        u = ctypes.WinDLL("user32")                 # 自己一份，不改到別處共用的 windll.user32 設定
+        u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        u.SetWindowLongPtrW.restype = ctypes.c_void_p
+        u.SetWindowLongPtrW(int(child.wm_frame(), 16), -8, int(owner.wm_frame(), 16))   # -8 = GWLP_HWNDPARENT
+        child.lift()
+        return True
+    except Exception:
+        return False
+
+
+def _case_key(p):
+    try:
+        return os.path.normcase(os.path.abspath(p)) if p else ""
+    except Exception:
+        return str(p or "")
+
+
+def _editor_reuse_gate():
+    """12-30 同事：物件編輯器還在載入，以為沒開好又按主程式「物調表」→ 開出第二個，
+    載入遮罩蓋住整個螢幕、主程式忙著不能動，只好重開機。
+    已經開著(含縮小、還在載入) → 叫到最前面，不再開第二個；開著的是別的案件 → 問要不要關掉改開這個。
+    回 True = 照常開一個新的"""
+    w = _EDITOR_WIN[0]
+    try:
+        alive = w is not None and w.winfo_exists()
+    except Exception:
+        alive = False
+    if not alive:
+        return True
+
+    def _front():
+        try:
+            if w.state() == "iconic":
+                w.deiconify()
+            w.lift()
+            w.focus_force()
+        except Exception:
+            pass
+
+    since = getattr(w, "_building_since", None)
+    if since and _now() - since < 90:
+        _front()
+        if update_message:
+            update_message("⏳ 物件編輯器還在載入中，請稍等（不用再按，好了會自己出現）")
+        return False
+    try:
+        cur = get_data_final_path() if get_data_final_path else ""
+    except Exception:
+        cur = ""
+    old = getattr(w, "_case_path", "")
+    if not cur or not old or _case_key(old) == _case_key(cur):
+        _front()
+        if update_message:
+            update_message("📝 物件編輯器已經開著，已經叫到最前面（在螢幕左邊）")
+        return False
+    old_name = os.path.basename(os.path.dirname(os.path.dirname(old))) or old
+    ask = show_large_yesno or (lambda t, m: messagebox.askyesno(t, m))
+    if ask("物件編輯器還開著",
+           f"物件編輯器還開著別的案件：\n　{old_name}\n\n"
+           "要關掉它，改開目前這個案件嗎？\n（那邊還沒按「💾 儲存」的修改會不見）\n\n"
+           "按「否」：回到原本開著的編輯器"):
+        try:
+            w.destroy()
+        except Exception:
+            pass
+        return True
+    _front()
+    return False
+
+
 def reload_attach_data(auto=True, kinds=None):
     """附件查好(或其中一項好了)→ 開著的物件編輯器重新帶入；沒開回 None"""
     f, w = _EDITOR_RELOAD[0], _EDITOR_WIN[0]
@@ -4406,6 +4484,9 @@ def open_data_editor():
         entry_widget.bind('<Button-3>', _show_text_menu)
         return entry_widget
 
+    if not _editor_reuse_gate():              # 12-30 已經開著(或還在載入) → 叫到前面，不再開第二個
+        return
+
     if not _attach_gate():                    # 12-16 附件還在查：都市計畫、土增稅還沒好 → 先問要不要等
         return
 
@@ -4418,6 +4499,11 @@ def open_data_editor():
     editor_window = tk.Toplevel(root)
     editor_window.title("物件資料編輯器")
     _EDITOR_WIN[0] = editor_window
+    editor_window._building_since = _now()           # 12-30 載入中(遮罩拿掉時清掉)；這個函式裡 time 是區域變數，不能直接用
+    try:
+        editor_window._case_path = get_data_final_path() if get_data_final_path else ""
+    except Exception:
+        editor_window._case_path = ""
     try:
         editor_window.iconbitmap(get_resource_path("icon_editor.ico"))
     except Exception:
@@ -4743,9 +4829,10 @@ def open_data_editor():
     # 物件編輯器 UI 元件多、地圖瓦片非同步載入較慢，會逐步顯示半成品介面。
     # 用一個 topmost 的遮罩視窗蓋住整個編輯器，等所有 UI 建立完成才移除。
     # 放在「資料載入成功後」，避開前面資料檢查的提前 return（否則遮罩會變孤兒視窗）。
+    # 12-30 不再用 -topmost(永遠在最上層)：載入那幾十秒主程式不能動，遮罩又壓住全部視窗，
+    #   同事連工作管理員都看不到、只好重開機 → 改成只蓋在編輯器上面(擁有者視窗)，別的程式照樣能切過去
     loading_overlay = tk.Toplevel(editor_window)
     loading_overlay.overrideredirect(True)       # 無邊框
-    loading_overlay.attributes('-topmost', True)  # 永遠在最上層，蓋住陸續建立的 UI
     loading_overlay.configure(bg='#2c3e50')
     try:
         loading_overlay.geometry(f"{available_width}x{available_height}+{editor_x}+{editor_y}")
@@ -4753,17 +4840,20 @@ def open_data_editor():
         pass
     tk.Label(
         loading_overlay,
-        text="⏳ 載入中，請稍候...\n\n正在準備物件編輯介面與地圖",
+        text="⏳ 載入中，請稍候...\n\n正在準備物件編輯介面與地圖\n（要十幾秒，不用再按物調表）",
         font=("Microsoft JhengHei", 18, "bold"),
         bg='#2c3e50', fg='white', justify='center'
     ).place(relx=0.5, rely=0.5, anchor='center')
     try:
+        loading_overlay.update()
+        _own_window(loading_overlay, editor_window)   # 只蓋在編輯器上，不擋別的程式
         loading_overlay.update()
     except Exception:
         pass
 
     def _remove_loading_overlay():
         """移除載入中遮罩（可重複呼叫，安全）"""
+        editor_window._building_since = None        # 12-30 載入完了：再按物調表就只是叫到前面
         try:
             if loading_overlay.winfo_exists():
                 loading_overlay.destroy()

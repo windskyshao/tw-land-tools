@@ -106,6 +106,8 @@ def _cover_company(M, s, f, T, cover, tmp, W, H):
     if T["price"]:
         _kv(M, s, L, y + int(rh * 0.15), rw, int(rh * 1.3), T["price_label"], T["price"], 26, red, red)
     MC.put_stamp(M, s, int(W * 0.77), int(H * 0.751), int(W * 0.188), f["deal"], tmp)
+    # 12-31 使用者圈的位置：標題條右邊、照片下緣 → 開發人員員工編號
+    MC.put_codes(M, s, int(W * 0.835), ph, int(W * 0.15), by + bh - ph, align="c")
     fy = int(H * 0.908)
     M.box(s, 0, fy, W, H - fy, band, radius=False)
     logo = M.asset(M.ASSET_LOGO)                       # 白字 LOGO
@@ -516,6 +518,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
         y = top_c + ph + Inches(0.25)
         M.text(s, L, y, CW, Inches(0.8), f["title"], 32 if len(f["title"]) <= 12 else 25, True, tc, anchor=M.MSO_ANCHOR.MIDDLE)
         y += Inches(0.88)
+        import marketing_deck_cover as MC
+        MC.put_codes(M, s, R - Inches(2.1), y, Inches(2.1), Inches(0.5))        # 12-31 開發人員員工編號
         for k, v, hot in T["rows"]:
             _kv(M, s, L, y, CW - Inches(2.2), Inches(0.42), k, v, 17, tc, red if hot else M.INK)
             y += Inches(0.42)
@@ -582,6 +586,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                    anchor=M.MSO_ANCHOR.MIDDLE)
         M.text(s, x0, y0 + Inches(2.95), cw, Inches(0.32), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True,
                M.RGBColor(0xC8, 0xD3, 0xE3), anchor=M.MSO_ANCHOR.MIDDLE)
+        MC.put_codes(M, s, x0, y0 + Inches(2.95), cw, Inches(0.32), codes=["・".join(M.DEV_CODES[:3])] if M.DEV_CODES else [],
+                     color=(0xC8, 0xD3, 0xE3), big=11)                       # 12-31 開發人員員工編號(同一行靠右)
     else:
         # ---- B 上照片下資訊(原本的直式封面)
         ph = Inches(7.3)
@@ -637,6 +643,8 @@ def build(M, case_dir, base_dir, d, exp, chosen, out_path, f, show_agents=True, 
                    anchor=M.MSO_ANCHOR.MIDDLE)
         M.text(s, L0, H - Inches(0.42), CW0, Inches(0.3), f"{M.COMPANY}　{M.COMPANY_TEL}", 11, True, M.SKY_DK,
                anchor=M.MSO_ANCHOR.MIDDLE)
+        MC.put_codes(M, s, L0, H - Inches(0.42), CW0, Inches(0.3), codes=["・".join(M.DEV_CODES[:3])] if M.DEV_CODES else [],
+                     big=11)                                                 # 12-31 開發人員員工編號(同一行靠右)
 
     M.cover_done()                        # 12-18 只做封面(整份預覽先做好各種封面，換樣式不用整份重做)
     # ================================================================ 土地介紹(土地版：開價、面積、分區、臨路…＋訴求重點)

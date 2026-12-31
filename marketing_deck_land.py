@@ -301,6 +301,7 @@ def cover_slide(M, deck, C, f, cover, ll, phones, show_agents, kind):
                PP_ALIGN.RIGHT if al == "r" else PP_ALIGN.LEFT, MSO_ANCHOR.TOP, spacing=1.05)
     if style == "B":                            # 標題下的金色短線
         M.box(s, int(M.SW * .04), int(M.SH * .345), int(M.SW * .075), int(M.SH * .008), M.RGBColor.from_string("FFC850"))
+    MC.put_codes_pill(M, s, M.SW - Inches(0.45), Inches(0.45))       # 12-31 開發人員員工編號(右上角)
     deck.footer(s)
 
 
