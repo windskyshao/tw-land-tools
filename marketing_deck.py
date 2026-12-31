@@ -779,8 +779,8 @@ def _fmt_tel(ph):
     return ph
 
 
-def read_contacts(base_dir):
-    """通訊錄.xlsx → ({姓名: (店別, 手機)}, {店別: 店電話})。
+def read_people(base_dir):
+    """通訊錄.xlsx → ({姓名: [這個名字的每一列 (店別, 手機, 編號欄原字)]}, {店別: 店電話})。
     第 11 列附近是標題(店別/職稱/姓名/電話/編號)；店別只寫在每一段的第一列，下面的人沿用。
     標題列上面是店別清單(A 欄店名)，B 欄以後有填市話就當那一店的電話"""
     paths = [os.path.join(base_dir, "_internal", "通訊錄.xlsx"), os.path.join(base_dir, "通訊錄.xlsx"),
@@ -797,7 +797,7 @@ def read_contacts(base_dir):
             cells = ["" if c is None else str(c).strip() for c in row]
             if head is None:
                 if "姓名" in cells and "電話" in cells:
-                    head = {k: (cells.index(k) if k in cells else None) for k in ("店別", "姓名", "電話")}
+                    head = {k: (cells.index(k) if k in cells else None) for k in ("店別", "姓名", "電話", "編號")}
                 elif cells and cells[0] and cells[0] != "店別":
                     tel = next((_fmt_tel(c) for c in cells[1:] if c and re.search(r"\d{3}", c)), "")
                     if tel:
@@ -807,10 +807,41 @@ def read_contacts(base_dir):
                 store = cells[head["店別"]]
             nm = cells[head["姓名"]] if len(cells) > head["姓名"] else ""
             ph = cells[head["電話"]] if len(cells) > head["電話"] else ""
-            if nm and nm not in people:
-                people[nm] = (store, _fmt_tel(ph))
+            cd = cells[head["編號"]] if head["編號"] is not None and len(cells) > head["編號"] else ""
+            if nm:
+                people.setdefault(nm, []).append((store, _fmt_tel(ph), cd))
     except Exception as e:
         log(f"（讀通訊錄失敗：{e}）")
+    return people, stores
+
+
+def _code_ok(cd):
+    """員工編號(像 C145)；「離職」之類不是編號 → 空字串"""
+    cd = str(cd or "").strip().upper()
+    return cd if re.fullmatch(r"[A-Z]{1,2}\d{2,5}", cd) else ""
+
+
+def pick_person(rows):
+    """同一個名字在通訊錄的好幾列 → (選定的那一列, 對不上)。
+    12-31 Dot：原本電話取第一列、編號跳過「離職」取下一列 → 同名兩個人時電話和編號會來自不同人。
+    → 電話、店別、編號一律從同一列取：先不看編號寫「離職」的列(全都是離職就照全部)，取第一列；
+      剩下的列電話不一樣、或寫了兩個不同的編號(真的有同名的兩個人) → 對不上：編號不放、提醒核對，不猜。
+      同一人掛好幾店(電話一樣，有的列沒填編號)不算對不上，編號用有填的那列"""
+    if not rows:
+        return None, False
+    act = [r for r in rows if "離職" not in r[2]] or rows
+    codes = {_code_ok(r[2]) for r in act} - {""}
+    amb = len({r[1] for r in act}) > 1 or len(codes) > 1
+    row = act[0]
+    if not amb and codes and not _code_ok(row[2]):
+        row = row[:2] + (codes.pop(),)          # 店別照第一列，編號用有填的那列(同一個人)
+    return row, amb
+
+
+def read_contacts(base_dir):
+    """通訊錄.xlsx → ({姓名: (店別, 手機)}, {店別: 店電話})。同名好幾列照 pick_person 選同一列"""
+    rows, stores = read_people(base_dir)
+    people = {nm: pick_person(rs)[0][:2] for nm, rs in rows.items()}
     return people, stores
 
 
@@ -836,33 +867,26 @@ def lookup_phones(names, base_dir):
     COMPANY_TEL = store_tel(people.get(first, ("", ""))[0], stores=stores)
     global DEV_CODES
     DEV_CODES = dev_codes(names, base_dir)          # 12-31 封面放開發人員的員工編號
+    for nm in same_name_conflicts(names, base_dir):
+        log(f"⚠ 通訊錄有好幾位「{nm}」，電話或員工編號不一樣：封面編號先不放、電話用第一筆，請核對")
     return out
 
 
+def same_name_conflicts(names, base_dir):
+    """承辦人裡，通訊錄有同名好幾位、電話或編號又對不上的人"""
+    rows = read_people(base_dir)[0]
+    return [nm for nm in (names or []) if nm in rows and pick_person(rows[nm])[1]]
+
+
 def read_codes(base_dir):
-    """通訊錄.xlsx →{姓名: 員工編號}(像 C145)。編號欄寫「離職」等不是編號的不算"""
-    paths = [os.path.join(base_dir, "_internal", "通訊錄.xlsx"), os.path.join(base_dir, "通訊錄.xlsx"),
-             os.path.join(SCRIPT_DIR, "通訊錄.xlsx")]
-    path = next((p for p in paths if os.path.exists(p)), None)
+    """通訊錄.xlsx →{姓名: 員工編號}(像 C145)。編號欄寫「離職」等不是編號的不算。
+    12-31 Dot：跟電話取同一列(pick_person)；同名對不上的不放"""
     out = {}
-    if not path:
-        return out
-    try:
-        import openpyxl
-        ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
-        ni = ci = None
-        for row in ws.iter_rows(values_only=True):
-            cells = ["" if c is None else str(c).strip() for c in row]
-            if ni is None:
-                if "姓名" in cells and "編號" in cells:
-                    ni, ci = cells.index("姓名"), cells.index("編號")
-                continue
-            nm = cells[ni] if len(cells) > ni else ""
-            cd = cells[ci].upper() if len(cells) > ci else ""
-            if nm and nm not in out and re.fullmatch(r"[A-Z]{1,2}\d{2,5}", cd):
-                out[nm] = cd
-    except Exception as e:
-        log(f"（讀通訊錄員工編號失敗：{e}）")
+    for nm, rs in read_people(base_dir)[0].items():
+        row, amb = pick_person(rs)
+        cd = _code_ok(row[2])
+        if cd and not amb:
+            out[nm] = cd
     return out
 
 

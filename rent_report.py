@@ -516,6 +516,8 @@ def parse_lease(path, progress=None):
     if m:
         res["租金"] = cn2int(m.group(1).replace("，", ""))
     res["租金們"] = lease_rent_amounts(flat)
+    res["計租"] = lease_rent_mode(flat)           # 12-31 Dot：多門牌合計/分開看合約寫法
+    res["全文"] = flat
     m = re.search(r"管理費[^。]{0,6}?由\s*([甲乙])\s*方負擔", flat) or re.search(r"管理費[^。]{0,6}?由(出租人|承租人)負擔", flat)
     if not m:                # 「…水電費、瓦斯費、社區大樓管理費、清潔費…由乙方負(擔)」：同一句裡找誰負擔
         seg = next((x for x in re.split(r"[。；;]", flat) if "管理費" in x), "")
@@ -708,7 +710,7 @@ def gather(case_dir, lease_path=None, progress=None):
     v["冷氣台數"] = ""
     v["起"] = v["迄"] = v["訂約"] = None
     v["費用"] = {}
-    rents, scanned = [], False
+    rents, scanned, rent_mode, lease_text = [], False, "", ""
     cands = find_lease_candidates(case_dir)
     lease = lease_path or find_lease_file(case_dir)
     if not lease and cands:
@@ -741,6 +743,7 @@ def gather(case_dir, lease_path=None, progress=None):
                     v["租金"] = str(L["租金"])
             v["費用"] = L.get("費用") or {}
             rents, scanned = L.get("租金們") or [], L["類型"] == "掃描檔"
+            rent_mode, lease_text = L.get("計租", ""), L.get("全文", "")
             if not v["承租人"]:
                 notes.append(("warn", "租約裡抓不到承租人，請手動填"))
             if not v["起"]:
@@ -755,7 +758,7 @@ def gather(case_dir, lease_path=None, progress=None):
     v["來源"] = sources
     if not v["訂約"]:
         notes.append(("warn", "租約上的簽約日期是空白(多半手寫)，請填「訂約日期」"))
-    apply_doors(v, notes, all_bldgs, city_full, rents, scanned)
+    apply_doors(v, notes, all_bldgs, city_full, rents, scanned, rent_mode, lease_text)
     apply_fees(v, notes, num(str(df.get("管理費", "") or "")))
     return v, notes
 
@@ -784,27 +787,90 @@ def _short_door_list(doors):
     return "、".join(out)
 
 
-def lease_rent_amounts(flat):
-    """合約裡寫到的每月租金金額(去重複)；看到兩種以上 → 可能各門牌分開計租。總額、押金、違約金不算"""
-    found = []
-    for m in re.finditer(rf"(.{{0,6}})租金(?:每[個]?月)?([^。；\n]{{0,8}}?)新[台臺]幣\s*(?:[（(]以下同[)）])?\s*({_MONEY})\s*元", flat):
-        if re.search(r"總|全期|合計|押|保證|違約|遲延|逾期|倍", m.group(1) + m.group(2)):
+_CNUM = "一二三四五六七八九十"
+# 租金前面緊貼著的戶別/樓別：「甲戶每月租金」「乙戶月租」「1樓租金」「A棟之租金」「第二戶租金」
+_RENT_UNIT = re.compile(rf"(?:[甲乙丙丁戊己A-Za-zＡ-Ｚ{_CNUM}\d]{{1,3}}\s*(?:戶|樓|棟|室|間|號)|第[{_CNUM}\d]{{1,2}}戶)"
+                        rf"\s*(?:之|的|部分)?\s*[：:]?\s*$")
+_RENT_SPLIT_WORDS = re.compile(r"[各分個]自計租|[分各個]別計租|分開計租|分戶計租|[分各個]別計算租金|租金[分各個]別計算|"
+                               r"各戶(?:每月)?租金|每戶(?:每月)?租金|租金各自")
+_RENT_JOINT_WORDS = re.compile(r"合併計租|一併計租|合併計算租金|租金合計|合計(?:每月)?租金|租金共計|共計(?:每月)?租金|"
+                               r"全部(?:每月)?租金|總月租")
+_RENT_STEP = re.compile(rf"第[{_CNUM}\d]{{1,2}}年|[{_CNUM}\d]{{1,3}}年[度起]|起至|調整為|調漲|調升|調降")
+
+
+def lease_rent_clauses(flat):
+    """12-31 Dot：合約裡每一段寫到租金金額的地方 → [{金額, 戶別, 階梯, 合計}]。
+    不一定要寫「新台幣」(「甲戶月租8,000元」也算)；押金、全期總額、違約金、逾期加收不算"""
+    out = []
+    for m in re.finditer(rf"(?:(?<!每)(?<!個)月租金?|租金)([^。；\n元]{{0,14}}?)({_MONEY})\s*元", flat):
+        before = flat[max(0, m.start() - 14):m.start()]
+        ctx = before[-8:] + m.group(0)
+        if re.search(r"總額|全期|押|保證|違約|遲延|逾期|倍|日計|每日", ctx):
             continue
         try:
-            amt = cn2int(m.group(3).replace("，", "").replace(",", ""))
+            amt = cn2int(m.group(2).replace("，", "").replace(",", ""))
         except Exception:
             amt = None
-        if amt and amt >= 1000 and amt not in found:
-            found.append(amt)
+        if not amt or amt < 1000:
+            continue
+        head = re.sub(r"(?:每[個]?月|按月)\s*$", "", before)
+        out.append({"金額": amt, "戶別": bool(_RENT_UNIT.search(head)),
+                    "階梯": bool(_RENT_STEP.search(before[-8:] + m.group(1))),
+                    "合計": bool(re.search(r"合計|共計|合併|總計", before[-8:] + m.group(1)))})
+    return out
+
+
+def lease_rent_amounts(flat):
+    """合約裡寫到的每月租金金額(去重複)。總額、押金、違約金不算"""
+    found = []
+    for c in lease_rent_clauses(flat):
+        if c["金額"] not in found:
+            found.append(c["金額"])
     return found
 
 
-def apply_doors(v, notes, bldgs, city_full="", rents=(), scanned=False):
+def lease_rent_mode(flat):
+    """一份合約租好幾個門牌：合約是「分開」計租、「合計」一份租金，還是看不出來("")。
+    12-31 Dot：原本只看金額種類(去重複後兩種以上＝分開)→ 兩戶同樣 10,000 各自計租被當合計、
+          沒寫新台幣的抓不到、兩戶合計的年度階梯租金(第一年 20,000、第二年 22,000)被當分開。
+    → 看合約的寫法：寫明各自/分別計租、或兩段以上租金前面標了戶別/樓別 → 分開；
+      寫明合計/合併計租、或只有一種(或只有階梯)租金、沒標戶別 → 合計；其他(含抓不到租金)→ 看不出來"""
+    flat = flat or ""
+    if _RENT_SPLIT_WORDS.search(flat):
+        return "分開"
+    cl = lease_rent_clauses(flat)
+    if sum(1 for c in cl if c["戶別"] and not c["階梯"] and not c["合計"]) >= 2:
+        return "分開"
+    if _RENT_JOINT_WORDS.search(flat) or any(c["合計"] for c in cl):
+        return "合計"
+    plain = {c["金額"] for c in cl if not c["階梯"] and not c["戶別"]}
+    if any(c["戶別"] for c in cl):
+        return ""                                  # 只有一戶標了租金：看不出來
+    if len(plain) == 1 or (cl and not plain):
+        return "合計"
+    return ""
+
+
+def _door_in_text(door, text):
+    """合約裡有沒有寫到這個門牌的號碼(「OO路10號」「10、12號」都算)"""
+    m = re.search(r"(\d+(?:之\d+)?)號", _door_key(door))
+    if not m:
+        return True                                 # 看不懂門牌號碼 → 不當成沒寫到
+    t = re.sub(r"\s+", "", fw2hw(text or ""))
+    return bool(re.search(rf"(?<![\d之]){re.escape(m.group(1))}(?=號|[、,，及與和]\d)", t))
+
+
+def apply_doors(v, notes, bldgs, city_full="", rents=(), scanned=False, mode=None, lease_text=""):
     """12-29 Dot(內政部 112/9/1 生效申報書說明)：一份合約租好幾個門牌
     ‧ 未分開計租 → 04 填面積最大的門牌(同面積取先列的)、07 填實際戶數、24③ 勾「多個門牌」並列全部門牌、
       10 房廳衛要合計(物件資料只有一份格局 → 提醒核對)
-    ‧ 分開計租(合約有不同租金) → 要每個門牌分開申報，一張不能合填 → 提醒
-    ‧ 同門牌的專有＋共有建號算 1 戶；建號數不等於戶數"""
+    ‧ 分開計租 → 要每個門牌分開申報，一張不能合填 → 提醒
+    ‧ 同門牌的專有＋共有建號算 1 戶；建號數不等於戶數
+    12-31 Dot：分開/合計改看合約寫法(mode＝lease_rent_mode)，不靠金額去重複；
+          看不出來(沒讀到合約、抓不到租金、掃描檔)→ 先照合計填，但標待核、講清楚兩種各要怎麼改；
+          謄本的門牌不一定全部都出租 → 合約(文字檔)沒寫到的門牌提醒核對"""
+    if mode is None:                          # 舊的呼叫方式(只給金額)
+        mode = "分開" if len(rents) > 1 else ("合計" if rents else "")
     doors = {}
     for b in bldgs:
         d = (b.get("門牌") or "").strip()
@@ -822,9 +888,9 @@ def apply_doors(v, notes, bldgs, city_full="", rents=(), scanned=False):
         return
     lst = list(doors.values())
     names = "、".join(_door_key(d["門牌"]) for d in lst)
-    if len(rents) > 1:
-        notes.append(("warn", f"謄本有 {len(lst)} 個門牌({names})，合約寫了不同租金"
-                              f"({'、'.join(f'{r:,}' for r in rents)} 元)，看起來是各門牌分開計租："
+    if mode == "分開":
+        amt = f"({'、'.join(f'{r:,}' for r in rents)} 元)" if rents else ""
+        notes.append(("warn", f"謄本有 {len(lst)} 個門牌({names})，合約看起來是各門牌分開計租{amt}："
                               "依規定要每個門牌分開申報，一張申報書不能合填。04、07、10、15、22 請核對後分開填"
                               + ("(租約是掃描檔，金額也請對照合約)" if scanned else "")))
         v["門牌待核"] = True
@@ -845,8 +911,21 @@ def apply_doors(v, notes, bldgs, city_full="", rents=(), scanned=False):
         if _door_key(addr) != _door_key(v.get("建物門牌", "")):
             notes.append(("info", f"04 建物門牌改填面積最大的 {_door_key(addr)}({big['面積']:.2f}㎡)"))
         v["建物門牌"] = addr
-        notes.append(("info", f"謄本有 {len(lst)} 個門牌一起出租(沒看到分開計租)：07 填 {len(lst)} 戶、"
-                              "24③ 勾「多個門牌」並列全部門牌"))
+        if mode == "合計" and not scanned:
+            notes.append(("info", f"謄本有 {len(lst)} 個門牌一起出租(合約是合計一份租金)：07 填 {len(lst)} 戶、"
+                                  "24③ 勾「多個門牌」並列全部門牌"))
+    if mode != "合計" or scanned:
+        why = "租約是掃描檔" if scanned else ("沒讀到合約" if not lease_text else "合約裡看不出租金怎麼算")
+        notes.append(("warn", f"謄本有 {len(lst)} 個門牌({names})，{why}，不確定是合計一份租金還是各門牌分開計租。"
+                              f"先照「合計」填(07 填 {len(lst)} 戶、24③ 勾多個門牌)；"
+                              "如果合約是各門牌分開計租：要每個門牌分開申報，04 改回這份合約那一戶、07 改 1、24③ 取消"))
+        v["門牌待核"] = True
+    if lease_text and not scanned:
+        miss = [d for d in lst if not _door_in_text(d["門牌"], lease_text)]
+        if miss and len(miss) < len(lst):
+            notes.append(("warn", f"合約沒寫到 {'、'.join(_door_key(d['門牌']) for d in miss)}："
+                                  "如果這幾戶沒有一起出租，07 戶數、24③ 全部門牌、04 門牌請扣掉它們"))
+            v["門牌待核"] = True
     lay = "".join(f"{v.get(k) or '?'}{k}" for k in ("房", "廳", "衛"))
     notes.append(("warn", f"多個門牌一起出租，10 房廳衛要填全部門牌合計；物件資料只有一份格局({lay})，請核對"))
 

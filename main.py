@@ -432,7 +432,7 @@ tk.Label(_splash_frame, text="載入中，請稍候...",
 root.update()  # 強制立即顯示
 
 # 版本資訊
-VERSION = "1.2.15"
+VERSION = "1.2.16"
 BUILD_DATE = "2026-12-31"
 
 # ── 權杖改由設定檔提供（2026-09-28）──────────────────────────────────
@@ -11816,16 +11816,21 @@ def _building_case_entries(data):
 
 
 def _copy_into(src, dst_dir, name=None):
-    """複製到 dst_dir：同名同大小就略過，同名不同內容加 _2、_3…(不覆蓋)。回目的地路徑"""
+    """複製到 dst_dir：同名同內容就略過，同名不同內容加 _2、_3…(不覆蓋)。回目的地路徑
+    12-31 Dot：原本只比大小，同名同大小但內容不同的謄本會被當成同一份、新的那份沒存到 → 改逐位元組比內容"""
     import shutil
+    import filecmp
     base = name or os.path.basename(src)
     dst = os.path.join(dst_dir, base)
     if os.path.exists(dst):
-        if os.path.getsize(dst) == os.path.getsize(src):
+        if os.path.getsize(dst) == os.path.getsize(src) and filecmp.cmp(dst, src, shallow=False):
             return dst
         stem, ext = os.path.splitext(base)
         n = 2
         while os.path.exists(os.path.join(dst_dir, f"{stem}_{n}{ext}")):
+            cand = os.path.join(dst_dir, f"{stem}_{n}{ext}")
+            if os.path.getsize(cand) == os.path.getsize(src) and filecmp.cmp(cand, src, shallow=False):
+                return cand                 # 之前已經另存過一份一模一樣的
             n += 1
         dst = os.path.join(dst_dir, f"{stem}_{n}{ext}")
     shutil.copy2(src, dst)
@@ -11919,7 +11924,16 @@ def _solo_struct_start(kind, files, then_tax=None, extras=(), origin=(), after=N
         return False
     # 財政部稅率(fin)：結構化程式自己會算(勾選預設打勾)，主程式轉好後不用再算一次；高雄網站(kh)照舊回主程式開
     with_tax = then_tax == "fin"
-    _solo_struct = dict(t0=time.time(), staging=staging, files=list(files), then_tax=None if with_tax else then_tax,
+    seen = {}                                   # 12-31 Dot：開始前 output 已經有的檔，之後不當成這次轉出的
+    try:
+        _od = get_work_folder("output")
+        for _n in os.listdir(_od):
+            _p = os.path.join(_od, _n)
+            if os.path.isfile(_p):
+                seen[os.path.normcase(_p)] = os.path.getmtime(_p)
+    except OSError:
+        pass
+    _solo_struct = dict(t0=time.time(), seen=seen, staging=staging, files=list(files), then_tax=None if with_tax else then_tax,
                         kind=kind, with_tax=with_tax, extras=list(extras), origin=list(origin), after=after)
     _struct_with_tax = with_tax
     _set_struct_source(script, staging)
@@ -11932,8 +11946,11 @@ def _solo_struct_start(kind, files, then_tax=None, extras=(), origin=(), after=N
     return True
 
 
-def _solo_newest_output(t0, exts, prefixes=("",)):
-    """output 資料夾裡 t0 之後產生的最新檔(結構化工具都放這裡)"""
+def _solo_newest_output(t0, exts, prefixes=("",), seen=None):
+    """output 資料夾裡 t0 之後產生的最新檔(結構化工具都放這裡)
+    seen＝開始轉之前 output 裡已經有的檔 {路徑: 修改時間}。
+    12-31 Dot：前一件 1 秒內剛轉好的 JSON 也落在「t0 前 2 秒」內，會被當成這次的 → 新謄本放進舊案件。
+          有 seen 時，開始前就在、而且沒再被改過的檔一律不算"""
     out_dir = get_work_folder("output")
     best = None
     try:
@@ -11941,6 +11958,8 @@ def _solo_newest_output(t0, exts, prefixes=("",)):
             p = os.path.join(out_dir, n)
             if n.lower().endswith(exts) and n.startswith(prefixes) and os.path.isfile(p):
                 t = os.path.getmtime(p)
+                if seen and seen.get(os.path.normcase(p)) == t:
+                    continue
                 if t >= t0 - 2 and (best is None or t > best[0]):
                     best = (t, p)
     except Exception:
@@ -12010,12 +12029,15 @@ def _solo_struct_finished():
 
 
 def _solo_origin_cleanup(st, tdir):
-    """「下載的謄本」來的原檔：0.謄本 裡確定有一份一模一樣(同名同大小)的才移走，其他的留著不動"""
+    """「下載的謄本」來的原檔：0.謄本 裡確定有一份一模一樣(同名、內容逐位元組相同)的才移走，其他的留著不動
+    12-31 Dot：原本只比同名同大小，內容不同也會刪掉原檔 → 改比內容"""
+    import filecmp
     moved = 0
     for src in st.get("origin") or []:
         try:
             dst = os.path.join(tdir, os.path.basename(src))
-            if os.path.isfile(src) and os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src):
+            if (os.path.isfile(src) and os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src)
+                    and filecmp.cmp(dst, src, shallow=False)):
                 os.remove(src)
                 moved += 1
         except OSError:
@@ -12065,7 +12087,7 @@ def _solo_place_pdfs(st, js=None):
     """謄本 PDF(和跟著來的地籍圖謄本)放進案件的 0.謄本。回 0.謄本 路徑；還沒轉出資料、看不懂地號回 None
     12-30 使用者：「我手上已經有謄本 PDF」結構化完，視窗還開著時資料夾就建好了(順便算的土增稅放 1.基本資料)，
           0.謄本 卻是空的，要等視窗關掉才放 → 一轉好就放"""
-    js = js or _solo_newest_output(st["t0"], (".json",), ("trans_", "transcript_data_"))
+    js = js or _solo_newest_output(st["t0"], (".json",), ("trans_", "transcript_data_"), st.get("seen"))
     if not js:
         return None
     entries, _ = _solo_case_entries(js)
@@ -12104,8 +12126,8 @@ def _solo_watch(st):
 def _solo_struct_build(st):
     import shutil
     staging = st["staging"]
-    js = _solo_newest_output(st["t0"], (".json",), ("trans_", "transcript_data_"))
-    xl = _solo_newest_output(st["t0"], (".xlsx",))
+    js = _solo_newest_output(st["t0"], (".json",), ("trans_", "transcript_data_"), st.get("seen"))
+    xl = _solo_newest_output(st["t0"], (".xlsx",), ("",), st.get("seen"))
     if not js:
         shutil.rmtree(staging, ignore_errors=True)
         update_message("[謄本結構化] 視窗關掉了，但沒有轉出資料（可能還沒按處理）")
